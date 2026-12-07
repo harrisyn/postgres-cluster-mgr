@@ -1,6 +1,6 @@
 # HA Control — PostgreSQL HA control plane
 
-A small, focused application for the Serenity production PostgreSQL
+A small, focused application for the production PostgreSQL
 cluster. It does three things:
 
 1. **Monitor** the cluster (primary, replicas, replication lag, pooler).
@@ -12,13 +12,14 @@ cluster. It does three things:
 
 ## The cluster it manages
 
-| Role | Host | Private | Port | Notes |
-|---|---|---|---|---|
-| primary | `37.27.44.162` | `10.1.0.3` | 5432 | PostgreSQL 17.7, host install, `db.prod.serenity.health` |
-| standby | `95.216.75.142` | `10.1.1.12` | 6544 | PostgreSQL 17.12, swarm service `serenity-pg-replica-espvxv` |
-| pooler | `95.216.75.142` | — | 6545 | pgdog, `dbpool.prod.serenity.health` |
+| Role | Example host | Notes |
+|---|---|---|
+| primary | `192.0.2.1` | PostgreSQL 17.x, a host install |
+| standby | `192.0.2.2` | PostgreSQL 17.x, often a Docker Swarm service |
+| pooler | `192.0.2.2` | pgdog, on port 6545 |
 
-Databases replicated: `provider_emr`, `nyaho_emr_prod`, `metabasedb`.
+The example values are placeholders - edit `cluster.yaml` for your
+cluster.
 
 pgdog already has both backends configured with `role = "auto"`, so it
 follows the primary automatically after a switch. The control plane
@@ -49,7 +50,7 @@ for the operations that need filesystem access).
          │                       │                       │
    ┌─────▼──────┐          ┌─────▼──────┐          ┌─────▼──────┐
    │  primary   │◄────────►│  standby   │◄────────►│  replica N │
-   │ 10.1.0.3   │  replica │ 10.1.1.12  │  replica │    ...     │
+   │ 10.0.0.1   │  replica │ 10.0.0.2  │  replica │    ...     │
    │  :5432     │    of    │  :6544     │    of    │            │
    └────────────┘          └────────────┘          └────────────┘
 ```
@@ -217,30 +218,30 @@ primary: primary-1
 
 nodes:
   - name: primary-1
-    host: 10.1.0.3
-    public_host: 37.27.44.162
+    host: 10.0.0.1
+    public_host: 192.0.2.1
     port: 5432
     ssh_user: root
-    ssh_key: /root/.ssh/serenity_id_rsa
+    ssh_key: /root/.ssh/id_rsa
     superuser: postgres
-    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    databases: [appdb, appdb, appdb]
     # the role the app is allowed to put this node in
     allowed_roles: [primary, replica]
 
   - name: standby-1
-    host: 10.1.1.12
+    host: 10.0.0.2
     port: 6544
     ssh_user: root
-    ssh_key: /root/.ssh/serenity_id_rsa
+    ssh_key: /root/.ssh/id_rsa
     superuser: postgres
-    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    databases: [appdb, appdb, appdb]
     allowed_roles: [replica]
     # this node is a swarm service, not a host install
-    service: serenity-pg-replica-espvxv
+    service: my-postgres-replica
 
 pooler:
   name: pgdog
-  host: dbpool.prod.serenity.health
+  host: dbpool.example.com
   port: 6545
   admin_db: pgdog_admin
 ```

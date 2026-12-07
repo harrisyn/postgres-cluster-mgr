@@ -306,7 +306,7 @@ def cmd_validate(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
-        description="PostgreSQL HA control plane for the Serenity cluster.",
+        description="PostgreSQL HA control plane for a PostgreSQL cluster.",
     )
     p.add_argument("--config", help="path to cluster.yaml")
     sub = p.add_subparsers(dest="command", required=True)

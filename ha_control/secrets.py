@@ -5,8 +5,8 @@ often committed. Instead there is a secrets file, in libpq's
 `.pgpass` format, which the app points libpq at with `PGPASSFILE`.
 
     # /etc/ha-control/pgpass
-    10.1.0.3:5432:*:postgres:thepassword
-    10.1.1.12:6544:*:postgres:thepassword
+    10.0.0.1:5432:*:postgres:thepassword
+    10.0.0.2:6544:*:postgres:thepassword
 
 `PGPASSFILE` is honoured by libpq, so no password is ever passed on a
 command line (where it would show up in `ps`).

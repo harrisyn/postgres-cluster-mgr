@@ -3,14 +3,14 @@
 The app is built and tested. Two things must be in place before a
 switch can be performed, and one is outstanding.
 
-## 1. The `serenity_ha_admin` role (done on the primary)
+## 1. The `ha_admin` role (done on the primary)
 
 Applied to the primary. The standby needs the same role, but a standby
 is read-only and cannot create roles - so the role must be applied to
 the standby **while it is a primary**, i.e. right after it is promoted
 and before it is ever demoted again.
 
-The SQL is in `sql/02-ha-admin-role-final.sql`.
+The SQL is in `sql/create-admin-role.sql`.
 
 Two things about this PostgreSQL 17.7 build that the SQL accounts for:
 
@@ -26,7 +26,7 @@ Two things about this PostgreSQL 17.7 build that the SQL accounts for:
 Verified on the primary:
 
 ```
-serenity_ha_admin super=false createdb=true repl=true
+ha_admin super=false createdb=true repl=true
   alter_system=true signal=true promote=true
 ```
 
@@ -37,11 +37,11 @@ The role is not a superuser.
 `/etc/ha-control/pgpass`, in libpq's `.pgpass` format, mode 0600:
 
 ```
-10.1.0.3:5432:*:serenity_replica_ro:<password>
-10.1.1.12:6544:*:serenity_replica_ro:<password>
-10.1.0.3:5432:*:serenity_ha_admin:<password>
-10.1.1.12:6544:*:serenity_ha_admin:<password>
-dbpool.prod.serenity.health:6545:*:pgdog_admin:<password>
+10.0.0.1:5432:*:ha_monitor:<password>
+10.0.0.2:6544:*:ha_monitor:<password>
+10.0.0.1:5432:*:ha_admin:<password>
+10.0.0.2:6544:*:ha_admin:<password>
+dbpool.example.com:6545:*:pgdog_admin:<password>
 ```
 
 The app points libpq at it with `PGPASSFILE`, so no password is ever
@@ -56,11 +56,11 @@ an unreachable primary might still be running and accepting writes.
 The current state:
 
 - The primary's SSH port (22) **is** open on the private VLAN from
-  Dedi-2 and from Dedi-3.
-- **No key we hold authenticates to it.** The keys on Dedi-2
+  the standby host and from the app host.
+- **No key we hold authenticates to it.** The keys on the standby host
   (`/root/.ssh/`) and the keys in the operator's key directory were all
-  tried against `10.1.0.3` and against the public address
-  `37.27.44.162`, as `root` and as `ubuntu`. None were accepted.
+  tried against `10.0.0.1` and against the public address
+  `192.0.2.1`, as `root` and as `ubuntu`. None were accepted.
 
 What is needed: install a public key in the primary's
 `/root/.ssh/authorized_keys`, then copy the matching private key to
@@ -76,22 +76,22 @@ The app needs to reach **both** nodes over SSH:
   reversed.
 
 The standby is a Docker Swarm service
-(`serenity-pg-replica-espvxv`), so fencing it means
+(`my-postgres-replica`), so fencing it means
 `docker service update --replicas 0 <service>`, and the app must run
-on a node in the swarm - **Dedi-3**, where the Dokploy UI now lives.
+on a node in the swarm - **the app host**, where the Dokploy UI now lives.
 
-SSH to the primary must therefore work **from Dedi-3**, and the
-private key must be present on Dedi-3 at the path in `cluster.yaml`
-(`/root/.ssh/serenity_id_rsa`).
+SSH to the primary must therefore work **from the app host**, and the
+private key must be present on the app host at the path in `cluster.yaml`
+(`/root/.ssh/id_rsa`).
 
-### Why the app runs on Dedi-3 and not Dedi-2
+### Why the app runs on the app host and not the standby host
 
-- Dedi-3 is where the Dokploy UI and the `dokploy` swarm service run,
+- the app host is where the Dokploy UI and the `dokploy` swarm service run,
   so the app can be deployed as a Dokploy compose alongside everything
   else.
-- Dedi-3 can already reach both PostgreSQL nodes on the private VLAN:
-  `10.1.0.3:5432` and `10.1.1.12:6544` are both open from there.
-- Dedi-3's SSH **to the standby** works via the `kick_deploy_key`
+- the app host can already reach both PostgreSQL nodes on the private VLAN:
+  `10.0.0.1:5432` and `10.0.0.2:6544` are both open from there.
+- the app host's SSH **to the standby** works via the `kick_deploy_key`
   that is already installed there for cross-node administration.
 
 ## 4. The other prerequisite for a clean role reversal

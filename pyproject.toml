@@ -1,7 +1,7 @@
 [project]
 name = "ha-control"
 version = "1.0.0"
-description = "PostgreSQL HA control plane for the Serenity cluster"
+description = "PostgreSQL HA control plane for a PostgreSQL cluster"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0",

@@ -234,7 +234,7 @@ def quote(s: str) -> str:
 AUTO_CONF_LOCATIONS = (
     # Host paths for a Debian/Ubuntu host install.
     "/var/lib/postgresql/{major}/main/postgresql.auto.conf",
-    # Host path for the Serenity standby, which runs PostgreSQL in a
+    # Host path for the the standby, which runs PostgreSQL in a
     # container with the data directory bind-mounted.
     "/srv/pg-replica/{major}-main/postgresql.auto.conf",
     # The path inside the container, for when the app runs the command

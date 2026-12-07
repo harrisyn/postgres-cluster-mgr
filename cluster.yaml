@@ -1,7 +1,9 @@
-# ha-control - the Serenity production PostgreSQL cluster.
+# The cluster this control plane manages.
 #
-# The source of truth for the topology. `ha-control status` shows what
-# is actually running; `ha-control apply` reconciles this file with it.
+# The primary/replica/pooler topology - the source of truth.
+#
+# Copy this file to the app host as cluster.yaml and edit it for your
+# cluster. The example values are placeholders.
 #
 # allowed_roles is the ceiling on what the app may do with a node.
 # A node listed only as a replica can never be promoted - that is
@@ -12,41 +14,43 @@ primary: primary-1
 # Refuse to switch if a replica is more than this far behind.
 max_lag_bytes: 16777216
 
+# Where the pre-switch backups go (inside the container).
 backup_dir: /backups
 
 nodes:
   - name: primary-1
-    host: 10.1.0.3
-    public_host: 37.27.44.162
+    host: 10.0.0.1
+    public_host: 192.0.2.1
     port: 5432
     ssh_user: root
-    ssh_key: /root/.ssh/serenity_id_rsa
-    # The read-only monitoring role. It exists on both nodes and is
-    # allowed from anywhere, so the app can read cluster state without
-    # holding the superuser password.
-    superuser: serenity_replica_ro
+    ssh_key: /root/.ssh/id_rsa
+    # The read-only monitoring role. It should exist on every node and
+    # be allowed from the app's hosts, so the app can read cluster state
+    # without holding a superuser password.
+    superuser: ha_monitor
     # The administration role, used for pg_promote, pg_signal_backend
     # and pg_reload_conf. It is NOT a superuser.
-    admin_user: serenity_ha_admin
-    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    admin_user: ha_admin
+    databases: [appdb]
     allowed_roles: [primary, replica]
 
   - name: standby-1
-    host: 10.1.1.12
-    port: 6544
+    host: 10.0.0.2
+    port: 5432
     ssh_user: root
-    ssh_key: /root/.ssh/serenity_id_rsa
-    superuser: serenity_replica_ro
-    admin_user: serenity_ha_admin
-    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    ssh_key: /root/.ssh/id_rsa
+    superuser: ha_monitor
+    admin_user: ha_admin
+    databases: [appdb]
     allowed_roles: [replica, primary]
-    # This node runs PostgreSQL as a Docker Swarm service, not as a
-    # host install, so the app talks to the swarm rather than systemd.
-    service: serenity-pg-replica-espvxv
+    # Set this when the node runs PostgreSQL as a Docker Swarm service
+    # rather than as a host install. The app then fences it with
+    # `docker service update --replicas 0` instead of systemctl.
+    # service: my-postgres-replica
 
 pooler:
   name: pgdog
-  host: dbpool.prod.serenity.health
+  host: dbpool.example.com
   port: 6545
   admin_db: pgdog_admin
   admin_user: pgdog_admin

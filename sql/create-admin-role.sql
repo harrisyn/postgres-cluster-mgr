@@ -28,29 +28,29 @@
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'serenity_ha_admin') THEN
-        CREATE ROLE serenity_ha_admin LOGIN;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ha_admin') THEN
+        CREATE ROLE ha_admin LOGIN;
     END IF;
 END
 $$;
 
 -- Promote a standby.
-GRANT EXECUTE ON FUNCTION pg_promote(boolean, integer) TO serenity_ha_admin;
+GRANT EXECUTE ON FUNCTION pg_promote(boolean, integer) TO ha_admin;
 
 -- Quiesce the old primary: signal or terminate other backends.
-GRANT pg_signal_backend TO serenity_ha_admin;
+GRANT pg_signal_backend TO ha_admin;
 
 -- Read the cluster state (replication slots, pg_stat_replication, ...).
-GRANT pg_monitor TO serenity_ha_admin;
-GRANT pg_read_all_stats TO serenity_ha_admin;
+GRANT pg_monitor TO ha_admin;
+GRANT pg_read_all_stats TO ha_admin;
 
 -- Add a database to the replication set, and create a replication slot
 -- for a new replica.
-ALTER ROLE serenity_ha_admin CREATEDB REPLICATION;
+ALTER ROLE ha_admin CREATEDB REPLICATION;
 
 -- Reload the configuration after the app has edited
 -- postgresql.auto.conf over SSH.
-GRANT EXECUTE ON FUNCTION pg_reload_conf() TO serenity_ha_admin;
+GRANT EXECUTE ON FUNCTION pg_reload_conf() TO ha_admin;
 
 -- Verify. Note: this build has no has_privs_of_role(), so use
 -- pg_has_role() and has_function_privilege().
@@ -63,8 +63,8 @@ SELECT rolname,
        has_function_privilege(rolname, 'pg_promote(boolean,integer)', 'EXECUTE')
                                                              AS can_promote
 FROM pg_roles
-WHERE rolname = 'serenity_ha_admin';
+WHERE rolname = 'ha_admin';
 
 -- The pg_hba rule that lets the app's hosts in. The private VLAN
--- already has a rule for 10.1.0.0/16 and 10.1.1.0/24 with
+-- already has a rule for 10.0.0.0/8 and 10.0.0.0/8 with
 -- scram-sha-256, so no change is needed there.
