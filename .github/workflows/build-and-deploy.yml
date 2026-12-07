@@ -171,6 +171,8 @@ jobs:
           fi
           # /healthz is open - it is what the container healthcheck
           # calls - so it is enough to prove the new container is up.
+          # /readyz goes one step further: it proves the app can read
+          # its cluster configuration, which is what a bad mount breaks.
           healthy=0
           for i in $(seq 1 30); do
             if body=$(curl -sS --max-time 10 "${DOKPLOY_STATUS_URL}/healthz" 2>/dev/null); then
@@ -186,6 +188,14 @@ jobs:
           done
           if [ "$healthy" != "1" ]; then
             echo "the app did not come up in time" >&2
+            exit 1
+          fi
+
+          code=$(curl -sS --max-time 20 -o /tmp/ready.out -w '%{http_code}' \
+                 "${DOKPLOY_STATUS_URL}/readyz")
+          echo "ready: $(head -c 200 /tmp/ready.out)"
+          if [ "$code" != "200" ]; then
+            echo "the app cannot read its cluster configuration" >&2
             exit 1
           fi
 
@@ -205,11 +215,18 @@ jobs:
                    "${DOKPLOY_STATUS_URL}/api/session" 2>/dev/null \
                    | sed -n 's/.*"csrf": "\([^"]*\)".*/\1/p')
             if [ -n "$csrf" ]; then
-              code=$(curl -sS -b "$jar" -c "$jar" --max-time 10 -o /tmp/login.out \
+              # The body goes through stdin, so the passphrase is not on
+              # the command line, and python does the JSON quoting.
+              code=$(python -c '
+import json, os, sys
+sys.stdout.write(json.dumps({
+    "username": os.environ["HA_CONTROL_UI_USERNAME"],
+    "password": os.environ["HA_CONTROL_UI_PASSWORD"],
+}))' | curl -sS -b "$jar" -c "$jar" --max-time 10 -o /tmp/login.out \
                      -w '%{http_code}' -X POST "${DOKPLOY_STATUS_URL}/api/session" \
                      -H 'Content-Type: application/json' \
                      -H "X-CSRF-Token: ${csrf}" \
-                     -d "{\"username\":\"${HA_CONTROL_UI_USERNAME}\",\"password\":\"${HA_CONTROL_UI_PASSWORD}\"}")
+                     --data @-)
               if [ "$code" = "200" ]; then
                 break
               fi

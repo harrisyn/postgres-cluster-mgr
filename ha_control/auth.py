@@ -357,6 +357,12 @@ class RateLimiter:
             if len(history) >= self._max:
                 self._locked[key] = now + self._lockout
                 self._failures.pop(key, None)
+            # The table is keyed by address and user name, so a client
+            # that guesses many names could grow it without bound.
+            while len(self._failures) > 4096:
+                oldest = min(self._failures.items(),
+                             key=lambda kv: kv[1][-1] if kv[1] else 0)
+                self._failures.pop(oldest[0], None)
 
     def success(self, address: str, username: str) -> None:
         key = self._key(address, username)
@@ -419,11 +425,15 @@ class Authenticator:
     # -- reporting -------------------------------------------------------
 
     def status(self) -> dict:
-        """What the login page needs to know. Never a secret."""
+        """What the login page needs to know. Never a secret.
+
+        The operator name is not included: it is half of the
+        credential, and an anonymous caller has no business knowing
+        it.
+        """
         return {
             "configured": self.config.configured,
-            "username": self.config.username if self.config.configured
-            else None,
+            "username": None,
             "warnings": list(self.config.warnings),
         }
 
@@ -438,6 +448,8 @@ def _main(argv: list[str] | None = None) -> int:
                     "HA_CONTROL_UI_PASSWORD_HASH variable.",
     )
     parser.add_argument("password", nargs="?", help="the password to hash")
+    parser.add_argument("--hash", action="store_true",
+                        help="print a hash (the default action)")
     parser.add_argument("--rounds", type=int, default=PBKDF2_ROUNDS,
                         help=f"the number of iterations (default {PBKDF2_ROUNDS})")
     args = parser.parse_args(argv)

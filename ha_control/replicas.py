@@ -150,14 +150,28 @@ def execute_add_replica(
         ) from exc
 
     remote_dir = f"/var/lib/postgresql/ha-control/{name}"
-    t.ssh_exec(
-        host,
-        f"mkdir -p {remote_dir} && "
-        f"pg_basebackup -h {primary.host} -p {primary.port} "
-        f"-U {primary.superuser} -D {remote_dir} -Fp -Xs -P -R "
-        f"-S {slot}",
-        user="root", key=cluster.ssh_key_override, timeout=3600,
-    )
+    try:
+        t.ssh_exec(
+            host,
+            f"mkdir -p {remote_dir} && "
+            f"pg_basebackup -h {primary.host} -p {primary.port} "
+            f"-U {primary.superuser} -D {remote_dir} -Fp -Xs -P -R "
+            f"-S {slot}",
+            user="root", key=cluster.ssh_key_override, timeout=3600,
+        )
+    except Exception:
+        # The slot keeps the primary's WAL for a replica that does not
+        # exist. Drop it, or a failed clone fills the primary's disk.
+        try:
+            t.execute(
+                primary.dsn(),
+                "SELECT pg_drop_replication_slot("
+                f"'{slot}') WHERE EXISTS (SELECT 1 FROM "
+                f"pg_replication_slots WHERE slot_name = '{slot}')",
+            )
+        except t.SQLError:
+            pass
+        raise
 
     # 2. start it --------------------------------------------------------
     # primary_slot_name is what makes the standby keep using the slot

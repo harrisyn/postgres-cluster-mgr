@@ -28,6 +28,79 @@ def test_status_needs_a_session(client):
     assert body["code"] == "not_authenticated"
 
 
+def test_a_mutating_call_without_the_csrf_token_is_refused(client, cluster_file,
+                                                           fake_cluster):
+    """A cookie alone is not enough to drive the control plane.
+
+    SameSite is a *site* check, not an *origin* check: a sibling app
+    on the same domain is same-site, and its request would carry the
+    cookie. The CSRF token is what stops it.
+    """
+    client.login()
+    client.csrf = None
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 403
+    assert body["code"] == "bad_csrf"
+
+
+def test_a_mutating_call_with_a_wrong_csrf_token_is_refused(client,
+                                                             cluster_file,
+                                                             fake_cluster):
+    client.login()
+    client.csrf = "not-the-token"
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 403
+    assert body["code"] == "bad_csrf"
+
+
+def test_every_mutating_endpoint_checks_the_csrf_token(client, cluster_file,
+                                                        fake_cluster):
+    client.login()
+    for path, body in (
+        ("/api/switch/plan", {"target": "standby-1"}),
+        ("/api/switch", {"target": "standby-1", "confirm": "standby-1"}),
+        ("/api/replicas/plan", {"name": "r2", "host": "10.1.0.5"}),
+        ("/api/replicas", {"name": "r2", "host": "10.1.0.5",
+                            "confirm": "r2"}),
+    ):
+        client.csrf = "wrong"
+        status, _ = client.post(path, body)
+        assert status == 403, path
+        client.csrf = client.csrf  # keep the session cookie
+
+
+def test_the_switch_is_refused_without_a_csrf_token(client, cluster_file,
+                                                     fake_cluster):
+    client.login()
+    client.csrf = None
+    status, _ = client.post("/api/switch", {"target": "standby-1",
+                                             "confirm": "standby-1"})
+    assert status == 403
+
+
+def test_the_ready_probe_does_not_need_a_session(client, cluster_file,
+                                                 fake_cluster):
+    """It proves the configuration loads, and exposes no cluster data."""
+    status, body = client.get("/readyz")
+    assert status == 200
+    assert body["status"] == "ok"
+    assert "10.1.0.3" not in json.dumps(body)
+
+
+def test_the_ready_probe_fails_on_a_broken_configuration(client, monkeypatch):
+    from ha_control import config as cfg
+    monkeypatch.setattr(cfg, "DEFAULT_CONFIG_PATH", "/nonexistent/cluster.yaml")
+    status, body = client.get("/readyz")
+    assert status == 503
+    assert "configuration" in body["error"]
+
+
+def test_the_login_page_does_not_disclose_the_operator_name(client):
+    """The operator name is half of the credential."""
+    _, body = client.get("/api/session")
+    assert body["status"]["username"] is None
+
+
 def test_activity_needs_a_session(client):
     status, _ = client.get("/api/activity")
     assert status == 401

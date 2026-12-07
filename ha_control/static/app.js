@@ -147,7 +147,7 @@ function renderLoginStatus(status) {
   if (!status.configured) {
     rows.push(['is-bad', 'no UI credential is configured — the management API is closed']);
   } else {
-    rows.push(['', `operator account: ${status.username}`]);
+    rows.push(['', 'a credential is configured — sign in to continue']);
   }
   (status.warnings || []).forEach((w) => {
     const bad = /closed|not set|shorter/i.test(w);
@@ -220,8 +220,11 @@ function renderRail(d) {
   }
   const html = d.nodes.map((n, i) => {
     const isDown = !n.reachable;
-    const isPrimary = n.role === 'primary' && n.reachable;
-    const cls = isDown ? 'node node--down' : (isPrimary ? 'node node--primary' : 'node node--replica');
+    const isPrimary = n.writable;
+    const isReadOnly = !isDown && !isPrimary && n.in_recovery === false;
+    const cls = isDown ? 'node node--down'
+      : (isPrimary ? 'node node--primary'
+        : (isReadOnly ? 'node node--readonly' : 'node node--replica'));
     const lag = n.lag_bytes === null || n.lag_bytes === undefined
       ? '<span class="kv__v is-dim">—</span>'
       : `<span class="kv__v">${esc(bytes(n.lag_bytes))}</span>`;
@@ -238,7 +241,8 @@ function renderRail(d) {
       ? '<span class="kv__v is-ok">possible</span>'
       : '<span class="kv__v is-warn">base backup</span>';
 
-    const role = isDown ? 'unreachable' : (isPrimary ? 'primary' : 'replica');
+    const role = isDown ? 'unreachable' : (isPrimary ? 'primary'
+      : (isReadOnly ? 'read-only' : 'replica'));
 
     return `
       <article class="${cls}" style="animation-delay:${(i * 70) + 40}ms">
@@ -314,7 +318,6 @@ function switchCandidates(d) {
   return d.nodes.filter((n) => n.reachable && n.in_recovery === true
     && (n.allowed_roles || []).includes('primary'));
 }
-
 function renderSwitchPanel(d) {
   const body = $('#switch-body');
   const candidates = switchCandidates(d);

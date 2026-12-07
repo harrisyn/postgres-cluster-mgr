@@ -587,6 +587,8 @@ body {
 
 .node--down { border-color: rgba(255, 106, 92, .38); }
 
+.node--readonly { border-color: rgba(242, 181, 68, .3); }
+
 .node__head { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
 
 .node__name {
@@ -611,6 +613,7 @@ body {
 .node--primary .node__role { background: rgba(242, 181, 68, .16); color: var(--amber); }
 .node--replica .node__role { background: rgba(87, 169, 245, .14); color: var(--blue); }
 .node--down .node__role    { background: rgba(255, 106, 92, .14); color: var(--red); }
+.node--readonly .node__role { background: rgba(242, 181, 68, .1); color: #b98f3c; }
 
 .node__addr {
   font-family: var(--mono);

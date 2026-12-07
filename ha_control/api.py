@@ -76,7 +76,10 @@ def snapshot() -> dict:
             "public_host": node.public_host,
             "reachable": ns.reachable,
             "in_recovery": ns.in_recovery,
-            "role": "primary" if ns.in_recovery is False else "replica",
+            "role": "primary" if ns.writable else (
+                "read-only" if ns.in_recovery is False else "replica"),
+            "writable": ns.writable,
+            "read_only": ns.read_only,
             "version": ns.version,
             "lag_bytes": ns.lag_bytes,
             "lag_seconds": ns.lag_seconds,
@@ -93,8 +96,7 @@ def snapshot() -> dict:
     return {
         "primary": cluster.primary,
         "actual_primary": next(
-            (n["name"] for n in nodes
-             if n["reachable"] and n["in_recovery"] is False),
+            (n["name"] for n in nodes if n["writable"]),
             None,
         ),
         "nodes": nodes,
@@ -312,7 +314,7 @@ class JobRegistry:
             except Exception as exc:  # noqa: BLE001
                 job.state = "failed"
                 job.error = redact(str(exc))
-                job.log.append(traceback.format_exc(limit=3))
+                job.log.append(redact(traceback.format_exc(limit=3)))
             finally:
                 job.finished = ops.now_iso()
 
@@ -460,15 +462,26 @@ class Handler(BaseHTTPRequestHandler):
         morsel = jar.get(name)
         return morsel.value if morsel else None
 
+    def _trust_proxy(self) -> bool:
+        return os.environ.get("HA_CONTROL_TRUST_PROXY", "").strip().lower() in (
+            "1", "true", "yes", "on")
+
     def _address(self) -> str:
-        # Behind a reverse proxy the real client is in the forwarding
-        # header; the proxy sets it, so trust it only when the operator
-        # has said the app is behind a proxy.
-        if os.environ.get("HA_CONTROL_TRUST_PROXY", "").strip().lower() in (
-                "1", "true", "yes", "on"):
+        """The client address, for the sign-in lockout.
+
+        Behind a proxy the real client is in `X-Forwarded-For`, but
+        only the entry the *closest* proxy added can be trusted: a
+        client can send the header itself. Traefik appends the
+        address it saw to whatever the client sent, so the right-most
+        entry is the one the proxy added - the left-most one is the
+        client's own claim and must not be used for the lockout.
+        """
+        if self._trust_proxy():
             fwd = self.headers.get("X-Forwarded-For")
             if fwd:
-                return fwd.split(",")[0].strip()
+                entries = [e.strip() for e in fwd.split(",") if e.strip()]
+                if entries:
+                    return entries[-1]
         return self.client_address[0] if self.client_address else "unknown"
 
     def _is_secure(self) -> bool:
@@ -476,6 +489,9 @@ class Handler(BaseHTTPRequestHandler):
         forced = self.server.auth.config.secure_cookie
         if forced is not None:
             return forced
+        if not self._trust_proxy():
+            # The proxy is not trusted, so its header is not either.
+            return False
         proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
         return proto == "https"
 
@@ -525,6 +541,18 @@ class Handler(BaseHTTPRequestHandler):
         )
         return sess
 
+    def _require_session_and_csrf(self):
+        """Return the signed-in session, and prove the caller has it.
+
+        Every mutating endpoint goes through here. The CSRF token is
+        what stops another site on the same domain - a sibling app
+        behind the same proxy - from driving the control plane with
+        the operator's cookie.
+        """
+        sess = self._require_session()
+        self._require_csrf(sess)
+        return sess
+
     def _require_csrf(self, sess) -> None:
         self.server.auth.check_csrf(sess, self.headers.get("X-CSRF-Token"))
 
@@ -569,6 +597,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             self._json(200, {"status": "ok"})
+            return
+        if path == "/readyz":
+            self._api_ready()
             return
         if path == "/":
             self._send(302, b"", "text/plain",
@@ -642,6 +673,23 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "not found")
 
     # -- the endpoints ---------------------------------------------------
+
+    def _api_ready(self) -> None:
+        """Is the app able to read its configuration?
+
+        `/healthz` says the process is alive; this says the cluster
+        configuration loads. It exposes no cluster data - only whether
+        the file could be read and parsed - so it can stay open, and
+        the deploy check can use it to catch a bad mount.
+        """
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            print(f"ha-control: the configuration could not be loaded: "
+                  f"{redact(str(exc))}", flush=True)
+            self._error(503, "the cluster configuration could not be loaded")
+            return
+        self._json(200, {"status": "ok", "nodes": len(cluster.nodes)})
 
     def _api_session(self) -> None:
         """Who am I, and the CSRF token for this session."""
@@ -765,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_switch_plan(self) -> None:
         try:
-            sess = self._require_session()
+            sess = self._require_session_and_csrf()
             data = self._read_json()
         except ValueError as exc:
             self._error(400, str(exc))
@@ -801,7 +849,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_switch(self) -> None:
         try:
-            sess = self._require_session()
+            sess = self._require_session_and_csrf()
             data = self._read_json()
         except ValueError as exc:
             self._error(400, str(exc))
@@ -853,7 +901,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_replica_plan(self) -> None:
         try:
-            sess = self._require_session()
+            sess = self._require_session_and_csrf()
             data = self._read_json()
         except ValueError as exc:
             self._error(400, str(exc))
@@ -892,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_replica(self) -> None:
         try:
-            sess = self._require_session()
+            sess = self._require_session_and_csrf()
             data = self._read_json()
         except ValueError as exc:
             self._error(400, str(exc))

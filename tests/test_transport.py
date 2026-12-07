@@ -80,14 +80,21 @@ def test_the_value_is_base64_so_the_shell_cannot_see_it(monkeypatch):
 
 
 def test_the_container_prefix_names_the_container_only(monkeypatch):
-    """`docker exec <container> <path>` would run the file as a program."""
+    """`docker exec <container> <path>` would run the file as a program.
+
+    The `-i` matters too: without it `docker exec` does not attach
+    stdin, so the payload would never reach the file - and the old
+    setting would already have been deleted by the sed above it.
+    """
     ssh = FakeSSH(container="pg-replica-1")
     monkeypatch.setattr(t, "ssh_exec", ssh)
     t.set_recovery_settings(make_node(service="my-postgres-replica"),
                             {"default_transaction_read_only": "on"})
     script = ssh.commands[-1]
-    assert "PRE='docker exec pg-replica-1'" in script
+    assert "PRE='docker exec -i pg-replica-1'" in script
     assert "docker exec pg-replica-1 /var/lib" not in script
+    # The write has to be verified, not assumed.
+    assert "grep -qE" in script
 
 
 def test_a_setting_name_that_is_not_a_setting_is_refused(monkeypatch):

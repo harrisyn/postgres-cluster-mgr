@@ -287,7 +287,7 @@ def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
                     user=user, key=key, timeout=20, check=False,
                 )
                 if res.ok and res.out:
-                    return f"docker exec {container}", path
+                    return f"docker exec -i {container}", path
     return None
 
 
@@ -333,6 +333,12 @@ def set_recovery_settings(node, settings: dict[str, str]) -> str:
 
     # The script is built here, on the app side, so the remote shell
     # only ever sees a fixed shape.
+    #
+    # `-i` matters: without it `docker exec` does not attach stdin, so
+    # the payload would never reach the file - and the `sed` above has
+    # already deleted the old setting. The grep at the end is the
+    # check that the write actually happened: a silent no-op has to be
+    # a loud failure.
     script = f"""
 set -e
 F='{file_path}'
@@ -344,7 +350,12 @@ for K in {keys}; do
     run sed -i "/^[[:space:]]*$K[[:space:]]*=/d" "$F"
 done
 printf '%s' '{payload}' | base64 -d | run tee -a "$F" > /dev/null
-run grep -E '^(primary_conninfo|default_transaction_read_only)' "$F" || true
+for K in {keys}; do
+    run grep -qE "^[[:space:]]*$K[[:space:]]*=" "$F" || {{
+        echo "the setting $K was not written to $F" >&2
+        exit 1
+    }}
+done
 """
     ssh_exec(
         node.host, script, user=node.ssh_user, key=node.ssh_key,

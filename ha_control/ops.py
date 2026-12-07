@@ -58,11 +58,25 @@ class NodeStatus:
     databases: list[str] = field(default_factory=list)
     wal_log_hints: str | None = None
     data_checksums: bool | None = None
+    read_only: bool | None = None
     error: str | None = None
 
     @property
     def healthy(self) -> bool:
         return self.reachable and self.in_recovery is not None
+
+    @property
+    def writable(self) -> bool:
+        """Is this node accepting writes?
+
+        A node that is out of recovery but has
+        `default_transaction_read_only = on` is not a primary in any
+        useful sense - that is how the old primary is left after a
+        switch, and it must not be reported as the primary.
+        """
+        if self.in_recovery is not False:
+            return False
+        return self.read_only is not True
 
     def can_rewind(self) -> tuple[bool, str]:
         """Can this node be demoted and later rewound onto a new primary?
@@ -129,6 +143,9 @@ def inspect_node(node: Node) -> NodeStatus:
         st.wal_log_hints = t.scalar(node.dsn(), "SHOW wal_log_hints")
         st.data_checksums = _as_bool(
             t.scalar(node.dsn(), "SHOW data_checksums")
+        )
+        st.read_only = _as_bool(
+            t.scalar(node.dsn(), "SHOW default_transaction_read_only")
         )
         st.replay_lsn = t.scalar(node.dsn(), "SELECT pg_last_wal_replay_lsn()")
         st.wal_position = t.scalar(node.dsn(), "SELECT pg_current_wal_lsn()")
@@ -216,7 +233,7 @@ def inspect_cluster(cluster: Cluster) -> ClusterStatus:
     # no replicas streaming to report on.
     source = None
     for ns in status.nodes:
-        if ns.reachable and ns.in_recovery is False:
+        if ns.writable:
             source = ns
             break
     if source is None:

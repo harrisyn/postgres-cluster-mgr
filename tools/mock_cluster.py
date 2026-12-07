@@ -88,6 +88,8 @@ def fake_query(dsn: str, sql: str, timeout: int = 30):
         return _rows(["wal_log_hints"], [("off",)])
     if "data_checksums" in flat:
         return _rows(["data_checksums"], [("f",)])
+    if "default_transaction_read_only" in flat:
+        return _rows(["default_transaction_read_only"], [("off",)])
     if "pg_last_wal_replay_lsn" in flat:
         return _rows(["pg_last_wal_replay_lsn"], [("0/16B3748",)])
     if "pg_last_wal_receive_lsn" in flat:

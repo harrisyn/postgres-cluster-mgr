@@ -90,6 +90,11 @@ dry-run preview and typed confirmation the CLI has.
 `/healthz` stays **open** on purpose: the container healthcheck calls
 it, so it has to answer `200` whatever the console is doing.
 
+`/readyz` is open as well: it answers `200` when `cluster.yaml` loads
+and `503` when it does not. It exposes no cluster data — only whether
+the configuration could be read — so the deploy check can use it to
+catch a bad mount.
+
 To turn the console on, set at least one of these and restart the
 container:
 
@@ -420,6 +425,12 @@ pooler:
 | `HA_CONTROL_UI_LOCKOUT_SECONDS` | how long a lockout lasts (default `900`) |
 | `HA_CONTROL_UI_READ_ONLY` | `1` disables the mutating operations |
 | `HA_CONTROL_TRUST_PROXY` | `1` trusts `X-Forwarded-For` and `X-Forwarded-Proto` |
+
+`HA_CONTROL_TRUST_PROXY` should only be set when the app really is
+behind a proxy. It makes the app believe the forwarding headers: the
+client address for the sign-in lockout, and whether the session
+cookie gets the `Secure` flag. With it unset, the app uses the
+socket's peer address and never marks a cookie `Secure` on its own.
 
 With none of `HA_CONTROL_UI_PASSWORD`, `HA_CONTROL_UI_PASSWORD_HASH`
 or `HA_CONTROL_UI_PASSWORD_FILE` set, the console stays closed: the

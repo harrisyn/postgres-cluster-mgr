@@ -86,6 +86,7 @@ def fake_cluster(monkeypatch):
             st.version = "17.7"
             st.wal_log_hints = "off"
             st.data_checksums = False
+            st.read_only = False
             st.databases = ["appdb", "postgres"]
         else:
             st.reachable = True
@@ -93,6 +94,7 @@ def fake_cluster(monkeypatch):
             st.version = "17.7"
             st.wal_log_hints = "off"
             st.data_checksums = False
+            st.read_only = False
             st.databases = ["appdb", "postgres"]
             st.replay_lsn = "0/16B3748"
         return st
