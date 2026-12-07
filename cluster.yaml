@@ -1,0 +1,53 @@
+# ha-control - the Serenity production PostgreSQL cluster.
+#
+# The source of truth for the topology. `ha-control status` shows what
+# is actually running; `ha-control apply` reconciles this file with it.
+#
+# allowed_roles is the ceiling on what the app may do with a node.
+# A node listed only as a replica can never be promoted - that is
+# deliberate, and changing it is an explicit edit.
+
+primary: primary-1
+
+# Refuse to switch if a replica is more than this far behind.
+max_lag_bytes: 16777216
+
+backup_dir: /backups
+
+nodes:
+  - name: primary-1
+    host: 10.1.0.3
+    public_host: 37.27.44.162
+    port: 5432
+    ssh_user: root
+    ssh_key: /root/.ssh/serenity_id_rsa
+    # The read-only monitoring role. It exists on both nodes and is
+    # allowed from anywhere, so the app can read cluster state without
+    # holding the superuser password.
+    superuser: serenity_replica_ro
+    # The administration role, used for pg_promote, pg_signal_backend
+    # and pg_reload_conf. It is NOT a superuser.
+    admin_user: serenity_ha_admin
+    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    allowed_roles: [primary, replica]
+
+  - name: standby-1
+    host: 10.1.1.12
+    port: 6544
+    ssh_user: root
+    ssh_key: /root/.ssh/serenity_id_rsa
+    superuser: serenity_replica_ro
+    admin_user: serenity_ha_admin
+    databases: [provider_emr, nyaho_emr_prod, metabasedb]
+    allowed_roles: [replica, primary]
+    # This node runs PostgreSQL as a Docker Swarm service, not as a
+    # host install, so the app talks to the swarm rather than systemd.
+    service: serenity-pg-replica-espvxv
+
+pooler:
+  name: pgdog
+  host: dbpool.prod.serenity.health
+  port: 6545
+  admin_db: pgdog_admin
+  admin_user: pgdog_admin
+  enabled: true

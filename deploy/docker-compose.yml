@@ -1,0 +1,61 @@
+# ha-control - the PostgreSQL HA control plane, as deployed.
+#
+# This is the compose Dokploy deploys. The image comes from GHCR, built
+# by the CI workflow on every push to main.
+#
+# Dokploy's own deploy command does not pass --force-recreate, so the
+# compose row's `command` column in the Dokploy database carries it.
+# That is what makes a new :latest digest actually replace the running
+# container - without it, `pull_policy: always` pulls the image and
+# Compose leaves the old container running.
+#
+# The SSH key is mounted read-only. It only ever needs to:
+#   * stop/start PostgreSQL on a node (fencing, promoting)
+#   * write standby.signal / primary_conninfo / postgresql.auto.conf
+#   * run pg_basebackup for a new replica
+#
+# The .pgpass file holds the database passwords. It is never in git.
+
+services:
+  ha-control:
+    image: ghcr.io/harrisyn/ha-control:latest
+    container_name: ha-control
+    restart: unless-stopped
+    pull_policy: always
+    networks:
+      - dokploy-network
+    environment:
+      HA_CONTROL_CONFIG: /etc/ha-control/cluster.yaml
+      HA_CONTROL_PGPASSFILE: /etc/ha-control/pgpass
+      HA_CONTROL_BACKUP_DIR: /backups
+      HA_CONTROL_MAX_LAG_BYTES: "16777216"
+      HA_CONTROL_SSH_KEY: /root/.ssh/serenity_id_rsa
+      HA_CONTROL_API_PORT: "8080"
+    volumes:
+      - ./cluster.yaml:/etc/ha-control/cluster.yaml:ro
+      - ./pgpass:/etc/ha-control/pgpass:ro
+      - ./ssh:/root/.ssh:ro
+      - backups:/backups
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      - traefik.http.services.ha-control.loadbalancer.server.port=8080
+      - traefik.http.routers.ha-control.rule=Host(`ha.serenity.health`)
+      - traefik.http.routers.ha-control.entrypoints=websecure
+      - traefik.http.routers.ha-control.service=ha-control
+      - traefik.http.routers.ha-control.tls=true
+      - traefik.http.routers.ha-control.tls.certresolver=${CERT_RESOLVER:-letsencrypt-dns}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+networks:
+  dokploy-network:
+    external: true
+
+volumes:
+  backups:
+    name: ha-control-backups

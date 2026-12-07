@@ -1,0 +1,348 @@
+"""SQL and SSH transports.
+
+Two separate paths, because PostgreSQL operations and filesystem
+operations need different access:
+
+- **SQL** over the private VLAN for anything PostgreSQL itself can do.
+- **SSH** for the filesystem work: `standby.signal`, `primary_conninfo`,
+  the data directory, and fencing a node.
+
+Both are deliberately thin. The interesting logic lives in `ops.py`.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import shlex
+import subprocess
+from dataclasses import dataclass
+
+from . import secrets as _secrets
+
+# Point libpq at the .pgpass file before any connection is made, so
+# passwords never appear on a command line.
+_secrets.ensure_env()
+
+
+class SQLError(RuntimeError):
+    """A query failed."""
+
+
+class SSHError(RuntimeError):
+    """A remote command failed."""
+
+
+@dataclass
+class SQLResult:
+    columns: list[str]
+    rows: list[tuple]
+
+    def dicts(self) -> list[dict]:
+        return [dict(zip(self.columns, r)) for r in self.rows]
+
+    def scalar(self):
+        if not self.rows or not self.rows[0]:
+            return None
+        return self.rows[0][0]
+
+
+def _psql(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
+    """Run a query with psql in a machine-readable format.
+
+    Uses `-A -t -F` with a field separator that cannot appear in a
+    value, and `--csv` for the header so the column names survive.
+    """
+    cmd = [
+        "psql", dsn,
+        "-v", "ON_ERROR_STOP=1",
+        "--csv",
+        "-c", sql,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError as exc:
+        raise SQLError("psql is not installed on this host") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SQLError(f"query timed out after {timeout}s") from exc
+
+    if proc.returncode != 0:
+        raise SQLError((proc.stderr or proc.stdout or "query failed").strip())
+
+    out = proc.stdout.strip()
+    if not out:
+        return SQLResult([], [])
+
+    rows = list(csv.reader(io.StringIO(out)))
+    if not rows:
+        return SQLResult([], [])
+    header = [h.strip() for h in rows[0]]
+    body = [tuple(r) for r in rows[1:] if r]
+    return SQLResult(header, body)
+
+
+def query(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
+    return _psql(dsn, sql, timeout)
+
+
+def scalar(dsn: str, sql: str, timeout: int = 30):
+    return _psql(dsn, sql, timeout).scalar()
+
+
+def execute(dsn: str, sql: str, timeout: int = 60) -> str:
+    """Run a statement that returns nothing. Returns stdout."""
+    cmd = ["psql", dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SQLError(f"statement timed out after {timeout}s") from exc
+    if proc.returncode != 0:
+        raise SQLError((proc.stderr or proc.stdout or "statement failed").strip())
+    return proc.stdout.strip()
+
+
+def try_query(dsn: str, sql: str, timeout: int = 30) -> SQLResult | None:
+    """Run a query, returning None instead of raising.
+
+    Used for checks that are expected to fail on some nodes - a node
+    that is down should not abort a whole status collection.
+    """
+    try:
+        return _psql(dsn, sql, timeout)
+    except SQLError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# SSH
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SSHResult:
+    stdout: str
+    stderr: str
+    returncode: int
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    @property
+    def out(self) -> str:
+        return self.stdout.strip()
+
+
+def ssh_exec(
+    host: str,
+    command: str,
+    user: str = "root",
+    key: str | None = None,
+    timeout: int = 60,
+    check: bool = True,
+) -> SSHResult:
+    """Run a shell command on a remote host over SSH.
+
+    The command must be passed to the remote shell as a **single**
+    argument. Passing `["sh", "-c", command]` as separate argv elements
+    does not work: ssh joins the remote command with spaces and the
+    remote shell re-parses it, so `sh -c "a && b"` becomes
+    `sh -c a && b` - the `&&` then applies to the wrong command. That
+    silently breaks every command that uses `&&`, `||` or a redirect.
+
+    Passing the whole command as one argument avoids the re-parse.
+    It must NOT be `shlex.quote`d either - the remote shell then sees
+    the literal quote characters and treats the whole thing as one
+    word, so `test -f x && echo y` becomes a single argument and the
+    `&&` never separates the commands.
+    """
+    cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        "-o", "LogLevel=ERROR",
+    ]
+    if key:
+        cmd += ["-i", key]
+    # One argument, so the remote shell sees exactly this. It must not
+    # be quoted - the remote shell would then treat it as a single word.
+    cmd += [f"{user}@{host}", command]
+
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SSHError(f"ssh to {host} timed out after {timeout}s") from exc
+    except FileNotFoundError as exc:
+        raise SSHError("ssh is not installed on this host") from exc
+
+    res = SSHResult(proc.stdout, proc.stderr, proc.returncode)
+    if check and not res.ok:
+        raise SSHError(
+            f"command failed on {host} (rc={res.returncode}): "
+            f"{(res.stderr or res.stdout).strip()[:500]}"
+        )
+    return res
+
+
+def ssh_reachable(host: str, user: str = "root", key: str | None = None,
+                  timeout: int = 8) -> bool:
+    """Can we open an SSH connection and run a trivial command?"""
+    try:
+        res = ssh_exec(
+            host, "true", user=user, key=key, timeout=timeout, check=False
+        )
+        return res.ok
+    except SSHError:
+        return False
+
+
+def scp_to(local: str, remote: str, host: str, user: str = "root",
+           key: str | None = None, timeout: int = 60) -> None:
+    cmd = ["scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
+    if key:
+        cmd += ["-i", key]
+    cmd += [local, f"{user}@{host}:{remote}"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise SSHError(f"scp to {host} failed: {proc.stderr.strip()[:300]}")
+
+
+def quote(s: str) -> str:
+    return shlex.quote(s)
+
+
+# ---------------------------------------------------------------------------
+# Configuration changes that need the filesystem
+# ---------------------------------------------------------------------------
+
+# On PostgreSQL 17, `ALTER SYSTEM` is a superuser-only operation - the
+# `pg_write_all_settings` role that was proposed for it was never
+# implemented, so no role grants it. The control plane therefore edits
+# postgresql.auto.conf over SSH (it needs SSH to fence a node anyway)
+# and then calls pg_reload_conf().
+#
+# The file lives in the data directory, whose path differs between a
+# host install and a container.
+
+AUTO_CONF_LOCATIONS = (
+    # Host paths for a Debian/Ubuntu host install.
+    "/var/lib/postgresql/{major}/main/postgresql.auto.conf",
+    # Host path for the Serenity standby, which runs PostgreSQL in a
+    # container with the data directory bind-mounted.
+    "/srv/pg-replica/{major}-main/postgresql.auto.conf",
+    # The path inside the container, for when the app runs the command
+    # through `docker exec` rather than directly on the host.
+    "/var/lib/postgresql/data/postgresql.auto.conf",
+)
+
+
+def find_auto_conf(node, major: int = 17) -> str | None:
+    """Locate postgresql.auto.conf on a node, over SSH.
+
+    A node that runs PostgreSQL in a container has the file at a
+    different path on the host than inside the container, so each
+    candidate is tried on the host first and then inside the container.
+    """
+    key = node.ssh_key
+    user = node.ssh_user
+
+    for tmpl in AUTO_CONF_LOCATIONS:
+        path = tmpl.format(major=major)
+        res = ssh_exec(
+            node.host,
+            f"test -f {path} && echo {path}",
+            user=user, key=key, timeout=20, check=False,
+        )
+        if res.ok and res.out:
+            return res.out.strip().splitlines()[-1]
+
+    # Not on the host - look inside the container.
+    if node.is_service:
+        service = node.service or ""
+        cmd = (
+            f"docker ps --filter label=com.docker.swarm.service.name={service} "
+            f"--format '{{{{.Names}}}}' | head -1"
+        )
+        res = ssh_exec(node.host, cmd, user=user, key=key, timeout=20,
+                       check=False)
+        container = res.out.strip() if res.ok else ""
+        if container:
+            for tmpl in AUTO_CONF_LOCATIONS:
+                path = tmpl.format(major=major)
+                res = ssh_exec(
+                    node.host,
+                    f"docker exec {container} test -f {path} && echo {path}",
+                    user=user, key=key, timeout=20, check=False,
+                )
+                if res.ok and res.out:
+                    return f"docker exec {container} {path}"
+    return None
+
+
+def set_recovery_settings(node, settings: dict[str, str]) -> str:
+    """Write settings into postgresql.auto.conf on a node.
+
+    Values are written in the `key = 'value'` form that ALTER SYSTEM
+    uses, so the file stays compatible with `ALTER SYSTEM RESET` and
+    with `pg_file_settings`.
+
+    A backup of the original file is kept alongside it. The file is
+    edited in place with `sed` rather than rewritten, so a crash
+    mid-edit cannot leave PostgreSQL with a truncated config.
+
+    The path returned by `find_auto_conf` may be a `docker exec
+    <container> <path>` command, in which case the edit runs inside
+    the container.
+    """
+    path = find_auto_conf(node)
+    if not path:
+        raise SSHError(
+            f"could not find postgresql.auto.conf on {node.name} "
+            f"({node.host}) - looked in "
+            f"{', '.join(t.format(major=17) for t in AUTO_CONF_LOCATIONS)}"
+        )
+
+    # The file path, and the optional prefix needed to reach it.
+    if path.startswith("docker exec "):
+        parts = path.split(" ", 3)
+        prefix = "docker exec %s %s" % (parts[2], parts[3])
+        file_path = parts[3]
+    else:
+        prefix = ""
+        file_path = path
+
+    # Build the setting lines.
+    lines = []
+    for k, v in settings.items():
+        escaped = str(v).replace("'", "''")
+        lines.append(f"{k} = '{escaped}'")
+    block = "\\n".join(lines)
+    keys = " ".join(settings.keys())
+
+    # The script is built here, on the app side, so the remote shell
+    # only ever sees a fixed shape.
+    script = f"""
+set -e
+F='{file_path}'
+PRE='{prefix}'
+run() {{ if [ -n "$PRE" ]; then $PRE "$@"; else "$@"; fi; }}
+run cp -a "$F" "$F.ha-control.bak"
+run touch "$F"
+for K in {keys}; do
+    run sed -i "/^[[:space:]]*$K[[:space:]]*=/d" "$F"
+done
+printf '%s\\n' '{block}' | run tee -a "$F" > /dev/null
+run grep -E '^(primary_conninfo|default_transaction_read_only)' "$F" || true
+"""
+    res = ssh_exec(
+        node.host, script, user=node.ssh_user, key=node.ssh_key,
+        timeout=60, check=True,
+    )
+    return path

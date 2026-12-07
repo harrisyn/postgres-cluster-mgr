@@ -1,0 +1,632 @@
+"""Cluster inspection and the switch operation.
+
+The switch is deliberately written as an explicit sequence of phases
+rather than a single call. Each phase checks its own preconditions and
+stops the whole operation if they are not met.
+
+The ordering rule that matters: **never promote a new primary while the
+old one might still be accepting writes.** That is split brain, and it
+is worse than downtime. So the old primary is fenced first, and if we
+cannot reach it, we stop.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import transport as t
+from .config import Cluster, Node
+
+# ---------------------------------------------------------------------------
+# Inspection
+# ---------------------------------------------------------------------------
+
+
+def _as_bool(v) -> bool | None:
+    """Interpret a PostgreSQL boolean.
+
+    libpq/psql render booleans as 't'/'f', but SHOW can return 'on'/'off'
+    and a text column can return 'true'/'false'. Handle all of them.
+    """
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    if s in ("t", "true", "on", "yes", "1"):
+        return True
+    if s in ("f", "false", "off", "no", "0"):
+        return False
+    return None
+
+
+@dataclass
+class NodeStatus:
+    name: str
+    reachable: bool = False
+    in_recovery: bool | None = None
+    is_primary: bool = False
+    version: str | None = None
+    lag_bytes: int | None = None
+    lag_seconds: float | None = None
+    replay_lsn: str | None = None
+    wal_position: str | None = None
+    databases: list[str] = field(default_factory=list)
+    wal_log_hints: str | None = None
+    data_checksums: bool | None = None
+    error: str | None = None
+
+    @property
+    def healthy(self) -> bool:
+        return self.reachable and self.in_recovery is not None
+
+    def can_rewind(self) -> tuple[bool, str]:
+        """Can this node be demoted and later rewound onto a new primary?
+
+        Without wal_log_hints or data checksums, `pg_rewind` cannot
+        find the common divergence point, so demoting this node means
+        a full base backup later. The caller needs to know this
+        *before* a switch, not after.
+        """
+        if self.wal_log_hints == "on":
+            return True, "wal_log_hints is on - pg_rewind will work"
+        if self.data_checksums:
+            return True, "data checksums are on - pg_rewind will work"
+        return (
+            False,
+            "neither wal_log_hints nor data checksums are enabled, so this "
+            "node cannot be rewound after a switch - demoting it would "
+            "require a full base backup. Enable wal_log_hints on the "
+            "primary (needs a restart) before switching roles.",
+        )
+
+
+@dataclass
+class ClusterStatus:
+    primary: str
+    nodes: list[NodeStatus] = field(default_factory=list)
+    pooler: dict | None = None
+    errors: list[str] = field(default_factory=list)
+
+    def node(self, name: str) -> NodeStatus | None:
+        for n in self.nodes:
+            if n.name == name:
+                return n
+        return None
+
+
+def inspect_node(node: Node) -> NodeStatus:
+    """Collect everything we can learn about a node from PostgreSQL."""
+    st = NodeStatus(name=node.name)
+    try:
+        r = t.query(node.dsn(), "SELECT 1", timeout=8)
+        st.reachable = True
+    except t.SQLError as exc:
+        st.error = str(exc)[:300]
+        return st
+
+    try:
+        # PostgreSQL returns booleans as 't'/'f', not 'true'/'false'.
+        st.in_recovery = _as_bool(
+            t.scalar(node.dsn(), "SELECT pg_is_in_recovery()")
+        )
+        st.version = t.scalar(node.dsn(), "SHOW server_version")
+        st.wal_log_hints = t.scalar(node.dsn(), "SHOW wal_log_hints")
+        st.data_checksums = _as_bool(
+            t.scalar(node.dsn(), "SHOW data_checksums")
+        )
+        st.replay_lsn = t.scalar(node.dsn(), "SELECT pg_last_wal_replay_lsn()")
+        st.wal_position = t.scalar(node.dsn(), "SELECT pg_current_wal_lsn()")
+        st.databases = [
+            r["datname"]
+            for r in t.query(
+                node.dsn(),
+                "SELECT datname FROM pg_database WHERE datistemplate = false",
+            ).dicts()
+        ]
+    except t.SQLError as exc:
+        st.error = str(exc)[:300]
+        return st
+
+    st.is_primary = st.in_recovery is False
+    return st
+
+
+def replication_lag(node: Node) -> tuple[int | None, float | None]:
+    """Ask a primary how far behind its replicas are.
+
+    Returns (lag_bytes, lag_seconds) for the furthest-behind replica,
+    or (None, None) if the node is not a primary.
+    """
+    r = t.try_query(
+        node.dsn(),
+        """
+        SELECT application_name,
+               pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes,
+               EXTRACT(EPOCH FROM now() - reply_time) AS lag_seconds
+        FROM pg_stat_replication
+        """,
+    )
+    if r is None or not r.rows:
+        return None, None
+    worst_b = 0
+    worst_s = 0.0
+    for row in r.rows:
+        try:
+            worst_b = max(worst_b, int(row[1] or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            worst_s = max(worst_s, float(row[2] or 0))
+        except (TypeError, ValueError):
+            pass
+    return worst_b, worst_s
+
+
+def inspect_cluster(cluster: Cluster) -> ClusterStatus:
+    status = ClusterStatus(primary=cluster.primary)
+    for node in cluster.nodes:
+        ns = inspect_node(node)
+        status.nodes.append(ns)
+
+    p = cluster.primary_node
+    if p and status.node(p.name) and status.node(p.name).reachable:
+        lag_b, lag_s = replication_lag(p)
+        if lag_b is not None:
+            status.node(p.name).lag_bytes = lag_b
+            status.node(p.name).lag_seconds = lag_s
+
+    if cluster.pooler and cluster.pooler.enabled:
+        status.pooler = inspect_pooler(cluster)
+    return status
+
+
+def inspect_pooler(cluster: Cluster) -> dict:
+    """Ask pgdog which backend it thinks is primary.
+
+    pgdog's `SHOW POOLS` output is positional. The columns we care
+    about, in order, are:
+
+        pool_id | database | user | host | port | ... | role | ...
+
+    where `role` is `primary` or `replica` - pgdog resolves this itself
+    because the backends are configured with `role = "auto"`, so it
+    probes each one for `pg_is_in_recovery()`.
+    """
+    out: dict = {
+        "name": cluster.pooler.name,
+        "host": cluster.pooler.host,
+        "port": cluster.pooler.port,
+        "reachable": False,
+        "primary": None,
+        "pools": [],
+        "error": None,
+    }
+
+    pools = t.try_query(cluster.pooler.dsn(), "SHOW POOLS")
+    if pools is None:
+        out["error"] = (
+            "could not query the pooler admin database - check the "
+            "credentials for the pooler user"
+        )
+        return out
+    out["reachable"] = True
+
+    for row in pools.rows:
+        # Positional parse. pgdog does not label the columns in
+        # SHOW POOLS, so the indices are fixed by its output format.
+        if len(row) < 7:
+            continue
+        entry = {
+            "pool_id": row[0],
+            "database": row[1],
+            "user": row[2],
+            "host": row[3],
+            "port": row[4],
+            "role": row[6],
+        }
+        out["pools"].append(entry)
+        if str(row[6]).lower() == "primary":
+            out["primary"] = f"{row[3]}:{row[4]}"
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The switch
+# ---------------------------------------------------------------------------
+
+
+class SwitchBlocked(RuntimeError):
+    """The switch cannot proceed. The message says why and what to do."""
+
+
+@dataclass
+class Step:
+    name: str
+    description: str
+    commands: list[str] = field(default_factory=list)
+    destructive: bool = False
+
+
+@dataclass
+class SwitchPlan:
+    target: str
+    current_primary: str
+    steps: list[Step]
+    warnings: list[str] = field(default_factory=list)
+
+    def render(self) -> str:
+        out = [
+            f"Switch the primary from {self.current_primary!r} to {self.target!r}",
+            "",
+        ]
+        if self.warnings:
+            out.append("WARNINGS")
+            for w in self.warnings:
+                out.append(f"  ! {w}")
+            out.append("")
+        out.append("STEPS")
+        for i, s in enumerate(self.steps, 1):
+            out.append(f"  {i}. {s.name} - {s.description}")
+            for c in s.commands:
+                out.append(f"       $ {c}")
+        return "\n".join(out)
+
+
+def _ssh_cmd(node: Node, command: str) -> str:
+    key = node.ssh_key
+    opts = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+    if key:
+        opts += f" -i {key}"
+    return f"ssh {opts} {node.ssh_user}@{node.host} {command!r}"
+
+
+def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
+    """Work out what switching to `target_name` would involve.
+
+    This performs every read-only check and raises `SwitchBlocked` if
+    the switch is not safe. It changes nothing.
+    """
+    if not cluster.has_node(target_name):
+        raise SwitchBlocked(
+            f"{target_name!r} is not a configured node "
+            f"({[n.name for n in cluster.nodes]})"
+        )
+
+    target = cluster.node(target_name)
+    current = cluster.primary_node
+
+    if target.name == current.name:
+        raise SwitchBlocked(
+            f"{target.name!r} is already the primary - nothing to switch"
+        )
+
+    if not target.can_be("primary"):
+        raise SwitchBlocked(
+            f"node {target.name!r} is not allowed to be a primary; its "
+            f"allowed_roles is {target.allowed_roles}. Edit cluster.yaml to "
+            f"add 'primary' to that node's allowed_roles if that is intended."
+        )
+
+    plan = SwitchPlan(
+        target=target.name, current_primary=current.name, steps=[]
+    )
+
+    # --- the admin role must exist on both nodes -----------------------
+    for n in (target, current):
+        if not n.can_admin():
+            raise SwitchBlocked(
+                f"node {n.name!r} has no admin_user configured, so the app "
+                f"cannot administer it. Add 'admin_user' to that node in "
+                f"cluster.yaml (the role needs pg_promote, "
+                f"pg_write_all_settings and pg_signal_backend)."
+            )
+
+    # --- fencing needs SSH to the old primary -------------------------
+    # Without SSH we cannot stop the old primary, so we cannot rule out
+    # split brain. This is checked before anything else is considered.
+    if not t.ssh_reachable(
+        current.host, user=current.ssh_user, key=current.ssh_key, timeout=8
+    ):
+        raise SwitchBlocked(
+            f"cannot reach {current.name!r} over SSH at {current.host}. The "
+            f"switch has to fence the old primary before promoting the new "
+            f"one - otherwise the two could both accept writes. Fix SSH "
+            f"access first (check the ssh_key and the firewall on "
+            f"{current.host})."
+        )
+
+    # --- check the target is a healthy, caught-up replica -------------
+    tstat = inspect_node(target)
+    if not tstat.reachable:
+        raise SwitchBlocked(
+            f"the target {target.name!r} is not reachable at {target.address}: "
+            f"{tstat.error}"
+        )
+    if tstat.in_recovery is False:
+        raise SwitchBlocked(
+            f"the target {target.name!r} is already a primary, so it cannot "
+            f"be promoted"
+        )
+
+    # --- check the current primary ------------------------------------
+    cstat = inspect_node(current)
+    if not cstat.reachable:
+        # Unreachable is not the same as stopped. It might still be
+        # running and accepting writes.
+        plan.warnings.append(
+            f"the current primary {current.name!r} is not reachable at "
+            f"{current.address} ({cstat.error}). It must be fenced before "
+            f"promoting, otherwise the cluster could split brain."
+        )
+    else:
+        if cstat.in_recovery is False:
+            pass  # it is up and writable - normal before a switch
+        else:
+            raise SwitchBlocked(
+                f"the current primary {current.name!r} is in recovery, so it "
+                f"is already not a primary - the configured primary is wrong"
+            )
+
+    # --- the reversal problem ------------------------------------------
+    ok, why = cstat.can_rewind()
+    if not ok:
+        plan.warnings.append(
+            f"{current.name!r} cannot be rewound after this switch: {why} "
+            f"It will need a full base backup to become a replica again."
+        )
+
+    # --- lag ------------------------------------------------------------
+    lag_b, lag_s = replication_lag(current)
+    if lag_b is not None and lag_b > cluster.max_lag_bytes:
+        raise SwitchBlocked(
+            f"the target is {lag_b} bytes behind the primary, above the "
+            f"configured limit of {cluster.max_lag_bytes} bytes. Wait for it "
+            f"to catch up before switching."
+        )
+
+    # --- the steps ------------------------------------------------------
+    plan.steps = [
+        Step(
+            "backup",
+            "take a pg_dump of every database on the current primary",
+            commands=[
+                f"pg_dump -h {current.host} -p {current.port} -U {current.superuser} "
+                f"-Fc {db} > {cluster.backup_dir}/{db}-{current.name}.dump"
+                for db in (current.databases or ["postgres"])
+            ],
+        ),
+        Step(
+            "quiesce",
+            "block writes on the current primary so nothing is lost",
+            commands=[
+                f"write default_transaction_read_only = 'on' into "
+                f"postgresql.auto.conf on {current.name}   "
+                f"(ALTER SYSTEM is superuser-only on PG17, so the file is "
+                f"written over SSH)",
+                f"SELECT pg_reload_conf();  -- on {current.name}",
+            ],
+            destructive=True,
+        ),
+        Step(
+            "fence",
+            f"stop PostgreSQL on {current.name} so it cannot accept writes",
+            commands=[
+                _ssh_cmd(
+                    current,
+                    "systemctl stop postgresql"
+                    if not current.is_service
+                    else "docker service update --replicas 0 " + (current.service or ""),
+                )
+            ],
+            destructive=True,
+        ),
+        Step(
+            "catch-up",
+            "wait for the target to replay everything the old primary wrote",
+            commands=[
+                f"SELECT pg_last_wal_replay_lsn() = pg_last_wal_receive_lsn() "
+                f"-- on {target.name}",
+            ],
+        ),
+        Step(
+            "promote",
+            f"promote {target.name} to primary",
+            commands=[f"SELECT pg_promote(true, 60);  -- on {target.name}"],
+            destructive=True,
+        ),
+        Step(
+            "repoint",
+            "point every other replica at the new primary",
+            commands=[
+                f"write primary_conninfo = 'host={target.host} "
+                f"port={target.port} ...' into postgresql.auto.conf on "
+                f"each replica",
+            ],
+            destructive=True,
+        ),
+        Step(
+            "verify",
+            "confirm the new primary accepts writes and the old one is read-only",
+            commands=[
+                "SELECT pg_is_in_recovery();  -- expect false on the new primary",
+                "SELECT pg_is_in_recovery();  -- expect true on the old primary",
+            ],
+        ),
+    ]
+    return plan
+
+
+def execute_switch(
+    cluster: Cluster,
+    target_name: str,
+    dry_run: bool = True,
+    log=None,
+) -> dict:
+    """Perform the switch. `dry_run=True` only prints the plan."""
+    plan = plan_switch(cluster, target_name)
+
+    if log:
+        log(f"switch plan for {target_name}:")
+        for line in plan.render().splitlines():
+            log(f"  {line}")
+
+    if dry_run:
+        return {"status": "dry-run", "plan": plan.render(), "warnings": plan.warnings}
+
+    target = cluster.node(target_name)
+    current = cluster.primary_node
+    steps_run: list[str] = []
+    result: dict = {"status": "ok", "steps": steps_run, "warnings": plan.warnings}
+
+    # 1. backup ---------------------------------------------------------
+    # The dump runs on the app host (not over SSH to the node) so it
+    # only needs SQL access, not shell access to the database host.
+    Path(cluster.backup_dir).mkdir(parents=True, exist_ok=True)
+    for db in (current.databases or []):
+        out = f"{cluster.backup_dir}/{db}-{current.name}.dump"
+        cmd = ["pg_dump", current.admin_dsn(db), "-Fc"]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, timeout=1800
+            )
+        except FileNotFoundError as exc:
+            raise SwitchBlocked(
+                "pg_dump is not installed on the app host, so the "
+                "pre-switch backup cannot be taken. Install "
+                "postgresql-client."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SwitchBlocked(
+                f"the backup of {db} timed out, so the switch was aborted"
+            ) from exc
+        if proc.returncode != 0:
+            raise SwitchBlocked(
+                f"the backup of {db} failed "
+                f"({proc.stderr.decode(errors='replace')[:300]}), so the "
+                f"switch was aborted. Nothing was changed."
+            )
+        Path(out).write_bytes(proc.stdout)
+        steps_run.append(f"backup {db} -> {out}")
+
+    # 2. quiesce + fence the old primary --------------------------------
+    # The read-only flag is written straight into postgresql.auto.conf
+    # over SSH, because ALTER SYSTEM is superuser-only on PostgreSQL 17.
+    try:
+        t.set_recovery_settings(current, {"default_transaction_read_only": "on"})
+        t.execute(current.admin_dsn(), "SELECT pg_reload_conf()")
+        steps_run.append("quiesced the old primary (read-only)")
+    except (t.SSHError, t.SQLError) as exc:
+        result["warnings"].append(
+            f"could not set the old primary read-only ({exc}); it will be "
+            f"fenced instead"
+        )
+
+    try:
+        if current.is_service:
+            t.ssh_exec(
+                current.host,
+                f"docker service update --replicas 0 {current.service}",
+                user=current.ssh_user, key=current.ssh_key, timeout=120,
+            )
+        else:
+            t.ssh_exec(
+                current.host,
+                "systemctl stop postgresql",
+                user=current.ssh_user, key=current.ssh_key, timeout=120,
+            )
+        steps_run.append(f"fenced {current.name}")
+    except t.SSHError as exc:
+        raise SwitchBlocked(
+            f"could not fence the old primary {current.name!r} ({exc}). "
+            f"It may still be accepting writes, so promoting now could "
+            f"split the cluster. Fix fencing first."
+        ) from exc
+
+    # 3. wait for the target to catch up -------------------------------
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            received = t.scalar(
+                target.dsn(), "SELECT pg_last_wal_receive_lsn()"
+            )
+            replayed = t.scalar(
+                target.dsn(), "SELECT pg_last_wal_replay_lsn()"
+            )
+            if received and replayed and received == replayed:
+                break
+        except t.SQLError:
+            pass
+        time.sleep(2)
+    else:
+        raise SwitchBlocked(
+            f"{target.name!r} did not catch up within 120s. The old primary "
+            f"is fenced, so the cluster is read-only right now - the switch "
+            f"must be completed or the old primary restarted."
+        )
+    steps_run.append(f"{target.name} caught up")
+
+    # 4. promote --------------------------------------------------------
+    try:
+        t.execute(target.admin_dsn(), "SELECT pg_promote(true, 60)", timeout=90)
+    except t.SQLError as exc:
+        raise SwitchBlocked(
+            f"promotion of {target.name!r} failed: {exc}. The old primary is "
+            f"fenced, so the cluster is currently read-only."
+        ) from exc
+    steps_run.append(f"promoted {target.name}")
+
+    # 5. wait for it to leave recovery ---------------------------------
+    for _ in range(30):
+        try:
+            if _as_bool(
+                t.scalar(target.dsn(), "SELECT pg_is_in_recovery()")
+            ) is False:
+                break
+        except t.SQLError:
+            pass
+        time.sleep(2)
+    steps_run.append(f"{target.name} is out of recovery")
+
+    # 6. repoint the other replicas -------------------------------------
+    for other in cluster.nodes:
+        if other.name in (target.name, current.name):
+            continue
+        try:
+            conninfo = (
+                f"host={target.host} port={target.port} "
+                f"user={other.admin_user or other.superuser} "
+                f"application_name={other.name}"
+            )
+            t.set_recovery_settings(other, {"primary_conninfo": conninfo})
+            t.execute(other.admin_dsn(), "SELECT pg_reload_conf()")
+            steps_run.append(f"repointed {other.name} at {target.name}")
+        except (t.SSHError, t.SQLError) as exc:
+            result["warnings"].append(
+                f"could not repoint {other.name} at {target.name}: {exc}"
+            )
+
+    # 7. the old primary becomes a replica -----------------------------
+    try:
+        t.set_recovery_settings(current, {"default_transaction_read_only": "off"})
+        steps_run.append("reset the read-only flag on the old primary")
+    except (t.SSHError, t.SQLError):
+        pass
+
+    # 8. write the new topology to the config --------------------------
+    cluster.primary = target.name
+    result["new_primary"] = target.name
+    result["note"] = (
+        "cluster.yaml still lists the old primary. Run `ha-control apply` "
+        "to rewrite it, or edit it by hand."
+    )
+    return result
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")

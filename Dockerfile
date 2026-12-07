@@ -1,0 +1,28 @@
+FROM python:3.12-slim
+
+# postgresql-client gives us psql; openssh-client gives us ssh.
+# Neither needs to be run as root at runtime except for the SSH key.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      postgresql-client \
+      openssh-client \
+      ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+COPY ha_control ./ha_control
+RUN pip install --no-cache-dir .
+
+RUN mkdir -p /etc/ha-control /backups
+VOLUME ["/backups"]
+
+ENV HA_CONTROL_CONFIG=/etc/ha-control/cluster.yaml
+
+EXPOSE 8080
+
+# The container runs the read-only status API. The CLI is invoked with
+# `docker exec ha-control ha-control <command>` when a switch or a
+# topology change is needed.
+CMD ["python", "-m", "ha_control.api"]

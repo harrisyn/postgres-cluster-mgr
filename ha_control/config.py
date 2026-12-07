@@ -1,0 +1,272 @@
+"""Cluster topology model.
+
+The YAML file is the source of truth. Everything else in the app works
+from these objects, and `validate()` refuses to hand back a config that
+could produce split brain or an unreachable cluster.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_CONFIG_PATH = Path(
+    os.environ.get("HA_CONTROL_CONFIG", "/etc/ha-control/cluster.yaml")
+)
+
+# Roles a node may hold. A node's `allowed_roles` is the ceiling on
+# what the app is permitted to do with it.
+ROLE_PRIMARY = "primary"
+ROLE_REPLICA = "replica"
+
+
+class ConfigError(ValueError):
+    """The configuration is not usable as written."""
+
+
+@dataclass
+class Node:
+    name: str
+    host: str
+    port: int
+    ssh_user: str = "root"
+    ssh_key: str | None = None
+    superuser: str = "postgres"
+    databases: list[str] = field(default_factory=list)
+    allowed_roles: list[str] = field(default_factory=lambda: [ROLE_REPLICA])
+    public_host: str | None = None
+    # A swarm service name - these are not host installs, they are
+    # containers managed by `docker service`, so the app must talk to
+    # the swarm rather than to systemd.
+    service: str | None = None
+    # The name of the postgres process inside the container.
+    process_name: str = "postgres"
+    # The role used for administrative operations (promote, ALTER
+    # SYSTEM, signal). Monitoring uses `superuser`; administration uses
+    # this one. If it is not set, the app refuses to perform any
+    # mutating operation on this node.
+    admin_user: str | None = None
+
+    @property
+    def is_service(self) -> bool:
+        return self.service is not None
+
+    @property
+    def address(self) -> str:
+        return f"{self.host}:{self.port}"
+
+    def dsn(self, database: str = "postgres") -> str:
+        # libpq keyword/value DSN: no URL-encoding surprises.
+        # The password comes from PGPASSFILE - never from the YAML,
+        # which is committed and readable.
+        return (
+            f"host={self.host} port={self.port} dbname={database} "
+            f"user={self.superuser} sslmode=prefer "
+            f"connect_timeout=5 application_name=ha-control"
+        )
+
+    def admin_dsn(self, database: str = "postgres") -> str:
+        """A DSN using the administrative role."""
+        user = self.admin_user or self.superuser
+        return (
+            f"host={self.host} port={self.port} dbname={database} "
+            f"user={user} sslmode=prefer "
+            f"connect_timeout=5 application_name=ha-control"
+        )
+
+    def can_admin(self) -> bool:
+        return bool(self.admin_user)
+
+    def can_be(self, role: str) -> bool:
+        return role in self.allowed_roles
+
+
+@dataclass
+class Pooler:
+    name: str
+    host: str
+    port: int
+    admin_db: str = "pgdog_admin"
+    admin_user: str = "pgdog_admin"
+    enabled: bool = True
+
+    def dsn(self) -> str:
+        return (
+            f"host={self.host} port={self.port} dbname={self.admin_db} "
+            f"user={self.admin_user} sslmode=prefer "
+            f"connect_timeout=5 application_name=ha-control"
+        )
+
+
+@dataclass
+class Cluster:
+    primary: str
+    nodes: list[Node]
+    pooler: Pooler | None = None
+    max_lag_bytes: int = 16 * 1024 * 1024
+    backup_dir: str = "/var/backups/ha-control"
+    ssh_key_override: str | None = None
+
+    def node(self, name: str) -> Node:
+        for n in self.nodes:
+            if n.name == name:
+                return n
+        raise KeyError(f"no node named {name!r} in the configuration")
+
+    def has_node(self, name: str) -> bool:
+        return any(n.name == name for n in self.nodes)
+
+    @property
+    def primary_node(self) -> Node:
+        return self.node(self.primary)
+
+    @property
+    def replicas(self) -> list[Node]:
+        return [n for n in self.nodes if n.name != self.primary]
+
+    def node_for_role(self, role: str) -> list[Node]:
+        return [n for n in self.nodes if n.can_be(role)]
+
+    def validate(self) -> None:
+        if not self.nodes:
+            raise ConfigError("no nodes are configured")
+
+        names = [n.name for n in self.nodes]
+        dupes = {n for n in names if names.count(n) > 1}
+        if dupes:
+            raise ConfigError(f"duplicate node names: {sorted(dupes)}")
+
+        if self.primary not in names:
+            raise ConfigError(
+                f"primary {self.primary!r} is not one of the configured nodes "
+                f"({names})"
+            )
+
+        primary = self.primary_node
+        if not primary.can_be(ROLE_PRIMARY):
+            raise ConfigError(
+                f"node {primary.name!r} is the configured primary but its "
+                f"allowed_roles is {primary.allowed_roles}, which does not "
+                f"include {ROLE_PRIMARY!r}"
+            )
+
+        if not primary.allowed_roles:
+            raise ConfigError(f"node {primary.name!r} has an empty allowed_roles")
+
+        for n in self.nodes:
+            if not n.allowed_roles:
+                raise ConfigError(f"node {n.name!r} has an empty allowed_roles")
+            bad = set(n.allowed_roles) - {ROLE_PRIMARY, ROLE_REPLICA}
+            if bad:
+                raise ConfigError(
+                    f"node {n.name!r} has unknown roles {sorted(bad)}; "
+                    f"valid roles are {ROLE_PRIMARY!r} and {ROLE_REPLICA!r}"
+                )
+            if n.name != self.primary and ROLE_PRIMARY not in n.allowed_roles:
+                # A replica that may never be promoted is fine, but it must
+                # not claim to be a replica it cannot be.
+                pass
+
+        if self.pooler is not None and self.pooler.enabled:
+            if not self.pooler.host:
+                raise ConfigError("the pooler is enabled but has no host")
+
+        if self.max_lag_bytes <= 0:
+            raise ConfigError("max_lag_bytes must be positive")
+
+
+def _node_from_dict(d: dict[str, Any]) -> Node:
+    allowed = d.get("allowed_roles") or [ROLE_REPLICA]
+    if isinstance(allowed, str):
+        allowed = [allowed]
+    return Node(
+        name=d["name"],
+        host=d["host"],
+        port=int(d.get("port", 5432)),
+        ssh_user=d.get("ssh_user", "root"),
+        ssh_key=d.get("ssh_key"),
+        superuser=d.get("superuser", "postgres"),
+        databases=list(d.get("databases") or []),
+        allowed_roles=list(allowed),
+        public_host=d.get("public_host"),
+        service=d.get("service"),
+        process_name=d.get("process_name", "postgres"),
+        admin_user=d.get("admin_user"),
+    )
+
+
+def load(path: str | Path | None = None) -> Cluster:
+    p = Path(path) if path else DEFAULT_CONFIG_PATH
+    if not p.exists():
+        raise ConfigError(f"configuration file not found: {p}")
+    raw = yaml.safe_load(p.read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{p} does not contain a mapping")
+
+    nodes = [_node_from_dict(d) for d in raw.get("nodes") or []]
+    if "primary" not in raw:
+        raise ConfigError(f"{p} does not set 'primary'")
+
+    pooler = None
+    if raw.get("pooler"):
+        pd = raw["pooler"]
+        pooler = Pooler(
+            name=pd.get("name", "pooler"),
+            host=pd["host"],
+            port=int(pd.get("port", 6432)),
+            admin_db=pd.get("admin_db", "pgdog_admin"),
+            admin_user=pd.get("admin_user", "pgdog_admin"),
+            enabled=bool(pd.get("enabled", True)),
+        )
+
+    cluster = Cluster(
+        primary=raw["primary"],
+        nodes=nodes,
+        pooler=pooler,
+        max_lag_bytes=int(raw.get("max_lag_bytes", 16 * 1024 * 1024)),
+        backup_dir=raw.get("backup_dir", "/var/backups/ha-control"),
+        ssh_key_override=os.environ.get("HA_CONTROL_SSH_KEY"),
+    )
+    cluster.validate()
+    return cluster
+
+
+def dump(cluster: Cluster, path: str | Path) -> Path:
+    """Write the config back out in the canonical form."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    doc: dict[str, Any] = {
+        "primary": cluster.primary,
+        "max_lag_bytes": cluster.max_lag_bytes,
+        "backup_dir": cluster.backup_dir,
+        "nodes": [],
+    }
+    for n in sorted(cluster.nodes, key=lambda x: x.name):
+        entry: dict[str, Any] = {
+            "name": n.name,
+            "host": n.host,
+            "port": n.port,
+            "ssh_user": n.ssh_user,
+            "superuser": n.superuser,
+            "databases": n.databases,
+            "allowed_roles": n.allowed_roles,
+        }
+        for k in ("ssh_key", "public_host", "service", "process_name"):
+            v = getattr(n, k)
+            if v:
+                entry[k] = v
+        doc["nodes"].append(entry)
+    if cluster.pooler:
+        doc["pooler"] = {
+            "name": cluster.pooler.name,
+            "host": cluster.pooler.host,
+            "port": cluster.pooler.port,
+            "admin_db": cluster.pooler.admin_db,
+            "admin_user": cluster.pooler.admin_user,
+            "enabled": cluster.pooler.enabled,
+        }
+    p.write_text(yaml.safe_dump(doc, sort_keys=False, default_flow_style=False))
+    return p

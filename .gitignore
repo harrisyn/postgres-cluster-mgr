@@ -1,0 +1,20 @@
+# Secrets - never commit these.
+pgpass
+ssh/
+*.pem
+*.key
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Editors
+.vscode/
+.idea/
+*.swp
