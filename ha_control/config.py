@@ -178,6 +178,23 @@ class Cluster:
             raise ConfigError("max_lag_bytes must be positive")
 
 
+def _env_int(name: str, default: int) -> int:
+    """An integer from the environment, falling back to the YAML value.
+
+    The environment wins, because that is what the compose file and the
+    deployment set. A value that is not a number falls back rather than
+    taking the process down - a typo in a limit must not make the
+    status endpoint fail.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        return int(default)
+
+
 def _node_from_dict(d: dict[str, Any]) -> Node:
     allowed = d.get("allowed_roles") or [ROLE_REPLICA]
     if isinstance(allowed, str):
@@ -226,8 +243,10 @@ def load(path: str | Path | None = None) -> Cluster:
         primary=raw["primary"],
         nodes=nodes,
         pooler=pooler,
-        max_lag_bytes=int(raw.get("max_lag_bytes", 16 * 1024 * 1024)),
-        backup_dir=raw.get("backup_dir", "/var/backups/ha-control"),
+        max_lag_bytes=_env_int("HA_CONTROL_MAX_LAG_BYTES",
+                               raw.get("max_lag_bytes", 16 * 1024 * 1024)),
+        backup_dir=os.environ.get("HA_CONTROL_BACKUP_DIR")
+        or raw.get("backup_dir", "/var/backups/ha-control"),
         ssh_key_override=os.environ.get("HA_CONTROL_SSH_KEY"),
     )
     cluster.validate()
@@ -254,7 +273,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "databases": n.databases,
             "allowed_roles": n.allowed_roles,
         }
-        for k in ("ssh_key", "public_host", "service", "process_name"):
+        for k in ("ssh_key", "public_host", "service", "process_name",
+                  "admin_user"):
             v = getattr(n, k)
             if v:
                 entry[k] = v

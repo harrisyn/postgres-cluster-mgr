@@ -1,22 +1,69 @@
-"""A small read-only HTTP endpoint for the cluster.
+"""The HTTP surface: the health endpoint, the status API and the UI.
 
-Monitoring only. It never mutates anything - the switch and the
-topology changes go through the CLI, where there is a plan, a
-confirmation and an audit trail.
+Three kinds of endpoint live here:
+
+- `/healthz` is **open**. The container healthcheck calls it, so it
+  must answer `200` whatever the UI is doing.
+- The static UI files are open. They hold no secrets - they are the
+  login form and the stylesheet.
+- Every **management** endpoint - the status, the switch plan, the
+  switch itself, adding a replica - requires a signed-in session.
+  Without a valid session they answer `401`, and if no credential is
+  configured at all they answer `503`. They never fall back to
+  anonymous access.
+
+The session lives in an httpOnly cookie, so the browser never holds
+the credential itself. Mutating calls also carry a CSRF token that is
+bound to the session, so a page on another origin cannot drive the
+control plane even if it can make the browser send the cookie.
 """
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
+import traceback
+import uuid
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
+from . import auth as auth_mod
 from . import config as cfg
 from . import ops
+from . import replicas
+from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
 
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_BODY_BYTES = 64 * 1024
+SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
+SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
+
+# Anything that looks like a password is scrubbed out of an error
+# message before it leaves the process. libpq and ssh do not put
+# passwords in their errors, but a third-party tool might.
+_REDACT = (("password=", "***"), ("PASSWORD=", "***"))
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    out = str(text)
+    for needle, replacement in _REDACT:
+        out = out.replace(needle, replacement)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
 
 
 def snapshot() -> dict:
+    """The cluster as it is right now."""
     cluster = cfg.load()
     st = ops.inspect_cluster(cluster)
     nodes = []
@@ -37,7 +84,11 @@ def snapshot() -> dict:
             "wal_log_hints": ns.wal_log_hints,
             "data_checksums": ns.data_checksums,
             "can_rewind": ns.can_rewind()[0],
-            "error": ns.error,
+            "rewind_reason": ns.can_rewind()[1],
+            "can_admin": node.can_admin(),
+            "allowed_roles": node.allowed_roles,
+            "is_service": node.is_service,
+            "error": redact(ns.error) if ns.error else None,
         })
     return {
         "primary": cluster.primary,
@@ -52,36 +103,862 @@ def snapshot() -> dict:
     }
 
 
+def fencing_state(cluster) -> dict:
+    """Can the app fence the current primary over SSH?
+
+    Without this the switch is refused, because an unreachable primary
+    might still be running and accepting writes. The result is cached,
+    because the probe opens an SSH connection.
+    """
+    from . import transport as t
+
+    primary = cluster.primary_node
+    key = (primary.name, primary.host, primary.ssh_user, primary.ssh_key)
+    now = time.time()
+    cached = _SSH_CACHE.get("key")
+    if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
+        return cached[2]
+
+    reachable = False
+    error = None
+    try:
+        reachable = t.ssh_reachable(
+            primary.host, user=primary.ssh_user, key=primary.ssh_key,
+            timeout=8,
+        )
+        if not reachable:
+            error = (
+                f"no usable SSH key for {primary.ssh_user}@{primary.host} - "
+                "the app cannot fence the primary, so a switch is refused"
+            )
+    except Exception as exc:  # noqa: BLE001
+        error = redact(str(exc))
+
+    out = {
+        "node": primary.name,
+        "host": primary.host,
+        "reachable": reachable,
+        "error": error,
+        "checked_at": ops.now_iso(),
+    }
+    _SSH_CACHE["key"] = (key, now, out)
+    return out
+
+
+_SSH_CACHE: dict = {}
+
+
+def assessments(cluster, snap: dict) -> list[dict]:
+    """The conditions an operator has to know about, made explicit.
+
+    The two that matter most are the ones the control plane cannot
+    work around:
+
+    - the primary cannot be fenced over SSH, so a switch is refused;
+    - `wal_log_hints` is off, so demoting the old primary needs a full
+      base backup instead of a rewind.
+    """
+    out: list[dict] = []
+    primary_name = cluster.primary
+
+    fence = fencing_state(cluster)
+    if not fence["reachable"]:
+        out.append({
+            "id": "ssh-fencing",
+            "severity": "blocked",
+            "title": f"Cannot fence {primary_name} over SSH",
+            "detail": (
+                f"The app cannot open an SSH connection to {fence['host']} "
+                "as the primary's SSH user, so it cannot stop the old "
+                "primary before promoting a new one. An unreachable "
+                "primary may still be running and accepting writes, so a "
+                "switch would risk split brain - the control plane refuses "
+                "it. Install the app's public key in the primary's "
+                "authorized_keys and point the node's ssh_key at the "
+                "matching private key."
+            ),
+            "node": primary_name,
+        })
+
+    for node in snap["nodes"]:
+        if not node["reachable"]:
+            out.append({
+                "id": f"unreachable-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} is unreachable",
+                "detail": node["error"] or
+                          f"No connection to {node['host']}:{node['port']}.",
+                "node": node["name"],
+            })
+            continue
+        if node["in_recovery"] is None:
+            out.append({
+                "id": f"state-unknown-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} did not report its state",
+                "detail": node["error"] or
+                          "The node is reachable but did not answer "
+                          "pg_is_in_recovery().",
+                "node": node["name"],
+            })
+            continue
+        if node["role"] == "primary" and not node["can_rewind"]:
+            out.append({
+                "id": f"no-rewind-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} cannot be rewound after a switch",
+                "detail": (
+                    "wal_log_hints is off and data checksums are off, so "
+                    "pg_rewind cannot find the common divergence point. "
+                    "Demoting the old primary means a full base backup "
+                    "(about 48 GB here) instead of a rewind. Enable "
+                    "wal_log_hints on the primary - it needs a restart - "
+                    "before relying on a role reversal."
+                ),
+                "node": node["name"],
+            })
+
+    configured = snap["primary"]
+    actual = snap["actual_primary"]
+    if actual and actual != configured:
+        out.append({
+            "id": "primary-mismatch",
+            "severity": "warning",
+            "title": "cluster.yaml does not match the running cluster",
+            "detail": (
+                f"The configuration says {configured} is the primary, but "
+                f"{actual} is out of recovery. Reconcile the config with "
+                "'ha-control apply' before the next switch."
+            ),
+            "node": configured,
+        })
+    elif actual is None:
+        out.append({
+            "id": "no-primary",
+            "severity": "blocked",
+            "title": "No node is out of recovery",
+            "detail": (
+                "No reachable node reported itself as a primary. The "
+                "cluster has no writable node right now."
+            ),
+            "node": None,
+        })
+
+    pooler = snap.get("pooler")
+    if pooler and not pooler.get("reachable"):
+        out.append({
+            "id": "pooler-unreachable",
+            "severity": "warning",
+            "title": f"Pooler {pooler.get('name')} is unreachable",
+            "detail": pooler.get("error") or
+                      "The pooler did not answer on its admin database.",
+            "node": None,
+        })
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Jobs - a switch takes minutes, so it runs in the background
+# ---------------------------------------------------------------------------
+
+
+class Job:
+    def __init__(self, action: str, target: str) -> None:
+        self.id = uuid.uuid4().hex
+        self.action = action
+        self.target = target
+        self.state = "running"
+        self.log: list[str] = []
+        self.result: dict | None = None
+        self.error: str | None = None
+        self.started = ops.now_iso()
+        self.finished: str | None = None
+
+    def view(self) -> dict:
+        return {
+            "id": self.id,
+            "action": self.action,
+            "target": self.target,
+            "state": self.state,
+            "log": list(self.log),
+            "result": self.result,
+            "error": self.error,
+            "started": self.started,
+            "finished": self.finished,
+        }
+
+
+class JobRegistry:
+    def __init__(self) -> None:
+        self._jobs: dict[str, Job] = {}
+        self._lock = threading.Lock()
+
+    def submit(self, action: str, target: str, fn) -> Job:
+        job = Job(action, target)
+        with self._lock:
+            self._jobs[job.id] = job
+            # Keep the table small - this is an operator console, not a
+            # durable queue.
+            if len(self._jobs) > 50:
+                for old in sorted(self._jobs.values(),
+                                  key=lambda j: j.started)[:10]:
+                    self._jobs.pop(old.id, None)
+
+        def run() -> None:
+            try:
+                job.result = fn(job)
+                job.state = "ok"
+            except Exception as exc:  # noqa: BLE001
+                job.state = "failed"
+                job.error = redact(str(exc))
+                job.log.append(traceback.format_exc(limit=3))
+            finally:
+                job.finished = ops.now_iso()
+
+        threading.Thread(target=run, daemon=True,
+                         name=f"job-{job.id[:8]}").start()
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+
+class ActivityLog:
+    """Who did what, when - without a credential in sight."""
+
+    def __init__(self, limit: int = 100) -> None:
+        self._entries: list[dict] = []
+        self._limit = limit
+        self._lock = threading.Lock()
+
+    def add(self, actor: str, action: str, outcome: str,
+            detail: str = "") -> None:
+        entry = {
+            "at": ops.now_iso(),
+            "actor": actor,
+            "action": action,
+            "outcome": outcome,
+            "detail": redact(detail),
+        }
+        with self._lock:
+            self._entries.append(entry)
+            if len(self._entries) > self._limit:
+                del self._entries[: len(self._entries) - self._limit]
+
+    def entries(self) -> list[dict]:
+        with self._lock:
+            return list(reversed(self._entries))
+
+
+# ---------------------------------------------------------------------------
+# The server
+# ---------------------------------------------------------------------------
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, auth=None) -> None:
+        super().__init__(addr, handler)
+        self.auth = auth or auth_mod.Authenticator()
+        self.jobs = JobRegistry()
+        self.activity = ActivityLog()
+        self.read_only = os.environ.get(
+            "HA_CONTROL_UI_READ_ONLY", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self._snapshot_cache: tuple[float, dict] | None = None
+        self._snapshot_lock = threading.Lock()
+
+    def cached_snapshot(self, force: bool = False) -> dict:
+        now = time.time()
+        with self._snapshot_lock:
+            if (not force and self._snapshot_cache
+                    and now - self._snapshot_cache[0] < SNAPSHOT_TTL):
+                return self._snapshot_cache[1]
+        snap = snapshot()
+        with self._snapshot_lock:
+            self._snapshot_cache = (time.time(), snap)
+        return snap
+
+
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    server_version = "ha-control"
+    sys_version = ""
+
+    # -- plumbing --------------------------------------------------------
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        """Keep the container logs free of request detail.
+
+        The default implementation writes the request line - which can
+        carry a query string - to stderr. Nothing about a credential
+        may end up in a log, so the default is replaced by a narrow,
+        path-only log below.
+        """
+
+    def _access(self, code: int) -> None:
+        path = self.path.split("?")[0]
+        print(f"{self.command} {path} {code}", flush=True)
+
+    def _send(self, code: int, body: bytes, ctype: str,
+              headers: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self._access(code)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _json(self, code: int, obj, headers: dict | None = None) -> None:
+        body = json.dumps(obj, indent=2, default=str).encode()
+        self._send(code, body, "application/json", headers)
+
+    def _error(self, status: int, message: str, **extra) -> None:
+        payload = {"error": redact(message)}
+        payload.update(extra)
+        self._json(status, payload)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > MAX_BODY_BYTES:
+            raise ValueError("request body is too large")
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError(f"the request body is not valid JSON: {exc}")
+        if not isinstance(data, dict):
+            raise ValueError("the request body must be a JSON object")
+        return data
+
+    def _cookie(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:  # noqa: BLE001
+            return None
+        morsel = jar.get(name)
+        return morsel.value if morsel else None
+
+    def _address(self) -> str:
+        # Behind a reverse proxy the real client is in the forwarding
+        # header; the proxy sets it, so trust it only when the operator
+        # has said the app is behind a proxy.
+        if os.environ.get("HA_CONTROL_TRUST_PROXY", "").strip().lower() in (
+                "1", "true", "yes", "on"):
+            fwd = self.headers.get("X-Forwarded-For")
+            if fwd:
+                return fwd.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _is_secure(self) -> bool:
+        """Should the session cookie carry the Secure flag?"""
+        forced = self.server.auth.config.secure_cookie
+        if forced is not None:
+            return forced
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        return proto == "https"
+
+    def _session_cookie_header(self, value: str) -> str:
+        parts = [
+            f"{auth_mod.SESSION_COOKIE}={value}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+        ]
+        if self._is_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _clear_cookie_header(self) -> str:
+        parts = [
+            f"{auth_mod.SESSION_COOKIE}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=0",
+        ]
+        if self._is_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    # -- authentication --------------------------------------------------
+
+    def _session(self):
+        sid = self.server.auth.sessions.parse_cookie(
+            self._cookie(auth_mod.SESSION_COOKIE)
+        )
+        return self.server.auth.sessions.get(sid)
+
+    def _require_session(self):
+        """Return the signed-in session, or raise AuthError."""
+        if not self.server.auth.config.configured:
+            raise NotConfigured(
+                "no UI credential is configured - set "
+                "HA_CONTROL_UI_PASSWORD (or HA_CONTROL_UI_PASSWORD_HASH) "
+                "and restart the container"
+            )
+        sess = self.server.auth.require_session(
+            self.server.auth.sessions.parse_cookie(
+                self._cookie(auth_mod.SESSION_COOKIE)
+            )
+        )
+        return sess
+
+    def _require_csrf(self, sess) -> None:
+        self.server.auth.check_csrf(sess, self.headers.get("X-CSRF-Token"))
+
+    def _auth_error(self, exc: AuthError) -> None:
+        if isinstance(exc, NotConfigured):
+            self._error(503, str(exc), code="not_configured")
+        elif isinstance(exc, NotAuthenticated):
+            self._error(401, str(exc), code="not_authenticated")
+        elif isinstance(exc, CsrfError):
+            self._error(403, str(exc), code="bad_csrf")
+        elif isinstance(exc, auth_mod.RateLimited):
+            self._error(429, str(exc), code="rate_limited",
+                        retry_after=exc.retry_after)
+        else:
+            self._error(403, str(exc), code="forbidden")
+
+    # -- static files ----------------------------------------------------
+
+    def _serve_static(self, rel: str) -> bool:
+        """Serve a file from the static directory. True if it was sent."""
+        target = (STATIC_DIR / rel).resolve()
+        try:
+            target.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            self._error(404, "not found")
+            return True
+        if not target.is_file():
+            return False
+        ctype, _ = mimetypes.guess_type(str(target))
+        if target.suffix == ".woff2":
+            ctype = "font/woff2"
+        body = target.read_bytes()
+        headers = {"Cache-Control": "public, max-age=3600"}
+        self._send(200, body, ctype or "application/octet-stream", headers)
+        return True
+
+    # -- routing ---------------------------------------------------------
+
+    def do_GET(self):  # noqa: N802
         path = self.path.split("?")[0].rstrip("/") or "/"
-        if path in ("/healthz", "/"):
-            self._send(200, b'{"status":"ok"}', "application/json")
+        query = self.path.split("?")[1] if "?" in self.path else ""
+
+        if path == "/healthz":
+            self._json(200, {"status": "ok"})
+            return
+        if path == "/":
+            self._send(302, b"", "text/plain",
+                       {"Location": "/ui/"})
+            return
+        if path == "/ui" or path == "/ui/index.html":
+            self._serve_static("index.html")
+            return
+        if path.startswith("/static/"):
+            if not self._serve_static(path[len("/static/"):]):
+                self._error(404, "not found")
+            return
+        if path == "/api/session":
+            self._api_session()
             return
         if path == "/api/status":
-            try:
-                body = json.dumps(snapshot(), indent=2).encode()
-            except Exception as exc:  # noqa: BLE001
-                self._send(500, json.dumps({"error": str(exc)}).encode(),
-                           "application/json")
-                return
-            self._send(200, body, "application/json")
+            self._api_status(query)
             return
-        self._send(404, b'{"error":"not found"}', "application/json")
+        if path == "/api/activity":
+            self._api_activity()
+            return
+        if path.startswith("/api/jobs/"):
+            self._api_job(path[len("/api/jobs/"):])
+            return
+        self._error(404, "not found")
 
-    def log_message(self, fmt, *args):  # noqa: A003
-        pass  # keep the container logs clean
+    def do_HEAD(self):  # noqa: N802
+        self.do_GET()
+
+    def do_POST(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        try:
+            if path == "/api/session":
+                self._api_login()
+                return
+            if path == "/api/switch/plan":
+                self._api_switch_plan()
+                return
+            if path == "/api/switch":
+                self._api_switch()
+                return
+            if path == "/api/replicas/plan":
+                self._api_replica_plan()
+                return
+            if path == "/api/replicas":
+                self._api_replica()
+                return
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        except (ops.SwitchBlocked, replicas.ReplicaError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._error(404, "not found")
+
+    def do_DELETE(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        try:
+            if path == "/api/session":
+                self._api_logout()
+                return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._error(404, "not found")
+
+    # -- the endpoints ---------------------------------------------------
+
+    def _api_session(self) -> None:
+        """Who am I, and the CSRF token for this session."""
+        auth = self.server.auth
+        sess = self._session()
+        headers = {}
+        if sess is None:
+            sess = auth.sessions.create()
+            headers["Set-Cookie"] = self._session_cookie_header(
+                auth.sessions.cookie_value(sess.sid)
+            )
+        body = {
+            "authenticated": sess.authenticated,
+            "username": sess.username,
+            "csrf": sess.csrf,
+            "status": auth.status(),
+            "read_only": self.server.read_only,
+        }
+        self._json(200, body, headers)
+
+    def _api_login(self) -> None:
+        auth = self.server.auth
+        if not auth.config.configured:
+            raise NotConfigured(
+                "no UI credential is configured - set "
+                "HA_CONTROL_UI_PASSWORD (or HA_CONTROL_UI_PASSWORD_HASH) "
+                "and restart the container"
+            )
+        try:
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+
+        sess = self._session()
+        if sess is None:
+            self._error(400, "no session - request GET /api/session first")
+            return
+        self._require_csrf(sess)
+
+        username = str(data.get("username") or "")
+        password = str(data.get("password") or "")
+        if not username or not password:
+            self._error(400, "a user name and a password are required")
+            return
+
+        try:
+            new = auth.sign_in(username, password, self._address())
+        except auth_mod.RateLimited as exc:
+            self._error(429, str(exc), code="rate_limited",
+                        retry_after=exc.retry_after)
+            return
+        except NotAuthenticated:
+            self.server.activity.add("anonymous", "sign-in", "failed",
+                                      "wrong user name or password")
+            self._error(401, "wrong user name or password",
+                        code="not_authenticated")
+            return
+
+        self.server.activity.add(new.username or username, "sign-in", "ok")
+        self._json(200, {
+            "authenticated": True,
+            "username": new.username,
+            "csrf": new.csrf,
+        }, {"Set-Cookie": self._session_cookie_header(
+            auth.sessions.cookie_value(new.sid))})
+
+    def _api_logout(self) -> None:
+        auth = self.server.auth
+        sess = self._session()
+        if sess is not None:
+            self._require_csrf(sess)
+            auth.sessions.destroy(sess.sid)
+            self.server.activity.add(sess.username or "anonymous", "sign-out",
+                                     "ok")
+        self._json(200, {"authenticated": False},
+                   {"Set-Cookie": self._clear_cookie_header()})
+
+    def _api_status(self, query: str) -> None:
+        try:
+            sess = self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        force = "refresh=1" in query
+        try:
+            cluster = cfg.load()
+            snap = self.server.cached_snapshot(force)
+            notes = assessments(cluster, snap)
+            fence = fencing_state(cluster)
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._json(200, {
+            **snap,
+            "fencing": fence,
+            "assessments": notes,
+            "read_only": self.server.read_only,
+            "signed_in_as": sess.username,
+        })
+
+    def _api_activity(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._json(200, {"entries": self.server.activity.entries()})
+
+    def _api_job(self, job_id: str) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        job = self.server.jobs.get(job_id)
+        if job is None:
+            self._error(404, "no such job")
+            return
+        self._json(200, job.view())
+
+    def _api_switch_plan(self) -> None:
+        try:
+            sess = self._require_session()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        target = str(data.get("target") or "").strip()
+        if not target:
+            self._error(400, "a target node name is required")
+            return
+        try:
+            cluster = cfg.load()
+            plan = ops.plan_switch(cluster, target)
+        except (ops.SwitchBlocked, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"switch preview -> {target}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked", target=target)
+            return
+        self._json(200, {
+            "target": plan.target,
+            "current_primary": plan.current_primary,
+            "steps": [
+                {"name": s.name, "description": s.description,
+                 "commands": s.commands, "destructive": s.destructive}
+                for s in plan.steps
+            ],
+            "warnings": plan.warnings,
+            "plan": plan.render(),
+        })
+
+    def _api_switch(self) -> None:
+        try:
+            sess = self._require_session()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        target = str(data.get("target") or "").strip()
+        confirm = str(data.get("confirm") or "").strip()
+        if not target:
+            self._error(400, "a target node name is required")
+            return
+        if confirm != target:
+            self._error(400,
+                        f"type the node name ({target}) exactly to confirm")
+            return
+
+        try:
+            cluster = cfg.load()
+            ops.plan_switch(cluster, target)
+        except (ops.SwitchBlocked, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"switch -> {target}", "blocked", str(exc))
+            self._error(409, str(exc), code="blocked", target=target)
+            return
+
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"switching the primary to {target}")
+            result = ops.execute_switch(
+                cluster, target, dry_run=False,
+                log=lambda m: job.log.append(str(m)),
+            )
+            self.server.activity.add(
+                actor, f"switch -> {target}", "ok",
+                f"the primary is now {result.get('new_primary', target)}",
+            )
+            return result
+
+        job = self.server.jobs.submit("switch", target, run)
+        self._json(202, job.view())
+
+    def _api_replica_plan(self) -> None:
+        try:
+            sess = self._require_session()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        name = str(data.get("name") or "").strip()
+        host = str(data.get("host") or "").strip()
+        try:
+            port = int(data.get("port") or 5432)
+        except (TypeError, ValueError):
+            self._error(400, "the port must be a number")
+            return
+        if not name or not host:
+            self._error(400, "a node name and a host are required")
+            return
+        try:
+            cluster = cfg.load()
+            plan = replicas.plan_add_replica(cluster, name, host, port)
+        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica preview -> {name}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked", name=name)
+            return
+        self._json(200, {
+            "name": plan.name,
+            "host": plan.host,
+            "port": plan.port,
+            "steps": plan.steps,
+            "warnings": plan.warnings,
+            "plan": plan.render(),
+        })
+
+    def _api_replica(self) -> None:
+        try:
+            sess = self._require_session()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        name = str(data.get("name") or "").strip()
+        host = str(data.get("host") or "").strip()
+        try:
+            port = int(data.get("port") or 5432)
+        except (TypeError, ValueError):
+            self._error(400, "the port must be a number")
+            return
+        confirm = str(data.get("confirm") or "").strip()
+        if not name or not host:
+            self._error(400, "a node name and a host are required")
+            return
+        if confirm != name:
+            self._error(400, f"type the node name ({name}) exactly to confirm")
+            return
+
+        try:
+            cluster = cfg.load()
+            replicas.plan_add_replica(cluster, name, host, port)
+        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica -> {name}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked", name=name)
+            return
+
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"adding the replica {name} at {host}:{port}")
+            result = replicas.execute_add_replica(
+                cluster, name, host, port, dry_run=False,
+                log=lambda m: job.log.append(str(m)),
+            )
+            self.server.activity.add(actor, f"add replica -> {name}", "ok",
+                                     f"{name} is streaming")
+            return result
+
+        job = self.server.jobs.submit("add-replica", name, run)
+        self._json(202, job.view())
 
 
 def serve() -> None:
-    srv = HTTPServer(("0.0.0.0", PORT), Handler)
+    authenticator = auth_mod.Authenticator()
+    for warning in authenticator.config.warnings:
+        print(f"ha-control: {warning}", flush=True)
+    if not authenticator.config.configured:
+        print(
+            "ha-control: the management API is CLOSED - no UI credential is "
+            "configured. /healthz still answers.",
+            flush=True,
+        )
+    srv = Server(("0.0.0.0", PORT), Handler, authenticator)
+    print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 
 

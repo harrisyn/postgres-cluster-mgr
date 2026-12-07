@@ -11,8 +11,10 @@ Both are deliberately thin. The interesting logic lives in `ops.py`.
 """
 from __future__ import annotations
 
+import base64
 import csv
 import io
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -243,12 +245,15 @@ AUTO_CONF_LOCATIONS = (
 )
 
 
-def find_auto_conf(node, major: int = 17) -> str | None:
+def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
     """Locate postgresql.auto.conf on a node, over SSH.
 
-    A node that runs PostgreSQL in a container has the file at a
-    different path on the host than inside the container, so each
-    candidate is tried on the host first and then inside the container.
+    Returns `(prefix, path)`. The prefix is empty when the file is on
+    the host, and `docker exec <container>` when it lives inside the
+    container that runs PostgreSQL. A node that runs PostgreSQL in a
+    container has the file at a different path on the host than inside
+    the container, so each candidate is tried on the host first and
+    then inside the container.
     """
     key = node.ssh_key
     user = node.ssh_user
@@ -261,7 +266,7 @@ def find_auto_conf(node, major: int = 17) -> str | None:
             user=user, key=key, timeout=20, check=False,
         )
         if res.ok and res.out:
-            return res.out.strip().splitlines()[-1]
+            return "", res.out.strip().splitlines()[-1]
 
     # Not on the host - look inside the container.
     if node.is_service:
@@ -282,7 +287,7 @@ def find_auto_conf(node, major: int = 17) -> str | None:
                     user=user, key=key, timeout=20, check=False,
                 )
                 if res.ok and res.out:
-                    return f"docker exec {container} {path}"
+                    return f"docker exec {container}", path
     return None
 
 
@@ -301,29 +306,29 @@ def set_recovery_settings(node, settings: dict[str, str]) -> str:
     <container> <path>` command, in which case the edit runs inside
     the container.
     """
-    path = find_auto_conf(node)
-    if not path:
+    for key in settings:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", key):
+            raise SSHError(f"refusing to write the setting {key!r}")
+
+    found = find_auto_conf(node)
+    if not found:
         raise SSHError(
             f"could not find postgresql.auto.conf on {node.name} "
             f"({node.host}) - looked in "
             f"{', '.join(t.format(major=17) for t in AUTO_CONF_LOCATIONS)}"
         )
-
-    # The file path, and the optional prefix needed to reach it.
-    if path.startswith("docker exec "):
-        parts = path.split(" ", 3)
-        prefix = "docker exec %s %s" % (parts[2], parts[3])
-        file_path = parts[3]
-    else:
-        prefix = ""
-        file_path = path
+    prefix, file_path = found
 
     # Build the setting lines.
     lines = []
     for k, v in settings.items():
         escaped = str(v).replace("'", "''")
         lines.append(f"{k} = '{escaped}'")
-    block = "\\n".join(lines)
+    block = "\n".join(lines) + "\n"
+    # The block travels base64-encoded, so nothing an operator typed -
+    # a password with a quote in it, a `$(...)` in it - can change the
+    # shape of the remote command.
+    payload = base64.b64encode(block.encode("utf-8")).decode("ascii")
     keys = " ".join(settings.keys())
 
     # The script is built here, on the app side, so the remote shell
@@ -338,11 +343,11 @@ run touch "$F"
 for K in {keys}; do
     run sed -i "/^[[:space:]]*$K[[:space:]]*=/d" "$F"
 done
-printf '%s\\n' '{block}' | run tee -a "$F" > /dev/null
+printf '%s' '{payload}' | base64 -d | run tee -a "$F" > /dev/null
 run grep -E '^(primary_conninfo|default_transaction_read_only)' "$F" || true
 """
-    res = ssh_exec(
+    ssh_exec(
         node.host, script, user=node.ssh_user, key=node.ssh_key,
         timeout=60, check=True,
     )
-    return path
+    return file_path

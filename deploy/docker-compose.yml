@@ -31,6 +31,22 @@ services:
       HA_CONTROL_MAX_LAG_BYTES: "16777216"
       HA_CONTROL_SSH_KEY: /root/.ssh/id_rsa
       HA_CONTROL_API_PORT: "8080"
+      # The management console. The credential comes from the
+      # environment - never from cluster.yaml and never from the
+      # browser. With no credential set the console stays CLOSED:
+      # the management API answers 503 and only /healthz works, so
+      # the container healthcheck keeps passing either way.
+      HA_CONTROL_UI_USERNAME: "${HA_CONTROL_UI_USERNAME:-admin}"
+      HA_CONTROL_UI_PASSWORD: "${HA_CONTROL_UI_PASSWORD:-}"
+      HA_CONTROL_UI_PASSWORD_HASH: "${HA_CONTROL_UI_PASSWORD_HASH:-}"
+      HA_CONTROL_UI_PASSWORD_FILE: "${HA_CONTROL_UI_PASSWORD_FILE:-}"
+      HA_CONTROL_UI_SESSION_SECRET: "${HA_CONTROL_UI_SESSION_SECRET:-}"
+      HA_CONTROL_UI_SESSION_TTL: "${HA_CONTROL_UI_SESSION_TTL:-3600}"
+      HA_CONTROL_UI_MAX_ATTEMPTS: "${HA_CONTROL_UI_MAX_ATTEMPTS:-5}"
+      HA_CONTROL_UI_LOCKOUT_SECONDS: "${HA_CONTROL_UI_LOCKOUT_SECONDS:-900}"
+      # Traefik is in front of the app, so the forwarding headers are
+      # the ones to believe.
+      HA_CONTROL_TRUST_PROXY: "1"
     volumes:
       # Absolute source paths. A relative source (`./cluster.yaml`) makes
       # Docker create an empty DIRECTORY when the file is not in the

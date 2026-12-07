@@ -323,8 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.add_argument("--force", action="store_true",
                    help="skip the typed confirmation")
-    s.add_argument("--dry-run", action="store_true", default=True,
-                   help="print the plan only (the default)")
+    s.add_argument("--dry-run", action="store_true", default=False,
+                   help="print the plan only (the default without --yes)")
     s.set_defaults(func=cmd_switch)
 
     s = sub.add_parser("add-replica", help="clone the primary onto a new node")
@@ -348,7 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("apply", help="reconcile the config with reality")
     s.add_argument("--yes", action="store_true", help="actually rewrite it")
-    s.add_argument("--dry-run", action="store_true", default=True)
+    s.add_argument("--dry-run", action="store_true", default=False,
+                   help="print the plan only (the default without --yes)")
     s.set_defaults(func=cmd_apply)
 
     s = sub.add_parser("validate", help="check the configuration")

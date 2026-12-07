@@ -41,7 +41,8 @@ for the operations that need filesystem access).
 ```
                     ┌──────────────────────────┐
                     │      HA Control          │
-                    │  (FastAPI + CLI)         │
+                    │  (HTTP API + console     │
+                    │   + CLI)                 │
                     └────────────┬─────────────┘
                                  │
          ┌───────────────────────┼───────────────────────┐
@@ -63,6 +64,88 @@ for the operations that need filesystem access).
 Every node is described in one YAML file. The app is a **declarative
 reconciler**: you edit the file, run `apply`, and it converges the
 cluster to match.
+
+## The management console
+
+The app serves a web console on the same port as the API. It shows
+the cluster at a glance, and it runs the two operations that matter:
+switching the primary and adding a replica — each with the same
+dry-run preview and typed confirmation the CLI has.
+
+**The console is behind credentials that come from the environment.**
+
+| Property | How it is handled |
+|---|---|
+| Credential source | `HA_CONTROL_UI_PASSWORD` (or a hash, or a file) — never `cluster.yaml` |
+| Session | an httpOnly cookie holding a random id, signed with an HMAC |
+| Session storage | server-side, in memory; a restart signs everybody out |
+| CSRF | a per-session token in a header on every mutating call |
+| Cookies | `HttpOnly`, `SameSite=Strict`, `Secure` when the request arrived over TLS |
+| Secrets in the browser | none — the browser never holds the password, only the session cookie |
+| Credentials in a URL | none — they are posted in the request body |
+| Credentials in a log | none — the access log records the method and the path only |
+| Failed sign-ins | locked out after `HA_CONTROL_UI_MAX_ATTEMPTS` tries |
+| No credential configured | the management API answers `503` and refuses everything |
+
+`/healthz` stays **open** on purpose: the container healthcheck calls
+it, so it has to answer `200` whatever the console is doing.
+
+To turn the console on, set at least one of these and restart the
+container:
+
+```bash
+HA_CONTROL_UI_USERNAME=admin
+HA_CONTROL_UI_PASSWORD=$(openssl rand -base64 24)
+HA_CONTROL_UI_SESSION_SECRET=$(openssl rand -hex 32)
+```
+
+A hash instead of the plaintext, so the password itself never exists
+in the environment:
+
+```bash
+python -m ha_control.auth --hash   # prints pbkdf2_sha256$...
+HA_CONTROL_UI_PASSWORD_HASH=pbkdf2_sha256$240000$...
+```
+
+`deploy/.env.example` lists every variable with its default. The
+compose file passes them through with `${VAR:-}` - an unset variable
+leaves the console closed rather than open.
+
+### The console in use
+
+- **Topology** — every node with its role, address, version, lag,
+  `wal_log_hints`, checksums and whether it can be rewound, plus the
+  pooler and which backend it thinks is the primary.
+- **Attention** — the conditions the control plane cannot work
+  around, ranked. The two that matter most are shown here rather
+  than buried in a log:
+  - *cannot fence the primary over SSH* → a switch is **refused**,
+    because an unreachable primary may still be accepting writes;
+  - *`wal_log_hints` is off* → demoting the old primary after a
+    switch needs a full base backup, not a rewind.
+- **Switch primary** — pick a target, read the plan (every step, with
+  the destructive ones marked), then type the node name to confirm.
+- **Add replica** — the same shape: a preview, then the typed
+  confirmation.
+- **Activity** — who signed in and which operation was attempted,
+  with the outcome.
+
+The console can be put in read-only mode with
+`HA_CONTROL_UI_READ_ONLY=1`: the cluster can be looked at, but the
+primary cannot be switched and no replica can be added.
+
+To run it against a simulated cluster, without touching a real one:
+
+```bash
+HA_CONTROL_CONFIG=tools/mock-cluster.yaml \
+HA_CONTROL_UI_PASSWORD=demo-password-for-the-mock \
+python tools/mock_cluster.py
+```
+
+`MOCK_SSH_OK=1` makes the mock pretend the primary can be reached
+over SSH, which is how the dry-run preview and the typed confirmation
+are exercised.
+
 
 ## Design rules
 
@@ -112,10 +195,13 @@ role reversal. It requires a restart of the primary.
 pgdog's `role = "auto"` backends follow the primary automatically. The
 app still verifies the pooler afterwards and reports it.
 
-### 5. Every mutation is logged and reversible
+### 5. Every mutation is visible in the console's activity log
 
-Switch history is written to the database with the exact commands run,
-so there is always an audit trail of who promoted what and when.
+The console records every operation it runs - who asked, what was
+attempted, and how it ended. The log lives in the app process, so it
+covers the lifetime of the container rather than being a durable
+audit trail. If the audit trail has to survive a restart, it needs a
+database behind it - that is not built yet.
 
 ## Repository layout
 
@@ -126,11 +212,16 @@ ha_control/            the application
   ops.py               inspection and the switch
   replicas.py          adding and removing replicas
   secrets.py           .pgpass handling
-  api.py               the read-only status endpoint
+  auth.py              the console's credentials and sessions
+  api.py               the HTTP surface: the console, the status API
   cli.py               the command line
+  static/              the console itself (no build step, no CDN)
 cluster.yaml           the topology - the source of truth
 deploy/
   docker-compose.yml   the compose Dokploy deploys
+  .env.example         every environment variable, with its default
+tools/                 a mock cluster, for working on the console
+tests/                 the test suite
 sql/                   the SQL and scripts for one-time setup
 .github/workflows/
   build-and-deploy.yml build the image, push it, redeploy Dokploy
@@ -160,6 +251,13 @@ on the old image.
 | `DOKPLOY_URL` | the base URL of the Dokploy instance, e.g. `https://dokploy.example.com` |
 | `DOKPLOY_REFRESH_TOKEN` | the compose's `refreshToken`, from the `compose` table |
 | `DOKPLOY_STATUS_URL` | the app's public status URL, used to verify the deploy (optional) |
+| `HA_CONTROL_UI_USERNAME` | the console's operator name (optional) |
+| `HA_CONTROL_UI_PASSWORD` | the console's passphrase (optional) |
+
+The last two are optional. With them, the deploy check signs in and
+verifies that `/api/status` reports the cluster. Without them it
+verifies `/healthz` instead - which is open, and is what the
+container healthcheck calls.
 
 ### The deploy webhook needs two things on the compose row
 
@@ -232,14 +330,23 @@ SELECT format('UPDATE compose SET "refreshToken" = %L WHERE "appName" = %L',
 ```
 ha-control status              # the cluster as it is right now
 ha-control plan                 # what would change to match the config
+ha-control plan --switch-to <n> # the plan for a switch, without doing it
 ha-control apply                # reconcile the cluster to the config
 ha-control switch --to <node>   # promote a replica
 ha-control switch --to <node> --dry-run
 ha-control add-replica --name <n> --host <h> [--port p]
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>
-ha-control history              # the switch/apply audit log
+ha-control validate             # check the configuration
 ```
+
+`switch`, `apply`, `add-replica`, `remove-replica` and `add-database`
+are dry runs until `--yes` is given. A switch additionally asks for
+the target node's name to be typed out.
+
+The same operations are available in the console, which is the
+recommended way to run them - it shows the plan and the state of the
+cluster at the same time.
 
 ## Configuration
 
@@ -290,13 +397,60 @@ pooler:
   fenced.
 - **Backup before a switch**: a `pg_dump` of each database is taken to
   the backup directory before any promotion.
+- **The old primary is left stopped and read-only.** A switch does not
+  turn the old primary back into a replica: without `wal_log_hints` or
+  data checksums it cannot be rewound, so it has to be rebuilt from a
+  base backup first. Until that has happened it stays read-only, so a
+  restart cannot turn it into a second primary.
 
 ## Environment
+
+### The console
+
+| Variable | Purpose |
+|---|---|
+| `HA_CONTROL_UI_USERNAME` | the operator name (default `admin`) |
+| `HA_CONTROL_UI_PASSWORD` | the passphrase for the console |
+| `HA_CONTROL_UI_PASSWORD_HASH` | a `pbkdf2_sha256$...` hash instead of the plaintext |
+| `HA_CONTROL_UI_PASSWORD_FILE` | a mounted file holding either of the two |
+| `HA_CONTROL_UI_SESSION_SECRET` | the HMAC key that signs the session cookie |
+| `HA_CONTROL_UI_SESSION_TTL` | session lifetime in seconds (default `3600`) |
+| `HA_CONTROL_UI_SECURE_COOKIE` | force the `Secure` cookie flag on or off |
+| `HA_CONTROL_UI_MAX_ATTEMPTS` | failed sign-ins before a lockout (default `5`) |
+| `HA_CONTROL_UI_LOCKOUT_SECONDS` | how long a lockout lasts (default `900`) |
+| `HA_CONTROL_UI_READ_ONLY` | `1` disables the mutating operations |
+| `HA_CONTROL_TRUST_PROXY` | `1` trusts `X-Forwarded-For` and `X-Forwarded-Proto` |
+
+With none of `HA_CONTROL_UI_PASSWORD`, `HA_CONTROL_UI_PASSWORD_HASH`
+or `HA_CONTROL_UI_PASSWORD_FILE` set, the console stays closed: the
+management API answers `503` and only `/healthz` works.
+
+### The cluster
 
 | Variable | Purpose |
 |---|---|
 | `HA_CONTROL_CONFIG` | path to `cluster.yaml` (default `/etc/ha-control/cluster.yaml`) |
-| `HA_CONTROL_STATE_DB` | Postgres URL for the control-plane's own state DB |
-| `HA_CONTROL_SSH_KEY` | override the SSH key per node |
-| `HA_CONTROL_BACKUP_DIR` | where dumps go (default `/var/backups/ha-control`) |
+| `HA_CONTROL_PGPASSFILE` | path to the `.pgpass` file (default `/etc/ha-control/pgpass`) |
+| `HA_CONTROL_SSH_KEY` | the SSH key to use for the nodes |
+| `HA_CONTROL_BACKUP_DIR` | where the pre-switch dumps go (default `/var/backups/ha-control`) |
 | `HA_CONTROL_MAX_LAG_BYTES` | refuse to switch above this lag (default 16 MiB) |
+| `HA_CONTROL_API_PORT` | the port the API and the console listen on (default `8080`) |
+| `HA_CONTROL_STATUS_TTL` | how long a status snapshot is cached (default `5` seconds) |
+
+The environment wins over `cluster.yaml` for the backup directory and
+the lag limit.
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+python -m pytest
+```
+
+The suite covers the console's authentication boundary (every
+management endpoint refuses an unauthenticated request, `/healthz`
+does not), the switch plan and its blocked states, the configuration
+model, and the shape of the SSH commands that reach a host. It does
+not need a PostgreSQL cluster: the transport layer is replaced with a
+fake.
+

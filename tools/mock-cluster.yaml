@@ -1,0 +1,42 @@
+# The cluster the mock simulates. It matches the real topology:
+# a primary the app cannot fence, a streaming replica, and a pooler.
+#
+# Used by tools/mock_cluster.py only. It is never mounted into the
+# running container.
+
+primary: primary-1
+
+max_lag_bytes: 16777216
+
+backup_dir: /tmp/ha-control-backups
+
+nodes:
+  - name: primary-1
+    host: 10.1.0.3
+    public_host: 203.0.113.11
+    port: 5432
+    ssh_user: root
+    ssh_key: /root/.ssh/id_rsa
+    superuser: ha_monitor
+    admin_user: ha_admin
+    databases: [appdb, postgres]
+    allowed_roles: [primary, replica]
+
+  - name: standby-1
+    host: 10.1.0.4
+    public_host: 203.0.113.12
+    port: 5432
+    ssh_user: root
+    ssh_key: /root/.ssh/id_rsa
+    superuser: ha_monitor
+    admin_user: ha_admin
+    databases: [appdb, postgres]
+    allowed_roles: [replica, primary]
+
+pooler:
+  name: pgdog
+  host: 10.1.0.4
+  port: 6545
+  admin_db: pgdog_admin
+  admin_user: pgdog_admin
+  enabled: true

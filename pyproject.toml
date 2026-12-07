@@ -7,6 +7,9 @@ dependencies = [
     "PyYAML>=6.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
 [project.scripts]
 ha-control = "ha_control.cli:main"
 
@@ -16,3 +19,16 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["ha_control*"]
+
+[tool.setuptools.package-data]
+ha_control = [
+    "static/*.html",
+    "static/*.css",
+    "static/*.js",
+    "static/fonts/*.woff2",
+    "static/fonts/*.txt",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

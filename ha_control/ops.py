@@ -71,11 +71,22 @@ class NodeStatus:
         find the common divergence point, so demoting this node means
         a full base backup later. The caller needs to know this
         *before* a switch, not after.
+
+        When the node did not answer at all, the answer is "not known"
+        rather than "no" - telling an operator to enable
+        wal_log_hints on a node we never reached is noise.
         """
         if self.wal_log_hints == "on":
             return True, "wal_log_hints is on - pg_rewind will work"
-        if self.data_checksums:
+        if self.data_checksums is True:
             return True, "data checksums are on - pg_rewind will work"
+        if self.data_checksums is None:
+            return (
+                False,
+                "it is not known whether this node can be rewound - the "
+                "node did not report its wal_log_hints and data_checksums "
+                "settings",
+            )
         return (
             False,
             "neither wal_log_hints nor data checksums are enabled, so this "
@@ -136,11 +147,11 @@ def inspect_node(node: Node) -> NodeStatus:
     return st
 
 
-def replication_lag(node: Node) -> tuple[int | None, float | None]:
-    """Ask a primary how far behind its replicas are.
+def replication_lag_detail(node: Node) -> list[dict]:
+    """Ask the primary how far behind each of its replicas is.
 
-    Returns (lag_bytes, lag_seconds) for the furthest-behind replica,
-    or (None, None) if the node is not a primary.
+    Returns one entry per replica. An empty list means the primary did
+    not answer or has no replicas streaming.
     """
     r = t.try_query(
         node.dsn(),
@@ -151,19 +162,46 @@ def replication_lag(node: Node) -> tuple[int | None, float | None]:
         FROM pg_stat_replication
         """,
     )
-    if r is None or not r.rows:
+    if r is None:
+        return []
+    out: list[dict] = []
+    for row in r.rows:
+        # The columns come from the query, but a row that is shorter
+        # than expected must not take the whole status endpoint down.
+        if len(row) < 3:
+            continue
+        try:
+            lag_b = int(row[1] or 0)
+        except (TypeError, ValueError):
+            lag_b = None
+        try:
+            lag_s = float(row[2] or 0)
+        except (TypeError, ValueError):
+            lag_s = None
+        out.append({
+            "application_name": row[0],
+            "lag_bytes": lag_b,
+            "lag_seconds": lag_s,
+        })
+    return out
+
+
+def replication_lag(node: Node) -> tuple[int | None, float | None]:
+    """Ask a primary how far behind its replicas are.
+
+    Returns (lag_bytes, lag_seconds) for the furthest-behind replica,
+    or (None, None) if the node is not a primary.
+    """
+    detail = replication_lag_detail(node)
+    if not detail:
         return None, None
     worst_b = 0
     worst_s = 0.0
-    for row in r.rows:
-        try:
-            worst_b = max(worst_b, int(row[1] or 0))
-        except (TypeError, ValueError):
-            pass
-        try:
-            worst_s = max(worst_s, float(row[2] or 0))
-        except (TypeError, ValueError):
-            pass
+    for row in detail:
+        if row["lag_bytes"] is not None:
+            worst_b = max(worst_b, row["lag_bytes"])
+        if row["lag_seconds"] is not None:
+            worst_s = max(worst_s, row["lag_seconds"])
     return worst_b, worst_s
 
 
@@ -173,12 +211,22 @@ def inspect_cluster(cluster: Cluster) -> ClusterStatus:
         ns = inspect_node(node)
         status.nodes.append(ns)
 
-    p = cluster.primary_node
-    if p and status.node(p.name) and status.node(p.name).reachable:
-        lag_b, lag_s = replication_lag(p)
+    # The lag comes from whichever node is actually out of recovery.
+    # After a switch the configured primary is the old one, and it has
+    # no replicas streaming to report on.
+    source = None
+    for ns in status.nodes:
+        if ns.reachable and ns.in_recovery is False:
+            source = ns
+            break
+    if source is None:
+        configured = cluster.primary_node
+        source = status.node(configured.name) if configured else None
+    if source is not None and source.reachable:
+        lag_b, lag_s = replication_lag(cluster.node(source.name))
         if lag_b is not None:
-            status.node(p.name).lag_bytes = lag_b
-            status.node(p.name).lag_seconds = lag_s
+            source.lag_bytes = lag_b
+            source.lag_seconds = lag_s
 
     if cluster.pooler and cluster.pooler.enabled:
         status.pooler = inspect_pooler(cluster)
@@ -382,12 +430,29 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
         )
 
     # --- lag ------------------------------------------------------------
-    lag_b, lag_s = replication_lag(current)
-    if lag_b is not None and lag_b > cluster.max_lag_bytes:
+    # The gate uses the furthest-behind replica, because a switch
+    # repoints every other replica at the new primary - a replica that
+    # is far behind would lose its place in the topology.
+    lag_detail = replication_lag_detail(current)
+    worst = None
+    for row in lag_detail:
+        if row["lag_bytes"] is None:
+            continue
+        if worst is None or row["lag_bytes"] > worst["lag_bytes"]:
+            worst = row
+    if worst and worst["lag_bytes"] > cluster.max_lag_bytes:
+        who = worst["application_name"] or "a replica"
         raise SwitchBlocked(
-            f"the target is {lag_b} bytes behind the primary, above the "
-            f"configured limit of {cluster.max_lag_bytes} bytes. Wait for it "
-            f"to catch up before switching."
+            f"{who} is {worst['lag_bytes']} bytes behind the primary, "
+            f"above the configured limit of {cluster.max_lag_bytes} bytes. "
+            "Wait for it to catch up before switching."
+        )
+    streaming = {str(r["application_name"]) for r in lag_detail}
+    if streaming and target.name not in streaming:
+        plan.warnings.append(
+            f"{target.name!r} does not appear in pg_stat_replication on "
+            f"{current.name!r} under its own name, so its lag could not be "
+            "measured. Check that it is streaming from this primary."
         )
 
     # --- the steps ------------------------------------------------------
@@ -487,10 +552,12 @@ def execute_switch(
     # 1. backup ---------------------------------------------------------
     # The dump runs on the app host (not over SSH to the node) so it
     # only needs SQL access, not shell access to the database host.
+    # pg_dump writes the file itself (-f): capturing a 48 GB dump
+    # through a pipe would fill the app host's memory.
     Path(cluster.backup_dir).mkdir(parents=True, exist_ok=True)
-    for db in (current.databases or []):
+    for db in (current.databases or ["postgres"]):
         out = f"{cluster.backup_dir}/{db}-{current.name}.dump"
-        cmd = ["pg_dump", current.admin_dsn(db), "-Fc"]
+        cmd = ["pg_dump", current.admin_dsn(db), "-Fc", "-f", out]
         try:
             proc = subprocess.run(
                 cmd, capture_output=True, timeout=1800
@@ -511,7 +578,15 @@ def execute_switch(
                 f"({proc.stderr.decode(errors='replace')[:300]}), so the "
                 f"switch was aborted. Nothing was changed."
             )
-        Path(out).write_bytes(proc.stdout)
+        try:
+            written = Path(out).stat().st_size
+        except OSError:
+            written = 0
+        if written == 0:
+            raise SwitchBlocked(
+                f"the backup of {db} produced an empty file ({out}), so the "
+                f"switch was aborted. Nothing was changed."
+            )
         steps_run.append(f"backup {db} -> {out}")
 
     # 2. quiesce + fence the old primary --------------------------------
@@ -582,15 +657,24 @@ def execute_switch(
     steps_run.append(f"promoted {target.name}")
 
     # 5. wait for it to leave recovery ---------------------------------
+    left_recovery = False
     for _ in range(30):
         try:
             if _as_bool(
                 t.scalar(target.dsn(), "SELECT pg_is_in_recovery()")
             ) is False:
+                left_recovery = True
                 break
         except t.SQLError:
             pass
         time.sleep(2)
+    if not left_recovery:
+        raise SwitchBlocked(
+            f"{target.name!r} did not leave recovery within 60s of the "
+            "promotion, so the switch was stopped here. The old primary is "
+            "fenced, so the cluster is read-only right now - read the "
+            "target's PostgreSQL log before doing anything else."
+        )
     steps_run.append(f"{target.name} is out of recovery")
 
     # 6. repoint the other replicas -------------------------------------
@@ -611,19 +695,31 @@ def execute_switch(
                 f"could not repoint {other.name} at {target.name}: {exc}"
             )
 
-    # 7. the old primary becomes a replica -----------------------------
+    # 7. the old primary stays fenced and read-only -------------------
+    # The switch does NOT turn the old primary back into a replica.
+    # Without wal_log_hints or data checksums it cannot be rewound, so
+    # it has to be rebuilt from a base backup. Until that has happened
+    # it must stay read-only: a stopped primary that is started again
+    # with writes enabled would be a second primary - split brain.
     try:
-        t.set_recovery_settings(current, {"default_transaction_read_only": "off"})
-        steps_run.append("reset the read-only flag on the old primary")
-    except (t.SSHError, t.SQLError):
-        pass
+        t.set_recovery_settings(current, {"default_transaction_read_only": "on"})
+        steps_run.append("kept the old primary read-only")
+    except (t.SSHError, t.SQLError) as exc:
+        result["warnings"].append(
+            f"could not keep the old primary read-only ({exc}); it is still "
+            "fenced, so it cannot accept writes until it is started again"
+        )
 
     # 8. write the new topology to the config --------------------------
     cluster.primary = target.name
     result["new_primary"] = target.name
+    result["old_primary"] = current.name
     result["note"] = (
-        "cluster.yaml still lists the old primary. Run `ha-control apply` "
-        "to rewrite it, or edit it by hand."
+        f"cluster.yaml still lists {current.name!r} as the primary - run "
+        "`ha-control apply` to rewrite it. The old primary is stopped and "
+        "read-only: rebuild it from a base backup (a rewind is not possible "
+        "without wal_log_hints or data checksums) before it is allowed to "
+        "serve writes again."
     )
     return result
 
