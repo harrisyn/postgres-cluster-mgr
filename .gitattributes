@@ -1,0 +1,14 @@
+# Keep the line endings as they are in the repository. The CI runs on
+# Linux and the scripts under sql/ must stay LF or they will fail.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+Dockerfile text eol=lf
+
+*.png binary
+*.jpg binary
