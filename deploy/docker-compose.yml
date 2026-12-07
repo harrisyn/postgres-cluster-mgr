@@ -32,19 +32,23 @@ services:
       HA_CONTROL_SSH_KEY: /root/.ssh/id_rsa
       HA_CONTROL_API_PORT: "8080"
     volumes:
-      - ./cluster.yaml:/etc/ha-control/cluster.yaml:ro
-      - ./pgpass:/etc/ha-control/pgpass:ro
-      - ./ssh:/root/.ssh:ro
+      # Absolute source paths. A relative source (`./cluster.yaml`) makes
+      # Docker create an empty DIRECTORY when the file is not in the
+      # compose's own directory - the app then reads a directory instead
+      # of a file and the status API returns 500.
+      - /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro
+      - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
+      - /root/.ssh:/root/.ssh:ro
       - backups:/backups
     labels:
       - traefik.enable=true
       - traefik.docker.network=dokploy-network
       - traefik.http.services.ha-control.loadbalancer.server.port=8080
-      - traefik.http.routers.ha-control.rule=Host(`ha.example.com`)
+      - traefik.http.routers.ha-control.rule=Host(`ha-control.service.example.com`)
       - traefik.http.routers.ha-control.entrypoints=websecure
       - traefik.http.routers.ha-control.service=ha-control
       - traefik.http.routers.ha-control.tls=true
-      - traefik.http.routers.ha-control.tls.certresolver=${CERT_RESOLVER:-letsencrypt-dns}
+      - traefik.http.routers.ha-control.tls.certresolver=${CERT_RESOLVER:-letsencrypt}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=5)"]
       interval: 30s

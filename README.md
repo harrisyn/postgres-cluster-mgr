@@ -184,6 +184,38 @@ object `{}` makes the deploy fail with:
 
 `sql/fix-compose-json-columns.sh` fixes it.
 
+### Mount the files by absolute path
+
+A relative mount source (`./cluster.yaml`) makes Docker create an
+empty **directory** at that path when the file is not in the compose's
+own directory. The app then reads a directory instead of a file:
+
+```
+IsADirectoryError: [Errno 21] Is a directory: '/etc/ha-control/cluster.yaml'
+```
+
+and the status API returns 500 while the container still reports
+healthy. Mount the real paths:
+
+```yaml
+volumes:
+  - /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro
+  - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
+  - /root/.ssh:/root/.ssh:ro
+```
+
+### The certificate resolver must exist on the host
+
+Traefik logs `Router uses a nonexistent certificate resolver` when the
+label names a resolver the host does not have. Check what the host
+actually has:
+
+```bash
+docker exec dokploy-traefik sh -c 'grep -A14 certificatesResolvers /etc/traefik/dynamic/*.yaml'
+```
+
+Use that exact name in the router label.
+
 ### Note on `psql -c` and variables
 
 `psql -c` does **not** expand `:variables` - only a heredoc or stdin
