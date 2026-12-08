@@ -1,0 +1,1368 @@
+/* ==========================================================================
+   HA Control — console client
+
+   One rule runs through this file: nothing that matters lives in the
+   browser. The session is an httpOnly cookie, the CSRF token is a
+   per-session nonce, and every value rendered here comes from the
+   server. All interpolated text is escaped before it reaches the DOM.
+   ========================================================================== */
+'use strict';
+
+const state = {
+  csrf: null,
+  user: null,
+  readOnly: false,
+  configured: true,
+  status: null,
+  activity: [],
+  plan: null,
+  planTarget: null,
+  replicaPlan: null,
+  job: null,
+  poll: null,
+};
+
+/* ----------------------------------------------------------- utilities -- */
+
+const $ = (sel) => document.querySelector(sel);
+
+function esc(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function bytes(n) {
+  if (n === null || n === undefined) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = Number(n);
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return i === 0 ? `${v} B` : `${v.toFixed(1)} ${units[i]}`;
+}
+
+function clock(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function toast(message, kind) {
+  const box = document.createElement('div');
+  box.className = `toast${kind ? ` toast--${kind}` : ''}`;
+  box.textContent = message;
+  $('#toasts').appendChild(box);
+  setTimeout(() => {
+    box.style.opacity = '0';
+    box.style.transform = 'translateY(6px)';
+    box.style.transition = 'opacity .3s, transform .3s';
+    setTimeout(() => box.remove(), 320);
+  }, 5200);
+}
+
+function busy(button, on) {
+  if (!button) return;
+  button.classList.toggle('is-busy', !!on);
+  button.disabled = !!on;
+}
+
+/* ----------------------------------------------------------------- api -- */
+
+async function api(path, options) {
+  const opts = Object.assign({ headers: {} }, options || {});
+  opts.headers = Object.assign({}, opts.headers);
+  if (state.csrf && opts.method && opts.method !== 'GET') {
+    opts.headers['X-CSRF-Token'] = state.csrf;
+  }
+  opts.credentials = 'same-origin';
+  opts.cache = 'no-store';
+
+  const res = await fetch(path, opts);
+  let body = null;
+  try { body = await res.json(); } catch (_) { body = null; }
+
+  if (res.status === 401) {
+    showLogin();
+    throw new Error((body && body.error) || 'the session has expired');
+  }
+  if (!res.ok) {
+    const err = new Error((body && body.error) || `request failed (${res.status})`);
+    err.status = res.status;
+    err.body = body;
+    throw err;
+  }
+  return body;
+}
+
+/* ---------------------------------------------------------------- boot -- */
+
+async function boot() {
+  let session;
+  try {
+    session = await api('/api/session');
+  } catch (err) {
+    showLogin();
+    return;
+  }
+  state.csrf = session.csrf;
+  state.configured = session.status.configured;
+  state.readOnly = !!session.read_only;
+
+  if (session.authenticated) {
+    state.user = session.username;
+    showConsole();
+    await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
+                       loadServers(), loadNodes()]);
+    startActivityPoll();
+  } else {
+    showLogin();
+    renderLoginStatus(session.status);
+  }
+}
+
+/* ---------------------------------------------------------------- views -- */
+
+function showLogin() {
+  $('#console').hidden = true;
+  $('#login').hidden = false;
+  $('#login-username').focus();
+}
+
+function showConsole() {
+  $('#login').hidden = true;
+  $('#console').hidden = false;
+  $('#tb-user').textContent = state.user || 'operator';
+}
+
+function renderLoginStatus(status) {
+  const box = $('#login-status');
+  const list = $('#login-status-list');
+  if (!status) { box.hidden = true; return; }
+  box.hidden = false;
+  const rows = [];
+  if (!status.configured) {
+    rows.push(['is-bad', 'no UI credential is configured — the management API is closed']);
+  } else {
+    rows.push(['', 'a credential is configured — sign in to continue']);
+  }
+  (status.warnings || []).forEach((w) => {
+    const bad = /closed|not set|shorter/i.test(w);
+    rows.push([bad ? 'is-bad' : '', w]);
+  });
+  list.innerHTML = rows
+    .map(([cls, text]) => `<li class="${cls}">${esc(text)}</li>`)
+    .join('');
+}
+
+/* -------------------------------------------------------------- status -- */
+
+async function loadStatus(force) {
+  const stamp = $('#tb-updated');
+  if (stamp) stamp.textContent = 'reading…';
+  try {
+    const data = await api(`/api/status${force ? '?refresh=1' : ''}`);
+    state.status = data;
+    state.readOnly = !!data.read_only;
+    renderTop(data);
+    renderRail(data);
+    renderPooler(data);
+    renderNotices(data);
+    renderSwitchPanel(data);
+    renderReplicaPanel(data);
+    const t = new Date(data.generated_at);
+    stamp.textContent = `updated ${isNaN(t.getTime()) ? '' : clock(data.generated_at)}`;
+  } catch (err) {
+    stamp.textContent = 'unavailable';
+    toast(err.message, 'bad');
+  }
+}
+
+function renderTop(d) {
+  const chips = [];
+  const primary = d.nodes.find((n) => n.name === d.actual_primary)
+    || d.nodes.find((n) => n.role === 'primary');
+  if (primary) {
+    chips.push(`<span class="chip chip--primary"><i class="chip__dot"></i>${esc(primary.name)} primary</span>`);
+  } else {
+    chips.push('<span class="chip chip--bad"><i class="chip__dot"></i>no primary</span>');
+  }
+  const up = d.nodes.filter((n) => n.reachable).length;
+  const total = d.nodes.length;
+  const cls = up === total ? 'chip--ok' : (up === 0 ? 'chip--bad' : 'chip--warn');
+  chips.push(`<span class="chip ${cls}"><i class="chip__dot"></i>${up}/${total} reachable</span>`);
+
+  if (d.pooler) {
+    chips.push(`<span class="chip ${d.pooler.reachable ? 'chip--info' : 'chip--warn'}"><i class="chip__dot"></i>pooler ${esc(d.pooler.reachable ? 'up' : 'unreachable')}</span>`);
+  }
+  const fence = d.fencing || {};
+  chips.push(`<span class="chip ${fence.reachable ? 'chip--ok' : 'chip--bad'}" title="the app must be able to fence the primary over SSH before it may promote a new one"><i class="chip__dot"></i>fencing ${esc(fence.reachable ? 'available' : 'unavailable')}</span>`);
+
+  if (d.read_only) {
+    chips.push('<span class="chip chip--warn"><i class="chip__dot"></i>read-only mode</span>');
+  }
+  if (d.primary !== d.actual_primary && d.actual_primary) {
+    chips.push(`<span class="chip chip--warn"><i class="chip__dot"></i>config drift</span>`);
+  }
+
+  $('#tb-state').innerHTML = chips.join('');
+  $('#tb-cluster').textContent = `${d.primary} · ${d.nodes.length} nodes`;
+}
+
+function renderRail(d) {
+  const rail = $('#rail');
+  if (!d.nodes.length) {
+    rail.innerHTML = '<p class="hint">No nodes are configured.</p>';
+    return;
+  }
+  const html = d.nodes.map((n, i) => {
+    const isDown = !n.reachable;
+    const isPrimary = n.writable;
+    const isReadOnly = !isDown && !isPrimary && n.in_recovery === false;
+    const cls = isDown ? 'node node--down'
+      : (isPrimary ? 'node node--primary'
+        : (isReadOnly ? 'node node--readonly' : 'node node--replica'));
+    const lag = n.lag_bytes === null || n.lag_bytes === undefined
+      ? '<span class="kv__v is-dim">—</span>'
+      : `<span class="kv__v">${esc(bytes(n.lag_bytes))}</span>`;
+    const lagSub = n.lag_seconds === null || n.lag_seconds === undefined
+      ? ''
+      : `<span class="kv__k">${esc(n.lag_seconds.toFixed(1))}s behind</span>`;
+    const hints = n.wal_log_hints === 'on'
+      ? '<span class="kv__v is-ok">on</span>'
+      : '<span class="kv__v is-warn">off</span>';
+    const checks = n.data_checksums
+      ? '<span class="kv__v is-ok">on</span>'
+      : '<span class="kv__v is-dim">off</span>';
+    const rewind = n.can_rewind
+      ? '<span class="kv__v is-ok">possible</span>'
+      : '<span class="kv__v is-warn">base backup</span>';
+
+    const role = isDown ? 'unreachable' : (isPrimary ? 'primary'
+      : (isReadOnly ? 'read-only' : 'replica'));
+
+    return `
+      <article class="${cls}" style="animation-delay:${(i * 70) + 40}ms">
+        ${i > 0 ? '<span class="node__link" title="replicates from the node on the left">→</span>' : ''}
+        <div class="node__head">
+          <span class="node__name">${esc(n.name)}</span>
+          <span class="node__role">${esc(role)}</span>
+        </div>
+        <div class="node__addr">${esc(n.host)}<span>:${esc(n.port)}</span></div>
+        <div class="node__grid">
+          <div class="kv"><span class="kv__k">version</span><span class="kv__v">${esc(n.version || '—')}</span></div>
+          <div class="kv"><span class="kv__k">lag</span>${lag}${lagSub}</div>
+          <div class="kv"><span class="kv__k">wal_log_hints</span>${hints}</div>
+          <div class="kv"><span class="kv__k">checksums</span>${checks}</div>
+          <div class="kv"><span class="kv__k">rewind</span>${rewind}</div>
+          <div class="kv"><span class="kv__k">databases</span><span class="kv__v">${esc((n.databases || []).join(', ') || '—')}</span></div>
+        </div>
+      </article>`;
+  }).join('');
+  rail.innerHTML = html;
+
+  $('#cluster-note').textContent = d.actual_primary
+    ? `${d.actual_primary} is accepting writes`
+    : 'no node is accepting writes';
+}
+
+function renderPooler(d) {
+  const box = $('#pooler');
+  const p = d.pooler;
+  if (!p) { box.hidden = true; return; }
+  box.hidden = false;
+  const pools = (p.pools || []).map((pool) => {
+    const cls = pool.role === 'primary' ? 'pooler__pool is-primary' : 'pooler__pool';
+    return `<span class="${cls}">${esc(pool.database)} → ${esc(pool.host)}:${esc(pool.port)} <em>${esc(pool.role || '?')}</em></span>`;
+  }).join('');
+  box.innerHTML = `
+    <span class="pooler__title">Pooler</span>
+    <span class="pooler__pool">${esc(p.host)}:${esc(p.port)}</span>
+    <span class="chip ${p.reachable ? 'chip--info' : 'chip--bad'}"><i class="chip__dot"></i>${esc(p.reachable ? 'reachable' : 'unreachable')}</span>
+    <span class="pooler__pools">${pools}</span>
+    ${p.primary ? `<span class="pooler__pool">sees primary ${esc(p.primary)}</span>` : ''}`;
+}
+
+function renderNotices(d) {
+  const list = d.assessments || [];
+  const panel = $('#panel-attention');
+  if (!list.length) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const order = { blocked: 0, warning: 1 };
+  list.sort((a, b) => (order[a.severity] ?? 2) - (order[b.severity] ?? 2));
+  $('#notices').innerHTML = list.map((n) => {
+    const blocked = n.severity === 'blocked';
+    const icon = blocked ? '✕' : '!';
+    const label = blocked ? 'Blocked' : 'Warning';
+    return `
+      <div class="notice notice--${blocked ? 'blocked' : 'warning'}">
+        <div class="notice__icon">${icon}</div>
+        <div>
+          <h3 class="notice__title">${esc(n.title)}</h3>
+          <p class="notice__detail">${esc(n.detail)}</p>
+          <div class="notice__meta">
+            <span class="chip ${blocked ? 'chip--bad' : 'chip--warn'}"><i class="chip__dot"></i>${esc(label)}</span>
+            ${n.node ? `<span class="chip">${esc(n.node)}</span>` : ''}
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+/* -------------------------------------------------------------- switch -- */
+
+function switchCandidates(d) {
+  return d.nodes.filter((n) => n.reachable && n.in_recovery === true
+    && (n.allowed_roles || []).includes('primary'));
+}
+function renderSwitchPanel(d) {
+  const body = $('#switch-body');
+  const candidates = switchCandidates(d);
+  const fence = d.fencing || {};
+
+  if (state.job && state.job.action === 'switch') {
+    body.innerHTML = renderJob('switch', state.job);
+    return;
+  }
+  if (state.plan) {
+    body.innerHTML = renderPlan(state.plan, 'switch');
+    return;
+  }
+
+  const blockers = (d.assessments || []).filter((a) => a.severity === 'blocked');
+  const pre = blockers.length ? `
+    <div class="blocked">
+      <div class="blocked__head">
+        <span class="blocked__icon">✕</span>
+        <h3 class="blocked__title">Blocked</h3>
+      </div>
+      <p class="blocked__msg">${esc(blockers[0].detail)}</p>
+      <div class="blocked__actions">${esc(blockers[0].title)}</div>
+    </div>` : '';
+
+  const list = candidates.length ? candidates.map((n) => `
+    <button class="btn btn--ghost btn--sm" data-target="${esc(n.name)}">${esc(n.name)}</button>`).join('')
+    : '<p class="hint">No reachable replica is allowed to be a primary. Edit cluster.yaml to add <code>primary</code> to a node\'s allowed_roles.</p>';
+
+  body.innerHTML = `
+    ${pre}
+    <div class="formgrid">
+      <div class="formrow formrow--2">
+        <div>
+          <p class="micro">Target node</p>
+          <div class="actions" style="margin-top:8px">${list}</div>
+        </div>
+        <div>
+          <p class="micro">Fencing</p>
+          <p class="hint" style="margin-top:8px">
+            ${fence.reachable
+              ? `The app can reach ${esc(fence.node)} over SSH at ${esc(fence.host)} and can fence it before promoting.`
+              : `The app cannot reach ${esc(fence.node)} over SSH at ${esc(fence.host)}.`}
+          </p>
+        </div>
+      </div>
+    </div>
+    <p class="hint">
+      A switch is refused unless the old primary can be fenced — an
+      unreachable primary may still be accepting writes. The preview shows
+      every step before anything is changed.
+    </p>`;
+
+  body.querySelectorAll('[data-target]').forEach((btn) => {
+    btn.addEventListener('click', () => previewSwitch(btn.dataset.target));
+  });
+}
+
+async function previewSwitch(target) {
+  const body = $('#switch-body');
+  body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
+  try {
+    const plan = await api('/api/switch/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target }),
+    });
+    state.plan = plan;
+    state.planTarget = target;
+    renderSwitchPanel(state.status);
+  } catch (err) {
+    state.plan = null;
+    state.planTarget = target;
+    renderSwitchBlocked(target, err.message);
+  }
+}
+
+function renderSwitchBlocked(target, message) {
+  const body = $('#switch-body');
+  body.innerHTML = `
+    <div class="blocked">
+      <div class="blocked__head">
+        <span class="blocked__icon">✕</span>
+        <h3 class="blocked__title">Switch blocked</h3>
+      </div>
+      <p class="blocked__msg">${esc(message)}</p>
+      <div class="blocked__actions">
+        Target: ${esc(target)} — nothing was changed.
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn btn--ghost btn--sm" data-back="1">Back</button>
+    </div>`;
+  const back = body.querySelector('[data-back]');
+  if (back) back.addEventListener('click', () => {
+    state.plan = null;
+    state.planTarget = null;
+    renderSwitchPanel(state.status);
+  });
+}
+
+function renderPlan(plan, kind) {
+  const steps = (plan.steps || []).map((s) => `
+    <li class="plan__step${s.destructive ? ' is-destructive' : ''}">
+      <div>
+        <div class="plan__name">${esc(s.name)}</div>
+        <p class="plan__desc">${esc(s.description)}</p>
+        ${(s.commands || []).map((c) => `<pre class="plan__cmd">${esc(c)}</pre>`).join('')}
+      </div>
+    </li>`).join('');
+
+  const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
+
+  const confirmField = `
+    <div class="confirm">
+      <label class="confirm__label" for="confirm-input">
+        Type <b>${esc(plan.target)}</b> to confirm
+      </label>
+      <div class="confirm__row">
+        <input class="field__input" id="confirm-input" type="text"
+               autocomplete="off" spellcheck="false" placeholder="${esc(plan.target)}">
+        <button class="btn btn--danger" id="btn-execute" disabled>Execute</button>
+      </div>
+      <p class="confirm__note">The name has to match exactly. This action is destructive.</p>
+    </div>`;
+
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">Preview — ${esc(plan.target)}</span>
+        <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+        <span class="chip">${esc(plan.current_primary)} → ${esc(plan.target)}</span>
+      </div>
+      <ol class="plan__steps">${steps}</ol>
+      ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
+    </div>
+    ${state.readOnly ? '<p class="hint">The control plane is in read-only mode, so the switch cannot be executed.</p>' : confirmField}
+    <div class="actions">
+      <button class="btn btn--ghost btn--sm" data-cancel="1">Cancel</button>
+    </div>`;
+}
+
+/* ------------------------------------------------------------- replica -- */
+
+function renderReplicaPanel(d) {
+  const body = $('#replica-body');
+  if (state.job && state.job.action === 'add-replica') {
+    body.innerHTML = renderJob('add-replica', state.job);
+    return;
+  }
+  if (state.replicaPlan) {
+    body.innerHTML = renderReplicaPlan(state.replicaPlan);
+    return;
+  }
+  body.innerHTML = `
+    <form class="formgrid" id="replica-form">
+      <div class="formrow formrow--2">
+        <label class="field">
+          <span class="field__label">Node name</span>
+          <input class="field__input" id="replica-name" type="text"
+                 placeholder="replica-2" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span class="field__label">Host</span>
+          <input class="field__input" id="replica-host" type="text"
+                 placeholder="10.1.0.5" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="formrow formrow--port">
+        <label class="field">
+          <span class="field__label">Port</span>
+          <input class="field__input" id="replica-port" type="text"
+                 value="5432" inputmode="numeric" autocomplete="off">
+        </label>
+        <div style="align-self:end">
+          <button class="btn btn--primary" type="submit" id="btn-replica-preview">Preview</button>
+        </div>
+      </div>
+    </form>
+    <p class="hint">
+      The replica is cloned from the current primary with a base backup and
+      pointed at it. The app needs SSH to the new host and a replication
+      slot on the primary.
+    </p>`;
+
+  const form = $('#replica-form');
+  if (form) {
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      previewReplica();
+    });
+  }
+}
+
+function renderReplicaPlan(plan) {
+  const steps = (plan.steps || []).map((s) => `
+    <li class="plan__step">
+      <div>
+        <div class="plan__name">${esc(s)}</div>
+      </div>
+    </li>`).join('');
+  const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
+
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">Preview — ${esc(plan.name)}</span>
+        <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+        <span class="chip">${esc(plan.host)}:${esc(plan.port)}</span>
+      </div>
+      <ol class="plan__steps">${steps}</ol>
+      ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
+    </div>
+    ${state.readOnly ? '' : `
+    <div class="confirm">
+      <label class="confirm__label" for="replica-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
+      <div class="confirm__row">
+        <input class="field__input" id="replica-confirm" type="text"
+               autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
+        <button class="btn btn--danger" id="btn-replica-execute" disabled>Add replica</button>
+      </div>
+    </div>`}
+    <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-replica="1">Cancel</button></div>`;
+}
+
+async function previewReplica() {
+  const name = ($('#replica-name') || {}).value || '';
+  const host = ($('#replica-host') || {}).value || '';
+  const port = ($('#replica-port') || {}).value || '5432';
+  if (!name.trim() || !host.trim()) {
+    toast('a node name and a host are required', 'warn');
+    return;
+  }
+  const body = $('#replica-body');
+  body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
+  try {
+    const plan = await api('/api/replicas/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name.trim(), host: host.trim(), port: Number(port) || 5432 }),
+    });
+    state.replicaPlan = plan;
+    renderReplicaPanel(state.status);
+  } catch (err) {
+    state.replicaPlan = null;
+    const box = $('#replica-body');
+    box.innerHTML = `
+      <div class="blocked">
+        <div class="blocked__head">
+          <span class="blocked__icon">✕</span>
+          <h3 class="blocked__title">Blocked</h3>
+        </div>
+        <p class="blocked__msg">${esc(err.message)}</p>
+      </div>
+      <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-replica="1">Back</button></div>`;
+  }
+}
+
+/* ---------------------------------------------------------------- jobs -- */
+
+function renderJob(kind, job) {
+  const rows = (job.log || []).map((line) => `<div class="log__row"><span class="log__time">${esc(clock(job.started))}</span><span class="log__actor">${esc(job.target)}</span><span class="log__text">${esc(line)}</span></div>`).join('');
+  const stateChip = job.state === 'ok'
+    ? '<span class="chip chip--ok"><i class="chip__dot"></i>completed</span>'
+    : (job.state === 'failed'
+      ? '<span class="chip chip--bad"><i class="chip__dot"></i>failed</span>'
+      : '<span class="chip chip--warn"><i class="chip__dot"></i>running</span>');
+
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">${esc(kind === 'switch' ? 'Switching' : 'Adding replica')} — ${esc(job.target)}</span>
+        ${stateChip}
+      </div>
+      <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
+    </div>
+    ${job.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Stopped</h3></div><p class="blocked__msg">${esc(job.error)}</p></div>` : ''}
+    ${job.state === 'running' ? '<p class="hint">The operation is running in the background. The cluster state may be partial while it finishes.</p>' : ''}
+    <div class="actions"><button class="btn btn--ghost btn--sm" data-dismiss-job="1">Close</button></div>`;
+}
+
+async function runJob(path, payload, kind, target) {
+  try {
+    const job = await api(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    state.job = job;
+    state.plan = null;
+    state.replicaPlan = null;
+    renderPanelFor(kind);
+    pollJob(job.id, kind);  } catch (err) {
+    toast(err.message, 'bad');
+  }
+}
+
+function renderPanelFor(kind) {
+  if (kind === 'switch') renderSwitchPanel(state.status);
+  else if (kind === 'add-replica') renderReplicaPanel(state.status);
+  else if (kind === 'bootstrap') loadCredentials();
+}
+
+function pollJob(jobId, kind) {
+  if (state.poll) clearInterval(state.poll);
+  state.poll = setInterval(async () => {
+    let job;
+    try {
+      job = await api(`/api/jobs/${jobId}`);
+    } catch (_) {
+      clearInterval(state.poll);
+      state.poll = null;
+      return;
+    }
+    state.job = job;
+    if (job.state !== 'running') {
+      clearInterval(state.poll);
+      state.poll = null;
+      if (job.state === 'ok') {
+        toast(job.action === 'switch'
+          ? `the primary is now ${job.target}`
+          : (job.action === 'bootstrap'
+            ? `${job.target} is now on the shared key`
+            : `${job.target} is streaming`), 'ok');
+      } else {
+        toast(job.error || 'the operation failed', 'bad');
+      }
+      await Promise.all([loadStatus(true), loadActivity(), loadCredentials()]);
+    }
+  }, 1200);
+}
+
+/* ---------------------------------------------------------------- nodes -- */
+
+function renderNodes(data) {
+  const body = $('#nodes-body');
+  const nodes = (data && data.nodes) || [];
+  const editable = !!(data && data.editable);
+  $('#nodes-note').textContent = editable
+    ? 'The encrypted node store — the console owns these'
+    : 'cluster.yaml is mounted read-only — the console cannot change these';
+
+  if (!nodes.length) {
+    body.innerHTML = '<p class="hint">No nodes are configured.</p>';
+    return;
+  }
+
+  const rows = nodes.map((n) => `
+    <div class="noderow">
+      <div class="noderow__name">${esc(n.name)}</div>
+      <div class="noderow__addr">${esc(n.host)}:${esc(n.port)}</div>
+      <div class="noderow__meta">${esc(n.ssh_user)} · ${esc(n.ssh_key || 'no key set')}</div>
+      <div class="noderow__roles">${(n.allowed_roles || []).map((r) =>
+        `<span class="chip chip--info"><i class="chip__dot"></i>${esc(r)}</span>`).join('')}</div>
+      <div class="noderow__actions">
+        <button class="btn btn--ghost btn--sm" data-node-edit="${esc(n.name)}" ${editable ? '' : 'disabled'}>Edit</button>
+        <button class="btn btn--ghost btn--sm" data-node-remove="${esc(n.name)}" ${editable ? '' : 'disabled'}>Remove</button>
+      </div>
+    </div>`).join('');
+
+  body.innerHTML = `<div class="noderows">${rows}</div>
+    ${editable ? '' : '<p class="hint">The topology still lives in cluster.yaml, which is mounted read-only. Configure HA_CONTROL_STORE to edit it from here.</p>'}`;
+
+  body.querySelectorAll('[data-node-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const node = nodes.find((n) => n.name === btn.dataset.nodeEdit);
+      renderNodeForm(node);
+    });
+  });
+  body.querySelectorAll('[data-node-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => renderNodeRemove(btn.dataset.nodeRemove));
+  });
+}
+
+function renderNodeForm(node) {
+  const box = $('#node-form');
+  const adding = !node;
+  const n = node || {
+    name: '', host: '', port: 5432, public_host: '', ssh_user: 'root',
+    ssh_key: '', superuser: 'postgres', admin_user: '', service: '',
+    process_name: 'postgres', databases: [], allowed_roles: ['replica'],
+  };
+  const roles = n.allowed_roles || [];
+
+  box.innerHTML = `
+    <div class="subpanel">
+      <p class="micro">${adding ? 'Add a node' : `Edit ${esc(n.name)}`}</p>
+      <p class="hint">
+        The address and the credentials the app uses for this node. A node
+        that has been onboarded onto the shared key is reached with that key,
+        whatever the key field below says.
+      </p>
+      <div class="formgrid formgrid--two">
+        ${adding ? `
+        <label class="field">
+          <span class="field__label">Name</span>
+          <input class="field__input" type="text" id="node-name" spellcheck="false"
+                 placeholder="standby-2">
+        </label>` : ''}
+        <label class="field">
+          <span class="field__label">Host</span>
+          <input class="field__input" type="text" id="node-host" spellcheck="false"
+                 value="${esc(n.host)}" placeholder="10.1.0.5">
+        </label>
+        <label class="field">
+          <span class="field__label">Port</span>
+          <input class="field__input" type="number" id="node-port" value="${esc(n.port)}">
+        </label>
+        <label class="field">
+          <span class="field__label">Public host</span>
+          <input class="field__input" type="text" id="node-public-host" spellcheck="false"
+                 value="${esc(n.public_host || '')}" placeholder="203.0.113.12">
+        </label>
+        <label class="field">
+          <span class="field__label">SSH user</span>
+          <input class="field__input" type="text" id="node-ssh-user" spellcheck="false"
+                 value="${esc(n.ssh_user)}">
+        </label>
+        <label class="field">
+          <span class="field__label">SSH key</span>
+          <input class="field__input" type="text" id="node-ssh-key" spellcheck="false"
+                 value="${esc(n.ssh_key || '')}" placeholder="/root/.ssh/id_rsa">
+        </label>
+        <label class="field">
+          <span class="field__label">Superuser</span>
+          <input class="field__input" type="text" id="node-superuser" spellcheck="false"
+                 value="${esc(n.superuser)}">
+        </label>
+        <label class="field">
+          <span class="field__label">Admin user</span>
+          <input class="field__input" type="text" id="node-admin-user" spellcheck="false"
+                 value="${esc(n.admin_user || '')}">
+        </label>
+        <label class="field">
+          <span class="field__label">Swarm service</span>
+          <input class="field__input" type="text" id="node-service" spellcheck="false"
+                 value="${esc(n.service || '')}" placeholder="my-postgres-replica">
+        </label>
+        <label class="field">
+          <span class="field__label">Databases</span>
+          <input class="field__input" type="text" id="node-databases" spellcheck="false"
+                 value="${esc((n.databases || []).join(', '))}" placeholder="appdb, postgres">
+        </label>
+        <div class="field">
+          <span class="field__label">Allowed roles</span>
+          <div class="checkrow">
+            <label class="check">
+              <input type="checkbox" id="node-role-primary" ${roles.includes('primary') ? 'checked' : ''}> primary
+            </label>
+            <label class="check">
+              <input type="checkbox" id="node-role-replica" ${roles.includes('replica') ? 'checked' : ''}> replica
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary btn--sm" id="btn-node-save">${adding ? 'Add the node' : 'Save the changes'}</button>
+        <button class="btn btn--ghost btn--sm" id="btn-node-cancel">Cancel</button>
+      </div>
+    </div>`;
+
+  $('#btn-node-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+
+  $('#btn-node-save').addEventListener('click', async () => {
+    const roles = [];
+    if ($('#node-role-primary').checked) roles.push('primary');
+    if ($('#node-role-replica').checked) roles.push('replica');
+    const payload = {
+      host: $('#node-host').value.trim(),
+      port: parseInt($('#node-port').value, 10),
+      public_host: $('#node-public-host').value.trim(),
+      ssh_user: $('#node-ssh-user').value.trim(),
+      ssh_key: $('#node-ssh-key').value.trim(),
+      superuser: $('#node-superuser').value.trim(),
+      admin_user: $('#node-admin-user').value.trim(),
+      service: $('#node-service').value.trim(),
+      databases: $('#node-databases').value.split(',').map((d) => d.trim()).filter(Boolean),
+      allowed_roles: roles,
+    };
+    if (adding) payload.name = $('#node-name').value.trim();
+    try {
+      if (adding) {
+        await api('/api/nodes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`${payload.name} was added`, 'ok');
+      } else {
+        await api(`/api/nodes/${encodeURIComponent(node.name)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`${node.name} was updated`, 'ok');
+      }
+      box.innerHTML = '';
+      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+}
+
+function renderNodeRemove(name) {
+  const box = $('#node-form');
+  box.innerHTML = `
+    <div class="subpanel subpanel--danger">
+      <p class="micro">Remove ${esc(name)}</p>
+      <p class="hint">
+        The node is taken out of the topology. It is not touched on the
+        server: PostgreSQL keeps running, and the app stops managing it.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Type <b>${esc(name)}</b> to confirm</span>
+          <input class="field__input" type="text" id="node-remove-confirm" placeholder="${esc(name)}">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-node-remove-go" disabled>Remove the node</button>
+          <button class="btn btn--ghost btn--sm" id="btn-node-remove-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+
+  const confirm = $('#node-remove-confirm');
+  const go = $('#btn-node-remove-go');
+  confirm.addEventListener('input', () => {
+    go.disabled = confirm.value.trim() !== name;
+  });
+  $('#btn-node-remove-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+  go.addEventListener('click', async () => {
+    try {
+      await api(`/api/nodes/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: confirm.value.trim() }),
+      });
+      box.innerHTML = '';
+      toast(`${name} was removed from the topology`, 'ok');
+      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+}
+
+async function loadNodes() {
+  try {
+    const data = await api('/api/nodes');
+    renderNodes(data);
+  } catch (err) {
+    $('#nodes-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* ------------------------------------------------------------ credentials -- */
+function renderCredentials(state) {
+  const body = $('#credentials-body');
+  if (!state) { body.innerHTML = '<div class="skeleton" style="height:160px"></div>'; return; }
+  const shared = state.shared || {};
+  const sharedBlock = shared.set ? `
+    <div class="kvrow">
+      <div><span class="kv__k">Shared key</span><span class="kv__v is-ok">set</span></div>
+      <div><span class="kv__k">Fingerprint</span><span class="kv__v">${esc(shared.fingerprint || '—')}</span></div>
+    </div>
+    <div class="pubkey">
+      <span class="kv__k">Public key</span>
+      <pre class="pubkey__text">${esc(shared.public_key || '')}</pre>
+    </div>`
+    : `
+    <div class="kvrow">
+      <div><span class="kv__k">Shared key</span><span class="kv__v is-warn">not set</span></div>
+      <div><span class="kv__k">Fingerprint</span><span class="kv__v is-dim">—</span></div>
+    </div>`;
+
+  const nodes = (state.nodes || []).map((n) => {
+    const onboarded = n.onboarded;
+    const label = onboarded ? 'on the shared key'
+      : (n.initial_credential === 'set' ? `on an initial ${n.initial_kind}` : 'not onboarded');
+    const cls = onboarded ? 'is-ok' : (n.initial_credential === 'set' ? 'is-warn' : 'is-bad');
+    // A node that is already onboarded can still be re-bootstrapped: the
+    // machine may have been rebuilt, or the shared key rotated, and the
+    // key has to be installed again.
+    const action = onboarded ? 'Re-install the key' : 'Bootstrap';
+    return `
+      <div class="nodecred">
+        <div class="nodecred__name">${esc(n.name)}</div>
+        <div class="nodecred__state kv__v ${cls}">${esc(label)}</div>
+        <div class="nodecred__actions">
+          <button class="btn btn--ghost btn--sm" data-bootstrap="${esc(n.name)}"
+                  title="${onboarded ? 'install the shared key on this node again' : 'install the shared key on this node'}">${esc(action)}</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  body.innerHTML = `
+    ${sharedBlock}
+    <div class="actions">
+      <button class="btn btn--primary btn--sm" id="btn-key-generate">Generate a new key pair</button>
+      <button class="btn btn--ghost btn--sm" id="btn-key-import">Paste an existing pair</button>
+    </div>
+    <p class="hint">
+      The private key is written to the credential store on the app host
+      (${esc('root-owned, outside the repository')}) and is never sent back to
+      the browser. After a node is bootstrapped it is reached with the
+      shared key only.
+    </p>
+    <div class="credtable">
+      <p class="micro">Nodes</p>
+      ${nodes || '<p class="hint">No nodes are configured.</p>'}
+    </div>
+    <div id="cred-form"></div>`;
+
+  const gen = $('#btn-key-generate');
+  if (gen) gen.addEventListener('click', () => {
+    if (shared.set) renderReplaceForm();
+    else sharedKeyAction('generate');
+  });
+  const imp = $('#btn-key-import');
+  // A pair pasted over an existing one replaces it, so the form asks
+  // for the confirmation - the same one a new pair asks for.
+  if (imp) imp.addEventListener('click', () => renderImportForm(!!shared.set));
+  body.querySelectorAll('[data-bootstrap]').forEach((btn) => {
+    btn.addEventListener('click', () => renderBootstrapForm(btn.dataset.bootstrap));
+  });
+}
+
+function renderReplaceForm() {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel subpanel--danger">
+      <p class="micro">Replace the shared key</p>
+      <p class="hint">
+        A new pair replaces the old one. Every node that was onboarded
+        still holds the old public key, so it has to be bootstrapped
+        again before the app can reach it.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Type <b>replace</b> to confirm</span>
+          <input class="field__input" type="text" id="key-replace-confirm" placeholder="replace">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-key-replace-go" disabled>Replace the key pair</button>
+          <button class="btn btn--ghost btn--sm" id="btn-key-replace-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+
+  const confirm = $('#key-replace-confirm');
+  const go = $('#btn-key-replace-go');
+  confirm.addEventListener('input', () => {
+    go.disabled = confirm.value.trim() !== 'replace';
+  });
+  $('#btn-key-replace-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+  go.addEventListener('click', async () => {
+    try {
+      await api('/api/credentials/shared-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'generate', confirm: 'replace' }),
+      });
+      box.innerHTML = '';
+      toast('the shared key pair was replaced', 'warn');
+      await loadCredentials();
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+}
+
+function renderImportForm(hasKey) {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel${hasKey ? ' subpanel--danger' : ''}">
+      <p class="micro">Paste an existing key pair</p>
+      ${hasKey ? `
+      <p class="hint">
+        A shared key is already set. Pasting a pair replaces it, and every
+        node that was onboarded still holds the old public key - so it has
+        to be confirmed the same way a new pair is.
+      </p>` : ''}
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Private key</span>
+          <textarea class="field__input field__input--area" id="key-private" spellcheck="false"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+        <label class="field">
+          <span class="field__label">Public key (optional)</span>
+          <textarea class="field__input field__input--area" id="key-public" spellcheck="false"
+                    placeholder="ssh-ed25519 AAAA... — derived from the private key if left empty"></textarea>
+        </label>
+        ${hasKey ? `
+        <label class="field">
+          <span class="field__label">Type <b>replace</b> to confirm</span>
+          <input class="field__input" type="text" id="key-import-confirm" placeholder="replace">
+        </label>` : ''}
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary btn--sm" id="btn-key-import-go">Store the key pair</button>
+        <button class="btn btn--ghost btn--sm" id="btn-key-import-cancel">Cancel</button>
+      </div>
+    </div>
+    <p class="hint">The private key is written to the app host and is not shown again.</p>`;
+  const go = $('#btn-key-import-go');
+  const confirmField = $('#key-import-confirm');
+  if (confirmField) {
+    // The button stays disabled until the word is typed: a pair is not
+    // replaced by a stray click.
+    const sync = () => { go.disabled = confirmField.value.trim() !== 'replace'; };
+    confirmField.addEventListener('input', sync);
+    sync();
+  }
+  go.addEventListener('click', async () => {
+    const privateKey = $('#key-private').value;
+    const publicKey = $('#key-public').value;
+    const confirm = confirmField ? confirmField.value.trim() : '';
+    if (!privateKey.trim()) { toast('a private key is needed', 'warn'); return; }
+    if (hasKey && confirm !== 'replace') {
+      toast('type replace to confirm', 'warn');
+      return;
+    }
+    try {
+      await api('/api/credentials/shared-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'import',
+          private_key: privateKey,
+          public_key: publicKey,
+          confirm: confirm || undefined,
+        }),
+      });
+      $('#cred-form').innerHTML = '';
+      toast('the shared key pair was stored', 'ok');
+      await loadCredentials();
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+  $('#btn-key-import-cancel').addEventListener('click', () => { $('#cred-form').innerHTML = ''; });
+}
+
+function renderBootstrapForm(node) {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel">
+      <p class="micro">Bootstrap ${esc(node)}</p>
+      <p class="hint">
+        The initial credential is used for one connection only: the app
+        installs the shared public key into the node's authorized_keys,
+        reconnects with the shared key to prove it works, and forgets the
+        initial credential. It is never written to disk or logged.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Password (for the first connection)</span>
+          <input class="field__input" type="password" id="boot-password" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field__label">…or a one-time bootstrap private key</span>
+          <textarea class="field__input field__input--area" id="boot-key" spellcheck="false"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+        <label class="field">
+          <span class="field__label">Type the node name to confirm</span>
+          <input class="field__input" type="text" id="boot-confirm" placeholder="${esc(node)}">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-boot-go">Bootstrap</button>
+          <button class="btn btn--ghost btn--sm" id="btn-boot-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+  $('#btn-boot-go').addEventListener('click', async () => {
+    const password = $('#boot-password').value;
+    const bootstrapKey = $('#boot-key').value;
+    const confirm = $('#boot-confirm').value.trim();
+    if (confirm !== node) { toast('the node name does not match', 'bad'); return; }
+    if (!password && !bootstrapKey.trim()) { toast('an initial credential is needed', 'warn'); return; }
+    try {
+      const job = await api('/api/nodes/bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          node,
+          confirm,
+          password: password || null,
+          bootstrap_key: bootstrapKey.trim() || null,
+        }),
+      });
+      state.job = job;
+      $('#cred-form').innerHTML = '';
+      pollJob(job.id, 'bootstrap');
+      toast(`bootstrapping ${node}`, 'warn');
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+  $('#btn-boot-cancel').addEventListener('click', () => { $('#cred-form').innerHTML = ''; });
+}
+
+async function sharedKeyAction(action) {
+  try {
+    await api('/api/credentials/shared-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    toast('a new shared key pair was generated', 'ok');
+    await loadCredentials();
+  } catch (err) {
+    toast(err.message, 'bad');
+  }
+}
+
+async function loadCredentials() {
+  try {
+    const state = await api('/api/credentials');
+    state.credentials = state;
+    renderCredentials(state);
+  } catch (err) {
+    $('#credentials-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* -------------------------------------------------------------- servers -- */
+
+function renderServers(data) {
+  const body = $('#servers-body');
+  const servers = (data && data.servers) || [];
+  if (!servers.length) {
+    body.innerHTML = '<p class="hint">No nodes are configured.</p>';
+    return;
+  }
+  body.innerHTML = servers.map((s) => {
+    if (!s.reachable) {
+      return `
+        <article class="server server--down">
+          <div class="server__head">
+            <span class="server__name">${esc(s.name)}</span>
+            <span class="server__addr">${esc(s.host)}</span>
+            <span class="chip chip--bad"><i class="chip__dot"></i>unreachable</span>
+          </div>
+          <p class="server__reason">${esc(s.reason || 'the node could not be reached')}</p>
+        </article>`;
+    }
+    const disk = s.disk || {};
+    const mem = s.memory || {};
+    const pg = s.postgres || {};
+    const log = s.log || {};
+    const bar = (pct) => `<span class="meter"><i style="width:${Math.min(100, pct || 0)}%"></i></span>`;
+    return `
+      <article class="server">
+        <div class="server__head">
+          <span class="server__name">${esc(s.name)}</span>
+          <span class="server__addr">${esc(s.host)}</span>
+          <span class="chip ${pg.running ? 'chip--ok' : 'chip--bad'}"><i class="chip__dot"></i>${pg.running ? 'postgres running' : 'postgres not running'}</span>
+          ${pg.in_recovery === true ? '<span class="chip chip--info"><i class="chip__dot"></i>in recovery</span>' : ''}
+          ${pg.read_only ? '<span class="chip chip--warn"><i class="chip__dot"></i>read-only</span>' : ''}
+        </div>
+        <div class="server__grid">
+          <div class="kv">
+            <span class="kv__k">Disk</span>
+            ${disk.available
+              ? `<span class="kv__v">${esc(bytes(disk.used_kb * 1024))} of ${esc(bytes(disk.total_kb * 1024))} · ${esc(disk.percent)}%</span>${bar(disk.percent)}`
+              : `<span class="kv__v is-dim">${esc(disk.reason || 'unknown')}</span>`}
+          </div>
+          <div class="kv">
+            <span class="kv__k">Memory</span>
+            ${mem.available
+              ? `<span class="kv__v">${esc(bytes(mem.used_kb * 1024))} of ${esc(bytes(mem.total_kb * 1024))} · ${esc(mem.percent)}%</span>${bar(mem.percent)}`
+              : `<span class="kv__v is-dim">${esc(mem.reason || 'unknown')}</span>`}
+          </div>
+          <div class="kv">
+            <span class="kv__k">PostgreSQL</span>
+            <span class="kv__v">${esc(pg.version || '—')}${pg.lag_bytes !== null && pg.lag_bytes !== undefined ? ` · lag ${esc(bytes(pg.lag_bytes))}` : ''}</span>
+          </div>
+          <div class="kv">
+            <span class="kv__k">Log</span>
+            <span class="kv__v">${esc(log.source || 'not located')}</span>
+          </div>
+        </div>
+        ${log.available && log.lines.length
+          ? `<pre class="loglines">${log.lines.map((l) => esc(l)).join('\n')}</pre>`
+          : `<p class="server__reason">${esc(log.reason || 'no log lines')}</p>`}
+      </article>`;
+  }).join('');
+}
+
+async function loadServers(force) {
+  try {
+    const data = await api(`/api/servers${force ? '?refresh=1' : ''}`);
+    renderServers(data);
+  } catch (err) {
+    $('#servers-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* ------------------------------------------------------------- activity -- */
+
+async function loadActivity() {
+  try {
+    const data = await api('/api/activity');
+    state.activity = data.entries || [];
+    renderActivity();
+  } catch (_) { /* the console stays usable */ }
+}
+
+function renderActivity() {
+  const box = $('#log');
+  if (!state.activity.length) {
+    box.innerHTML = '<div class="log__empty">No operations recorded in this session.</div>';
+    return;
+  }
+  const cls = (o) => (o === 'ok' ? 'is-ok' : (o === 'failed' ? 'is-failed' : 'is-blocked'));
+  box.innerHTML = state.activity.map((e) => `
+    <div class="log__row ${cls(e.outcome)}">
+      <span class="log__time">${esc(clock(e.at))}</span>
+      <span class="log__actor">${esc(e.actor)}</span>
+      <span class="log__text">${esc(e.action)}${e.detail ? ' — ' + esc(e.detail) : ''}</span>
+    </div>`).join('');
+}
+
+function startActivityPoll() {
+  setInterval(loadActivity, 5000);
+}
+
+/* -------------------------------------------------------------- events -- */
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('#login-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const button = $('#login-submit');
+    const error = $('#login-error');
+    error.hidden = true;
+    busy(button, true);
+    try {
+      const body = await api('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: $('#login-username').value,
+          password: $('#login-password').value,
+        }),
+      });
+      state.csrf = body.csrf;
+      state.user = body.username;
+      $('#login-password').value = '';
+      showConsole();
+      await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
+                         loadServers(), loadNodes()]);
+      startActivityPoll();
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  $('#btn-refresh').addEventListener('click', () => {
+    loadStatus(true);
+    loadServers(true);
+    loadNodes();
+  });
+
+  $('#btn-servers-refresh').addEventListener('click', () => loadServers(true));
+
+  $('#btn-node-add').addEventListener('click', () => renderNodeForm(null));
+
+  $('#btn-logout').addEventListener('click', async () => {
+    try {
+      await api('/api/session', { method: 'DELETE' });
+    } catch (_) { /* fall through to the login screen anyway */ }
+    state.user = null;
+    state.csrf = null;
+    showLogin();
+  });
+
+  // Confirm inputs unlock their button when the name matches exactly.
+  document.addEventListener('input', (ev) => {
+    const id = ev.target.id;
+    if (id === 'confirm-input') {
+      const target = state.plan ? state.plan.target : '';
+      const btn = $('#btn-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== target;
+    }
+    if (id === 'replica-confirm') {
+      const target = state.replicaPlan ? state.replicaPlan.name : '';
+      const btn = $('#btn-replica-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== target;
+    }
+  });
+
+  // Clicks that need the current plan.
+  document.addEventListener('click', (ev) => {
+    const exec = ev.target.closest('#btn-execute');
+    if (exec && state.plan) {
+      const target = state.plan.target;
+      const typed = ($('#confirm-input') || {}).value || '';
+      if (typed.trim() !== target) { toast('the name does not match', 'bad'); return; }
+      busy(exec, true);
+      runJob('/api/switch', { target, confirm: typed.trim() }, 'switch', target);
+      return;
+    }
+
+    const rexec = ev.target.closest('#btn-replica-execute');
+    if (rexec && state.replicaPlan) {
+      const name = state.replicaPlan.name;
+      const typed = ($('#replica-confirm') || {}).value || '';
+      if (typed.trim() !== name) { toast('the name does not match', 'bad'); return; }
+      busy(rexec, true);
+      runJob('/api/replicas', {
+        name,
+        host: state.replicaPlan.host,
+        port: state.replicaPlan.port,
+        confirm: typed.trim(),
+      }, 'add-replica', name);
+      return;
+    }
+
+    if (ev.target.closest('[data-cancel]')) {
+      state.plan = null;
+      state.planTarget = null;
+      renderSwitchPanel(state.status);
+      return;
+    }
+
+    if (ev.target.closest('[data-cancel-replica]')) {
+      state.replicaPlan = null;
+      renderReplicaPanel(state.status);
+      return;
+    }
+
+    if (ev.target.closest('[data-dismiss-job]')) {
+      const kind = state.job ? state.job.action : 'switch';
+      state.job = null;
+      renderPanelFor(kind);
+      loadStatus(true);
+    }
+  });
+
+  boot();
+});

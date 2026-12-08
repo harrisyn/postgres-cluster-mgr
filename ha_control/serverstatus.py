@@ -1,0 +1,385 @@
+"""Per-server status: disk, memory, the PostgreSQL state and the logs.
+
+Everything here is collected over the existing SSH transport, so it
+needs the same key an ordinary connection would use. It is read-only:
+nothing in this module can change the cluster.
+
+**How the log is found on a node**, in this order:
+
+1. a node that runs PostgreSQL in a container (`service:` in
+   `cluster.yaml`) → `docker logs --tail N <container>`;
+2. otherwise the file PostgreSQL itself reports, `pg_current_logfile()`,
+   read with `tail -n N`;
+3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
+
+At most `MAX_LOG_LINES` lines are **shown**, each one is truncated, and
+anything that looks like a credential is redacted before it leaves
+the process. More is *read* than is shown - `LOG_FETCH_LINES` - so
+that a private key which starts above the window can still be
+recognised, and removed, as a whole.
+"""
+from __future__ import annotations
+
+import re
+import shlex
+import time
+
+from . import transport as t
+from .config import Cluster, Node
+from .transport import _key_for
+
+MAX_LOG_LINES = 60
+# How much of the log is read before it is redacted. The console shows
+# `MAX_LOG_LINES` of it, but a private key that starts *above* that
+# window is still a private key: the text above the window has to be
+# read for the block to be recognised, and removed, as a whole.
+LOG_FETCH_LINES = 1000
+MAX_LINE_LENGTH = 400
+
+# Anything that looks like a credential is replaced before a log line
+# is shown in the console.
+#
+# The private key patterns have to span lines: a PEM block is written
+# over several lines, so a pattern that needs the BEGIN and the END in
+# the same string never matches it. The second pattern catches a block
+# whose END is missing - a truncated log - by dropping everything from
+# the BEGIN onwards.
+#
+# The markers are matched without regard to their case: a tool that
+# writes `-----begin openssh private key-----` is still writing a
+# private key.
+#
+# The second pattern is greedy on purpose. A block whose END is
+# missing has no end that can be found, so everything from the BEGIN
+# onwards is dropped - including the log lines that came after it.
+# That is a lot of log to lose over one truncated key, and it is the
+# safe way round: a key that is not shown is better than a key that is.
+_REDACTIONS = (
+    (re.compile(r"(?i)(password\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(PGPASSWORD\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(secret\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(token\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(://[^:/\s]+:)[^@\s]+(@)"), r"\1***\2"),
+    (re.compile(r"(?i)\bmd5[0-9a-f]{32}\b"), "md5***"),
+    (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
+    # The private key patterns come before the catch-all below: a PEM
+    # block has to be removed whole, or its body is left behind.
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+                r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
+     "*** private key ***"),
+    (re.compile(r"(?i)\bkey\s*=\s*\S{16,}"), "key=***"),
+)
+
+
+def redact_log(text: str) -> str:
+    """Remove anything that looks like a credential from a log text.
+
+    The text is redacted as a whole, so a private key that spans
+    several lines is caught. It is the caller's job to keep the lines
+    apart afterwards.
+    """
+    if not text:
+        return ""
+    out = str(text)
+    for pattern, replacement in _REDACTIONS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def _out_of_time(deadline: float | None) -> bool:
+    """Has the collection's deadline passed?"""
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _reason(deadline: float | None, message: str) -> str:
+    """The reason a piece of the status is missing."""
+    if _out_of_time(deadline):
+        return "the collection ran out of time"
+    return message
+
+
+def _run(node: Node, command: str, timeout: int = 25,
+         deadline: float | None = None) -> tuple[bool, str]:
+    """Run a command on a node. Returns (ok, output).
+
+    The command never runs past the collection's deadline, so one slow
+    node cannot hold the whole answer up.
+    """
+    limit = timeout
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False, ""
+        limit = max(1, min(timeout, int(left)))
+    try:
+        res = t.ssh_exec(
+            node.host, command, user=node.ssh_user,
+            key=_key_for(node), timeout=limit, check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return False, ""
+    return res.ok, (res.stdout or res.stderr or "")
+
+
+def disk_usage(node: Node, deadline: float | None = None) -> dict:
+    """How full is the node's filesystem?"""
+    ok, out = _run(node, "df -Pk / | tail -1", deadline=deadline)
+    if not ok or not out.strip():
+        return {"available": False,
+                "reason": _reason(deadline, "df did not answer")}
+    parts = out.strip().splitlines()[-1].split()
+    if len(parts) < 6:
+        return {"available": False, "reason": "df answered unexpectedly"}
+    try:
+        total = int(parts[1])
+        used = int(parts[2])
+        free = int(parts[3])
+        percent = parts[4].rstrip("%")
+    except (ValueError, IndexError):
+        return {"available": False, "reason": "df answered unexpectedly"}
+    return {
+        "available": True,
+        "total_kb": total,
+        "used_kb": used,
+        "free_kb": free,
+        "percent": int(percent) if percent.isdigit() else None,
+        "mount": parts[-1],
+    }
+
+
+def memory_usage(node: Node, deadline: float | None = None) -> dict:
+    """How much memory is the node using?"""
+    ok, out = _run(node, "awk '/^MemTotal/ {t=$2} /^MemAvailable/ {a=$2} "
+                           "END {print t, a}' /proc/meminfo",
+                   deadline=deadline)
+    if not ok or not out.strip():
+        return {"available": False,
+                "reason": _reason(deadline, "/proc/meminfo did not answer")}
+    parts = out.strip().split()
+    try:
+        total = int(parts[0])
+        available = int(parts[1])
+    except (ValueError, IndexError):
+        return {"available": False, "reason": "/proc/meminfo answered "
+                                              "unexpectedly"}
+    used = max(total - available, 0)
+    return {
+        "available": True,
+        "total_kb": total,
+        "used_kb": used,
+        "available_kb": available,
+        "percent": int(used * 100 / total) if total else None,
+    }
+
+
+def postgres_running(node: Node, deadline: float | None = None) -> dict:
+    """Is PostgreSQL running on the node?
+
+    A containerised node is asked about its service; a host install
+    is asked about its processes.
+    """
+    if node.is_service:
+        ok, out = _run(node,
+                       "docker ps --filter "
+                       f"label=com.docker.swarm.service.name={node.service} "
+                       "--format '{{.Names}}' | head -1",
+                       deadline=deadline)
+        if not ok:
+            return {"available": False,
+                    "reason": _reason(deadline, "docker did not answer"),
+                    "running": None}
+        running = bool(out.strip())
+        container = out.strip() or None
+        return {"available": True, "running": running,
+                "container": container}
+    ok, out = _run(node, "pgrep -x postgres > /dev/null && echo running "
+                         "|| echo stopped", deadline=deadline)
+    if not ok:
+        return {"available": False,
+                "reason": _reason(deadline, "pgrep did not answer"),
+                "running": None}
+    return {"available": True, "running": out.strip() == "running",
+            "container": None}
+
+
+def log_file(node: Node, deadline: float | None = None) -> str | None:
+    """The file PostgreSQL writes its log to, if it says."""
+    timeout = 10
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        timeout = max(1, min(timeout, int(left)))
+    try:
+        from . import transport as transport_mod
+
+        path = transport_mod.scalar(node.dsn(),
+                                    "SELECT pg_current_logfile()", timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+    path = (path or "").strip()
+    return path or None
+
+
+def recent_log(node: Node, limit: int = MAX_LOG_LINES,
+               deadline: float | None = None) -> dict:
+    """The last few lines of the PostgreSQL log.
+
+    The log is read, never written. Whatever it contains is redacted
+    before it is shown.
+
+    More is read than is shown. A private key that starts above the
+    window the console displays is still a private key, and the block
+    can only be recognised - and removed as a whole - if the text
+    above the window was read too.
+    """
+    source = None
+    lines: list[str] = []
+    fetch = max(LOG_FETCH_LINES, limit)
+
+    if node.is_service:
+        ok, out = _run(node, "docker ps --filter "
+                              f"label=com.docker.swarm.service.name="
+                              f"{node.service} --format '{{{{.Names}}}}' "
+                              "| head -1", deadline=deadline)
+        container = out.strip() if ok else ""
+        if container:
+            ok, out = _run(node, f"docker logs --tail {fetch} "
+                                 f"{shlex.quote(container)} 2>&1",
+                           deadline=deadline)
+            if ok:
+                source = f"docker logs {container}"
+                lines = out.splitlines()
+    if source is None:
+        path = log_file(node, deadline=deadline)
+        if path:
+            # The path comes from the server, so it is quoted before it
+            # reaches the remote shell.
+            ok, out = _run(node, f"tail -n {fetch} {shlex.quote(path)}",
+                           deadline=deadline)
+            if ok:
+                source = path
+                lines = out.splitlines()
+    if source is None:
+        ok, out = _run(node, f"journalctl -u postgresql -n {fetch} "
+                             "--no-pager -o cat", deadline=deadline)
+        if ok:
+            source = "journalctl -u postgresql"
+            lines = out.splitlines()
+
+    if source is None:
+        return {"available": False, "source": None, "lines": [],
+                "reason": "the log could not be located on this node"}
+
+    # The whole block is redacted before it is cut to the window: a
+    # private key spans several lines, and a redaction that works on
+    # one line at a time can never catch it. Cutting first would hide
+    # the BEGIN marker of a block that starts above the window, and
+    # the body of the key would be shown.
+    text = redact_log("\n".join(lines))
+    cleaned = []
+    for line in text.split("\n")[-limit:]:
+        line = line.rstrip()
+        if len(line) > MAX_LINE_LENGTH:
+            line = line[:MAX_LINE_LENGTH] + " …"
+        cleaned.append(line)
+    return {"available": True, "source": source, "lines": cleaned}
+
+
+def _unreached(node: Node, reason: str, timed_out: bool = False) -> dict:
+    """The status of a node that was not asked."""
+    return {
+        "name": node.name,
+        "host": node.host,
+        "reachable": False,
+        "reason": reason,
+        "timed_out": timed_out,
+        "disk": {"available": False, "reason": "the node was not reached"},
+        "memory": {"available": False, "reason": "the node was not reached"},
+        "postgres": {"available": False, "running": None,
+                     "reason": "the node was not reached"},
+        "log": {"available": False, "source": None, "lines": [],
+                "reason": "the node was not reached"},
+    }
+
+
+def server_status(node: Node, sql: dict | None = None,
+                  deadline: float | None = None) -> dict:
+    """Everything the console shows about one node.
+
+    `deadline` is the moment the collection has to be finished by. No
+    command is started after it, and a command that is already running
+    is given the time that is left.
+    """
+    out = _unreached(node, "the node was not reached")
+    if _out_of_time(deadline):
+        out = _unreached(
+            node,
+            "the collection ran out of time before this node was reached",
+            timed_out=True,
+        )
+        return out
+    try:
+        key = _key_for(node)
+    except Exception as exc:  # noqa: BLE001
+        out["reason"] = str(exc)
+        return out
+
+    probe_timeout = 8
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            out["reason"] = ("the collection ran out of time before this "
+                             "node was reached")
+            return out
+        probe_timeout = max(1, min(probe_timeout, int(left)))
+    try:
+        reachable = t.ssh_reachable(node.host, user=node.ssh_user, key=key,
+                                    timeout=probe_timeout)
+    except Exception:  # noqa: BLE001
+        reachable = False
+    out["reachable"] = reachable
+    if not reachable:
+        out["reason"] = (
+            "the node could not be reached over SSH with the key this "
+            "instance holds for it"
+        )
+        return out
+
+    out["disk"] = disk_usage(node, deadline=deadline)
+    out["memory"] = memory_usage(node, deadline=deadline)
+    out["postgres"] = postgres_running(node, deadline=deadline)
+    out["log"] = recent_log(node, deadline=deadline)
+    if sql:
+        out["postgres"].update({
+            "version": sql.get("version"),
+            "in_recovery": sql.get("in_recovery"),
+            "read_only": sql.get("read_only"),
+            "lag_bytes": sql.get("lag_bytes"),
+            "lag_seconds": sql.get("lag_seconds"),
+        })
+    return out
+
+
+def collect(cluster: Cluster, sql_by_node: dict | None = None,
+            deadline: float | None = None) -> list[dict]:
+    """The status of every node in the cluster.
+
+    The whole collection has a deadline. A node that is not reached
+    before it says so, rather than holding the answer up.
+    """
+    sql_by_node = sql_by_node or {}
+    out = []
+    for node in cluster.nodes:
+        if _out_of_time(deadline):
+            out.append(_unreached(
+                node,
+                "the collection ran out of time before this node was "
+                "reached",
+                timed_out=True,
+            ))
+            continue
+        out.append(server_status(node, sql_by_node.get(node.name),
+                                 deadline=deadline))
+    return out

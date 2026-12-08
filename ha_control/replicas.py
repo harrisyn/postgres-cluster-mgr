@@ -68,6 +68,18 @@ def plan_add_replica(
         )
 
     # Does the target already have postgres on it?
+    # The SSH check comes first: without it, "the host has no data
+    # directory" and "the app cannot log in to the host" look the
+    # same, and the operator only finds out after the base backup
+    # has already been started.
+    if not t.ssh_reachable(host, user="root",
+                           key=cluster.ssh_key_override, timeout=8):
+        raise ReplicaError(
+            f"cannot reach {host} over SSH, so the app cannot clone the "
+            "primary onto it. Check the firewall and make sure the app's "
+            "public key is in the new host's authorized_keys."
+        )
+
     probe = t.ssh_exec(
         host,
         "ls -d /var/lib/postgresql/*/main 2>/dev/null || ls -d "
@@ -80,7 +92,9 @@ def plan_add_replica(
     if probe.ok and probe.out.strip():
         plan.warnings.append(
             f"the target {host} already has a PostgreSQL data directory "
-            f"({probe.out.strip()}). It will be overwritten."
+            f"({probe.out.strip()}). pg_basebackup refuses to write into a "
+            "directory that is not empty, so it has to be emptied first - "
+            "that is a manual step and it destroys whatever is in it."
         )
 
     plan.steps = [
@@ -92,7 +106,7 @@ def plan_add_replica(
         f"start PostgreSQL on {host}",
         f"create the replication slot for {name} on the primary",
         f"wait for the new replica to start streaming",
-        f"add {name!r} to cluster.yaml with allowed_roles: [replica]",
+        f"add {name!r} to the topology with allowed_roles: [replica]",
     ]
     return plan
 
@@ -118,22 +132,57 @@ def execute_add_replica(
     dbs = databases if databases is not None else (primary.databases or [])
 
     # 1. base backup -----------------------------------------------------
+    # The replication slot is created first. pg_basebackup's -S option
+    # expects the slot to exist, and creating it here keeps the
+    # behaviour the same on every PostgreSQL version.
+    slot = f"{name}_slot"
+    try:
+        t.execute(
+            primary.dsn(),
+            "SELECT pg_create_physical_replication_slot("
+            f"'{slot}') WHERE NOT EXISTS (SELECT 1 FROM "
+            f"pg_replication_slots WHERE slot_name = '{slot}')",
+        )
+    except t.SQLError as exc:
+        raise ReplicaError(
+            f"could not create the replication slot {slot} on "
+            f"{primary.name}: {exc}"
+        ) from exc
+
     remote_dir = f"/var/lib/postgresql/ha-control/{name}"
-    t.ssh_exec(
-        host,
-        f"mkdir -p {remote_dir} && "
-        f"pg_basebackup -h {primary.host} -p {primary.port} "
-        f"-U {primary.superuser} -D {remote_dir} -Fp -Xs -P -R "
-        f"-S {name}_slot",
-        user="root", key=cluster.ssh_key_override, timeout=3600,
-    )
+    try:
+        t.ssh_exec(
+            host,
+            f"mkdir -p {remote_dir} && "
+            f"pg_basebackup -h {primary.host} -p {primary.port} "
+            f"-U {primary.superuser} -D {remote_dir} -Fp -Xs -P -R "
+            f"-S {slot}",
+            user="root", key=cluster.ssh_key_override, timeout=3600,
+        )
+    except Exception:
+        # The slot keeps the primary's WAL for a replica that does not
+        # exist. Drop it, or a failed clone fills the primary's disk.
+        try:
+            t.execute(
+                primary.dsn(),
+                "SELECT pg_drop_replication_slot("
+                f"'{slot}') WHERE EXISTS (SELECT 1 FROM "
+                f"pg_replication_slots WHERE slot_name = '{slot}')",
+            )
+        except t.SQLError:
+            pass
+        raise
 
     # 2. start it --------------------------------------------------------
+    # primary_slot_name is what makes the standby keep using the slot
+    # after the base backup has finished. Without it the slot is left
+    # behind and the primary keeps WAL for it forever.
     t.ssh_exec(
         host,
         f"chown -R postgres:postgres {remote_dir} && "
         f"printf 'host={primary.host} port={primary.port} "
-        f"user={primary.superuser} application_name={name}\\n' "
+        f"user={primary.superuser} application_name={name}\\n"
+        f"primary_slot_name={slot}\\n' "
         f"> {remote_dir}/postgresql.auto.conf && "
         f"touch {remote_dir}/standby.signal && "
         f"pg_ctl -D {remote_dir} -o '-p {port}' -w start",

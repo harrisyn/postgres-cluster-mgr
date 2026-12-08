@@ -1,22 +1,204 @@
-"""A small read-only HTTP endpoint for the cluster.
+"""The HTTP surface: the health endpoint, the status API and the UI.
 
-Monitoring only. It never mutates anything - the switch and the
-topology changes go through the CLI, where there is a plan, a
-confirmation and an audit trail.
+Three kinds of endpoint live here:
+
+- `/healthz` is **open**. The container healthcheck calls it, so it
+  must answer `200` whatever the UI is doing.
+- The static UI files are open. They hold no secrets - they are the
+  login form and the stylesheet.
+- Every **management** endpoint - the status, the switch plan, the
+  switch itself, adding a replica - requires a signed-in session.
+  Without a valid session they answer `401`, and if no credential is
+  configured at all they answer `503`. They never fall back to
+  anonymous access.
+
+The session lives in an httpOnly cookie, so the browser never holds
+the credential itself. Mutating calls also carry a CSRF token that is
+bound to the session, so a page on another origin cannot drive the
+control plane even if it can make the browser send the cookie.
 """
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import re
+import threading
+import time
+import traceback
+import uuid
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
+from . import auth as auth_mod
+from . import bootstrap as bootstrap_mod
 from . import config as cfg
 from . import ops
+from . import replicas
+from . import serverstatus
+from . import sshkeys
+from . import store as store_mod
+from . import transport as transport_mod
+from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
+from .config import Node
 
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_BODY_BYTES = 64 * 1024
+SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
+SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
+# The whole per-server status has a deadline. Without one, a node that
+# never answers holds the request open for as long as its commands
+# take, and the operator gets nothing.
+SERVER_TIMEOUT = float(os.environ.get("HA_CONTROL_SERVER_TIMEOUT", "45"))
+SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
+
+# Anything that looks like a credential is scrubbed out of an error
+# message before it leaves the process. libpq and ssh do not put
+# passwords in their errors, but a third-party tool might.
+#
+# The patterns replace the *value*, not just the name: replacing
+# `password=` on its own would leave `***hunter2` behind, which is the
+# secret just as much.
+_REDACT = (
+    (re.compile(r"(?i)(password\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(PGPASSWORD\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(secret\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(token\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(://[^:/\s]+:)[^@\s]+(@)"), r"\1***\2"),
+    (re.compile(r"(?i)\bmd5[0-9a-f]{32}\b"), "md5***"),
+    (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
+    # A private key spans several lines, so the pattern has to as well.
+    # The second one catches a block whose END is missing - it drops
+    # everything from the BEGIN onwards, because a key that was cut
+    # short has no end that can be found.
+    #
+    # The markers are matched without regard to their case.
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+                r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
+     "*** private key ***"),
+)
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    out = str(text)
+    for pattern, replacement in _REDACT:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The node definitions
+# ---------------------------------------------------------------------------
+
+# A node name ends up in a file name, a log line and a shell command,
+# so it is kept to characters that cannot mean anything else.
+NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+NODE_ROLES = ("primary", "replica")
+
+
+def node_view(node) -> dict:
+    """A node as the console shows it."""
+    return {
+        "name": node.name,
+        "host": node.host,
+        "port": node.port,
+        "public_host": node.public_host,
+        "ssh_user": node.ssh_user,
+        "ssh_key": node.ssh_key,
+        "superuser": node.superuser,
+        "admin_user": node.admin_user,
+        "service": node.service,
+        "process_name": node.process_name,
+        "databases": list(node.databases),
+        "allowed_roles": list(node.allowed_roles),
+    }
+
+
+def node_fields(data: dict, current: dict) -> dict:
+    """The editable fields of a node, from a request body.
+
+    Only the fields that were sent are returned, so an update only
+    touches what the operator named.
+    """
+    out: dict = {}
+
+    if "host" in data:
+        host = str(data["host"] or "").strip()
+        if not host:
+            raise ValueError("the host is required")
+        out["host"] = host
+
+    if "port" in data:
+        try:
+            port = int(data["port"])
+        except (TypeError, ValueError):
+            raise ValueError("the port has to be a number") from None
+        if not 1 <= port <= 65535:
+            raise ValueError("the port has to be between 1 and 65535")
+        out["port"] = port
+
+    for key in ("public_host", "ssh_key", "admin_user", "service"):
+        if key in data:
+            out[key] = str(data[key] or "").strip() or None
+
+    if "ssh_user" in data:
+        user = str(data["ssh_user"] or "").strip()
+        if not user:
+            raise ValueError("the SSH user is required")
+        out["ssh_user"] = user
+
+    if "superuser" in data:
+        superuser = str(data["superuser"] or "").strip()
+        if not superuser:
+            raise ValueError("the superuser is required")
+        out["superuser"] = superuser
+
+    if "process_name" in data:
+        out["process_name"] = (str(data["process_name"] or "").strip()
+                               or "postgres")
+
+    if "databases" in data:
+        dbs = data["databases"]
+        if isinstance(dbs, str):
+            dbs = [d.strip() for d in dbs.split(",") if d.strip()]
+        if not isinstance(dbs, list) or any(not isinstance(d, str)
+                                            for d in dbs):
+            raise ValueError("the databases have to be a list of names")
+        out["databases"] = dbs
+
+    if "allowed_roles" in data:
+        roles = data["allowed_roles"]
+        if isinstance(roles, str):
+            roles = [r.strip() for r in roles.split(",") if r.strip()]
+        if not isinstance(roles, list) or not roles:
+            raise ValueError("the node needs at least one role")
+        bad = set(roles) - set(NODE_ROLES)
+        if bad:
+            raise ValueError(
+                f"unknown roles {sorted(bad)}; valid roles are "
+                f"{NODE_ROLES[0]!r} and {NODE_ROLES[1]!r}"
+            )
+        out["allowed_roles"] = roles
+
+    if not out and current:
+        # An update with no fields is a no-op, not an error.
+        return {k: v for k, v in current.items() if k != "name"}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
 
 
 def snapshot() -> dict:
+    """The cluster as it is right now."""
     cluster = cfg.load()
     st = ops.inspect_cluster(cluster)
     nodes = []
@@ -29,7 +211,10 @@ def snapshot() -> dict:
             "public_host": node.public_host,
             "reachable": ns.reachable,
             "in_recovery": ns.in_recovery,
-            "role": "primary" if ns.in_recovery is False else "replica",
+            "role": "primary" if ns.writable else (
+                "read-only" if ns.in_recovery is False else "replica"),
+            "writable": ns.writable,
+            "read_only": ns.read_only,
             "version": ns.version,
             "lag_bytes": ns.lag_bytes,
             "lag_seconds": ns.lag_seconds,
@@ -37,13 +222,16 @@ def snapshot() -> dict:
             "wal_log_hints": ns.wal_log_hints,
             "data_checksums": ns.data_checksums,
             "can_rewind": ns.can_rewind()[0],
-            "error": ns.error,
+            "rewind_reason": ns.can_rewind()[1],
+            "can_admin": node.can_admin(),
+            "allowed_roles": node.allowed_roles,
+            "is_service": node.is_service,
+            "error": redact(ns.error) if ns.error else None,
         })
     return {
         "primary": cluster.primary,
         "actual_primary": next(
-            (n["name"] for n in nodes
-             if n["reachable"] and n["in_recovery"] is False),
+            (n["name"] for n in nodes if n["writable"]),
             None,
         ),
         "nodes": nodes,
@@ -52,36 +240,1418 @@ def snapshot() -> dict:
     }
 
 
+def snap_of(cluster, deadline: float | None = None) -> list[dict]:
+    """The SQL-side state of every node, for the server status view.
+
+    `deadline` is the moment the collection has to be finished by. The
+    queries that read the state are inside it, so a database that
+    hangs cannot hold the request open.
+    """
+    out = []
+    for node in cluster.nodes:
+        ns = ops.inspect_node(node, deadline=deadline)
+        out.append({
+            "name": ns.name,
+            "version": ns.version,
+            "in_recovery": ns.in_recovery,
+            "read_only": ns.read_only,
+            "lag_bytes": ns.lag_bytes,
+            "lag_seconds": ns.lag_seconds,
+        })
+    return out
+
+
+def fencing_state(cluster) -> dict:
+    """Can the app fence the current primary over SSH?
+
+    Without this the switch is refused, because an unreachable primary
+    might still be running and accepting writes. The result is cached,
+    because the probe opens an SSH connection.
+    """
+    from . import transport as t
+
+    primary = cluster.primary_node
+    # The probe uses the same key an ordinary connection would: the
+    # shared key, when the node has been onboarded with it, and the
+    # key from the configuration otherwise. A node that was onboarded
+    # must not be reported as unreachable just because the configured
+    # key no longer works for it.
+    try:
+        key_path = t._key_for(primary)
+    except Exception as exc:  # noqa: BLE001
+        key_path = None
+        key_error = redact(str(exc))
+    else:
+        key_error = None
+
+    key = (primary.name, primary.host, primary.ssh_user, key_path)
+    now = time.time()
+    cached = _SSH_CACHE.get("key")
+    if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
+        return cached[2]
+
+    reachable = False
+    error = None
+    try:
+        reachable = t.ssh_reachable(
+            primary.host, user=primary.ssh_user, key=key_path,
+            timeout=8,
+        )
+        if not reachable:
+            error = (
+                f"no usable SSH key for {primary.ssh_user}@{primary.host} - "
+                "the app cannot fence the primary, so a switch is refused"
+            )
+    except Exception as exc:  # noqa: BLE001
+        error = redact(str(exc))
+    if key_error:
+        error = key_error
+
+    out = {
+        "node": primary.name,
+        "host": primary.host,
+        "reachable": reachable,
+        "error": error,
+        "checked_at": ops.now_iso(),
+    }
+    _SSH_CACHE["key"] = (key, now, out)
+    return out
+
+
+_SSH_CACHE: dict = {}
+
+
+def assessments(cluster, snap: dict) -> list[dict]:
+    """The conditions an operator has to know about, made explicit.
+
+    The two that matter most are the ones the control plane cannot
+    work around:
+
+    - the primary cannot be fenced over SSH, so a switch is refused;
+    - `wal_log_hints` is off, so demoting the old primary needs a full
+      base backup instead of a rewind.
+    """
+    out: list[dict] = []
+    primary_name = cluster.primary
+
+    fence = fencing_state(cluster)
+    if not fence["reachable"]:
+        out.append({
+            "id": "ssh-fencing",
+            "severity": "blocked",
+            "title": f"Cannot fence {primary_name} over SSH",
+            "detail": (
+                f"The app cannot open an SSH connection to {fence['host']} "
+                "as the primary's SSH user, so it cannot stop the old "
+                "primary before promoting a new one. An unreachable "
+                "primary may still be running and accepting writes, so a "
+                "switch would risk split brain - the control plane refuses "
+                "it. Install the app's public key in the primary's "
+                "authorized_keys and point the node's ssh_key at the "
+                "matching private key."
+            ),
+            "node": primary_name,
+        })
+
+    for node in snap["nodes"]:
+        if not node["reachable"]:
+            out.append({
+                "id": f"unreachable-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} is unreachable",
+                "detail": node["error"] or
+                          f"No connection to {node['host']}:{node['port']}.",
+                "node": node["name"],
+            })
+            continue
+        if node["in_recovery"] is None:
+            out.append({
+                "id": f"state-unknown-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} did not report its state",
+                "detail": node["error"] or
+                          "The node is reachable but did not answer "
+                          "pg_is_in_recovery().",
+                "node": node["name"],
+            })
+            continue
+        if node["role"] == "primary" and not node["can_rewind"]:
+            out.append({
+                "id": f"no-rewind-{node['name']}",
+                "severity": "warning",
+                "title": f"{node['name']} cannot be rewound after a switch",
+                "detail": (
+                    "wal_log_hints is off and data checksums are off, so "
+                    "pg_rewind cannot find the common divergence point. "
+                    "Demoting the old primary means a full base backup "
+                    "(about 48 GB here) instead of a rewind. Enable "
+                    "wal_log_hints on the primary - it needs a restart - "
+                    "before relying on a role reversal."
+                ),
+                "node": node["name"],
+            })
+
+    configured = snap["primary"]
+    actual = snap["actual_primary"]
+    if actual and actual != configured:
+        out.append({
+            "id": "primary-mismatch",
+            "severity": "warning",
+            "title": "cluster.yaml does not match the running cluster",
+            "detail": (
+                f"The configuration says {configured} is the primary, but "
+                f"{actual} is out of recovery. Reconcile the config with "
+                "'ha-control apply' before the next switch."
+            ),
+            "node": configured,
+        })
+    elif actual is None:
+        out.append({
+            "id": "no-primary",
+            "severity": "blocked",
+            "title": "No node is out of recovery",
+            "detail": (
+                "No reachable node reported itself as a primary. The "
+                "cluster has no writable node right now."
+            ),
+            "node": None,
+        })
+
+    pooler = snap.get("pooler")
+    if pooler and not pooler.get("reachable"):
+        out.append({
+            "id": "pooler-unreachable",
+            "severity": "warning",
+            "title": f"Pooler {pooler.get('name')} is unreachable",
+            "detail": pooler.get("error") or
+                      "The pooler did not answer on its admin database.",
+            "node": None,
+        })
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Jobs - a switch takes minutes, so it runs in the background
+# ---------------------------------------------------------------------------
+
+
+class Job:
+    def __init__(self, action: str, target: str) -> None:
+        self.id = uuid.uuid4().hex
+        self.action = action
+        self.target = target
+        self.state = "running"
+        self.log: list[str] = []
+        self.result: dict | None = None
+        self.error: str | None = None
+        self.started = ops.now_iso()
+        self.finished: str | None = None
+
+    def view(self) -> dict:
+        return {
+            "id": self.id,
+            "action": self.action,
+            "target": self.target,
+            "state": self.state,
+            "log": list(self.log),
+            "result": self.result,
+            "error": self.error,
+            "started": self.started,
+            "finished": self.finished,
+        }
+
+
+class JobRegistry:
+    def __init__(self) -> None:
+        self._jobs: dict[str, Job] = {}
+        self._lock = threading.Lock()
+
+    def submit(self, action: str, target: str, fn) -> Job:
+        job = Job(action, target)
+        with self._lock:
+            self._jobs[job.id] = job
+            # Keep the table small - this is an operator console, not a
+            # durable queue.
+            if len(self._jobs) > 50:
+                for old in sorted(self._jobs.values(),
+                                  key=lambda j: j.started)[:10]:
+                    self._jobs.pop(old.id, None)
+
+        def run() -> None:
+            try:
+                job.result = fn(job)
+                job.state = "ok"
+            except Exception as exc:  # noqa: BLE001
+                job.state = "failed"
+                job.error = redact(str(exc))
+                job.log.append(redact(traceback.format_exc(limit=3)))
+            finally:
+                job.finished = ops.now_iso()
+
+        threading.Thread(target=run, daemon=True,
+                         name=f"job-{job.id[:8]}").start()
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+
+class ActivityLog:
+    """Who did what, when - without a credential in sight."""
+
+    def __init__(self, limit: int = 100) -> None:
+        self._entries: list[dict] = []
+        self._limit = limit
+        self._lock = threading.Lock()
+
+    def add(self, actor: str, action: str, outcome: str,
+            detail: str = "") -> None:
+        entry = {
+            "at": ops.now_iso(),
+            "actor": actor,
+            "action": action,
+            "outcome": outcome,
+            "detail": redact(detail),
+        }
+        with self._lock:
+            self._entries.append(entry)
+            if len(self._entries) > self._limit:
+                del self._entries[: len(self._entries) - self._limit]
+
+    def entries(self) -> list[dict]:
+        with self._lock:
+            return list(reversed(self._entries))
+
+
+# ---------------------------------------------------------------------------
+# The server
+# ---------------------------------------------------------------------------
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, auth=None) -> None:
+        super().__init__(addr, handler)
+        self.auth = auth or auth_mod.Authenticator()
+        self.jobs = JobRegistry()
+        self.activity = ActivityLog()
+        self.read_only = os.environ.get(
+            "HA_CONTROL_UI_READ_ONLY", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self._snapshot_cache: tuple[float, dict] | None = None
+        self._snapshot_lock = threading.Lock()
+        self._server_cache: tuple[float, list] | None = None
+        self._server_lock = threading.Lock()
+
+    def cached_snapshot(self, force: bool = False) -> dict:
+        now = time.time()
+        with self._snapshot_lock:
+            if (not force and self._snapshot_cache
+                    and now - self._snapshot_cache[0] < SNAPSHOT_TTL):
+                return self._snapshot_cache[1]
+        snap = snapshot()
+        with self._snapshot_lock:
+            self._snapshot_cache = (time.time(), snap)
+        return snap
+
+    def cached_servers(self, force: bool = False) -> list:
+        """The per-server status, cached.
+
+        Collecting it opens an SSH connection per node, so it is kept
+        for longer than the cluster snapshot. The whole collection
+        has a deadline - **the database included**: the cluster
+        snapshot is a query, and a database that hangs must not hold
+        the request open past the time it advertises. A node that does
+        not answer is reported as timed out, and the rest of the
+        cluster is still shown.
+        """
+        now = time.time()
+        with self._server_lock:
+            if (not force and self._server_cache
+                    and now - self._server_cache[0] < SERVER_TTL):
+                return self._server_cache[1]
+        # The deadline is taken *before* the cluster snapshot is read,
+        # so the snapshot is inside it.
+        deadline = time.monotonic() + SERVER_TIMEOUT
+        cluster = cfg.load()
+        sql_by_node = {}
+        try:
+            for node in snap_of(cluster, deadline=deadline):
+                sql_by_node[node["name"]] = node
+        except Exception:  # noqa: BLE001
+            sql_by_node = {}
+        servers = serverstatus.collect(cluster, sql_by_node, deadline=deadline)
+        if not any(s.get("timed_out") for s in servers):
+            # A collection that ran out of time is not kept: the next
+            # request tries again rather than repeating the timeout.
+            with self._server_lock:
+                self._server_cache = (time.time(), servers)
+        return servers
+
+
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    server_version = "ha-control"
+    sys_version = ""
+
+    # -- plumbing --------------------------------------------------------
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        """Keep the container logs free of request detail.
+
+        The default implementation writes the request line - which can
+        carry a query string - to stderr. Nothing about a credential
+        may end up in a log, so the default is replaced by a narrow,
+        path-only log below.
+        """
+
+    def _access(self, code: int) -> None:
+        path = self.path.split("?")[0]
+        print(f"{self.command} {path} {code}", flush=True)
+
+    def _send(self, code: int, body: bytes, ctype: str,
+              headers: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self._access(code)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _json(self, code: int, obj, headers: dict | None = None) -> None:
+        body = json.dumps(obj, indent=2, default=str).encode()
+        self._send(code, body, "application/json", headers)
+
+    def _error(self, status: int, message: str, **extra) -> None:
+        payload = {"error": redact(message)}
+        payload.update(extra)
+        self._json(status, payload)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > MAX_BODY_BYTES:
+            raise ValueError("request body is too large")
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError(f"the request body is not valid JSON: {exc}")
+        if not isinstance(data, dict):
+            raise ValueError("the request body must be a JSON object")
+        return data
+
+    def _cookie(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:  # noqa: BLE001
+            return None
+        morsel = jar.get(name)
+        return morsel.value if morsel else None
+
+    def _trust_proxy(self) -> bool:
+        return os.environ.get("HA_CONTROL_TRUST_PROXY", "").strip().lower() in (
+            "1", "true", "yes", "on")
+
+    def _address(self) -> str:
+        """The client address, for the sign-in lockout.
+
+        Behind a proxy the real client is in `X-Forwarded-For`, but
+        only the entry the *closest* proxy added can be trusted: a
+        client can send the header itself. Traefik appends the
+        address it saw to whatever the client sent, so the right-most
+        entry is the one the proxy added - the left-most one is the
+        client's own claim and must not be used for the lockout.
+        """
+        if self._trust_proxy():
+            fwd = self.headers.get("X-Forwarded-For")
+            if fwd:
+                entries = [e.strip() for e in fwd.split(",") if e.strip()]
+                if entries:
+                    return entries[-1]
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _is_secure(self) -> bool:
+        """Should the session cookie carry the Secure flag?"""
+        forced = self.server.auth.config.secure_cookie
+        if forced is not None:
+            return forced
+        if not self._trust_proxy():
+            # The proxy is not trusted, so its header is not either.
+            return False
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        return proto == "https"
+
+    def _session_cookie_header(self, value: str) -> str:
+        parts = [
+            f"{auth_mod.SESSION_COOKIE}={value}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+        ]
+        if self._is_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _clear_cookie_header(self) -> str:
+        parts = [
+            f"{auth_mod.SESSION_COOKIE}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=0",
+        ]
+        if self._is_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    # -- authentication --------------------------------------------------
+
+    def _session(self):
+        sid = self.server.auth.sessions.parse_cookie(
+            self._cookie(auth_mod.SESSION_COOKIE)
+        )
+        return self.server.auth.sessions.get(sid)
+
+    def _require_session(self):
+        """Return the signed-in session, or raise AuthError."""
+        if not self.server.auth.config.configured:
+            raise NotConfigured(
+                "no UI credential is configured - set "
+                "HA_CONTROL_UI_PASSWORD (or HA_CONTROL_UI_PASSWORD_HASH) "
+                "and restart the container"
+            )
+        sess = self.server.auth.require_session(
+            self.server.auth.sessions.parse_cookie(
+                self._cookie(auth_mod.SESSION_COOKIE)
+            )
+        )
+        return sess
+
+    def _require_session_and_csrf(self):
+        """Return the signed-in session, and prove the caller has it.
+
+        Every mutating endpoint goes through here. The CSRF token is
+        what stops another site on the same domain - a sibling app
+        behind the same proxy - from driving the control plane with
+        the operator's cookie.
+        """
+        sess = self._require_session()
+        self._require_csrf(sess)
+        return sess
+
+    def _require_csrf(self, sess) -> None:
+        self.server.auth.check_csrf(sess, self.headers.get("X-CSRF-Token"))
+
+    def _auth_error(self, exc: AuthError) -> None:
+        if isinstance(exc, NotConfigured):
+            self._error(503, str(exc), code="not_configured")
+        elif isinstance(exc, NotAuthenticated):
+            self._error(401, str(exc), code="not_authenticated")
+        elif isinstance(exc, CsrfError):
+            self._error(403, str(exc), code="bad_csrf")
+        elif isinstance(exc, auth_mod.RateLimited):
+            self._error(429, str(exc), code="rate_limited",
+                        retry_after=exc.retry_after)
+        else:
+            self._error(403, str(exc), code="forbidden")
+
+    # -- static files ----------------------------------------------------
+
+    def _serve_static(self, rel: str) -> bool:
+        """Serve a file from the static directory. True if it was sent."""
+        target = (STATIC_DIR / rel).resolve()
+        try:
+            target.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            self._error(404, "not found")
+            return True
+        if not target.is_file():
+            return False
+        ctype, _ = mimetypes.guess_type(str(target))
+        if target.suffix == ".woff2":
+            ctype = "font/woff2"
+        body = target.read_bytes()
+        headers = {"Cache-Control": "public, max-age=3600"}
+        self._send(200, body, ctype or "application/octet-stream", headers)
+        return True
+
+    # -- routing ---------------------------------------------------------
+
+    def do_GET(self):  # noqa: N802
         path = self.path.split("?")[0].rstrip("/") or "/"
-        if path in ("/healthz", "/"):
-            self._send(200, b'{"status":"ok"}', "application/json")
+        query = self.path.split("?")[1] if "?" in self.path else ""
+
+        if path == "/healthz":
+            self._json(200, {"status": "ok"})
+            return
+        if path == "/readyz":
+            self._api_ready()
+            return
+        if path == "/":
+            self._send(302, b"", "text/plain",
+                       {"Location": "/ui/"})
+            return
+        if path == "/ui" or path == "/ui/index.html":
+            self._serve_static("index.html")
+            return
+        if path.startswith("/static/"):
+            if not self._serve_static(path[len("/static/"):]):
+                self._error(404, "not found")
+            return
+        if path == "/api/session":
+            self._api_session()
             return
         if path == "/api/status":
-            try:
-                body = json.dumps(snapshot(), indent=2).encode()
-            except Exception as exc:  # noqa: BLE001
-                self._send(500, json.dumps({"error": str(exc)}).encode(),
-                           "application/json")
-                return
-            self._send(200, body, "application/json")
+            self._api_status(query)
             return
-        self._send(404, b'{"error":"not found"}', "application/json")
+        if path == "/api/activity":
+            self._api_activity()
+            return
+        if path == "/api/credentials":
+            self._api_credentials()
+            return
+        if path == "/api/nodes":
+            self._api_nodes()
+            return
+        if path == "/api/servers":
+            self._api_servers()
+            return
+        if path.startswith("/api/jobs/"):
+            self._api_job(path[len("/api/jobs/"):])
+            return
+        self._error(404, "not found")
 
-    def log_message(self, fmt, *args):  # noqa: A003
-        pass  # keep the container logs clean
+    def do_HEAD(self):  # noqa: N802
+        self.do_GET()
+
+    def do_POST(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        try:
+            if path == "/api/session":
+                self._api_login()
+                return
+            if path == "/api/switch/plan":
+                self._api_switch_plan()
+                return
+            if path == "/api/switch":
+                self._api_switch()
+                return
+            if path == "/api/replicas/plan":
+                self._api_replica_plan()
+                return
+            if path == "/api/replicas":
+                self._api_replica()
+                return
+            if path == "/api/credentials/shared-key":
+                self._api_shared_key()
+                return
+            if path == "/api/nodes":
+                self._api_node_add()
+                return
+            if path == "/api/nodes/bootstrap":
+                self._api_bootstrap()
+                return
+            if path.startswith("/api/nodes/"):
+                self._api_node_update(path[len("/api/nodes/"):])
+                return
+            if path == "/api/nodes/bootstrap":
+                self._api_bootstrap()
+                return
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        except (ops.SwitchBlocked, replicas.ReplicaError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        except transport_mod.SSHError as exc:
+            # A missing key, a refused connection, a timeout: the
+            # operation cannot go on, but nothing is broken either.
+            self._error(409, redact(str(exc)), code="blocked")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._error(404, "not found")
+
+    def do_DELETE(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        try:
+            if path == "/api/session":
+                self._api_logout()
+                return
+            if path.startswith("/api/nodes/"):
+                self._api_node_remove(path[len("/api/nodes/"):])
+                return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._error(404, "not found")
+
+    # -- the endpoints ---------------------------------------------------
+
+    def _api_ready(self) -> None:
+        """Is the app able to read its configuration?
+
+        `/healthz` says the process is alive; this says the cluster
+        configuration loads. It exposes no cluster data - only whether
+        the file could be read and parsed - so it can stay open, and
+        the deploy check can use it to catch a bad mount.
+        """
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            print(f"ha-control: the configuration could not be loaded: "
+                  f"{redact(str(exc))}", flush=True)
+            self._error(503, "the cluster configuration could not be loaded")
+            return
+        self._json(200, {"status": "ok", "nodes": len(cluster.nodes)})
+
+    def _api_session(self) -> None:
+        """Who am I, and the CSRF token for this session."""
+        auth = self.server.auth
+        sess = self._session()
+        headers = {}
+        if sess is None:
+            sess = auth.sessions.create()
+            headers["Set-Cookie"] = self._session_cookie_header(
+                auth.sessions.cookie_value(sess.sid)
+            )
+        body = {
+            "authenticated": sess.authenticated,
+            "username": sess.username,
+            "csrf": sess.csrf,
+            "status": auth.status(),
+            "read_only": self.server.read_only,
+        }
+        self._json(200, body, headers)
+
+    def _api_login(self) -> None:
+        auth = self.server.auth
+        if not auth.config.configured:
+            raise NotConfigured(
+                "no UI credential is configured - set "
+                "HA_CONTROL_UI_PASSWORD (or HA_CONTROL_UI_PASSWORD_HASH) "
+                "and restart the container"
+            )
+        try:
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+
+        sess = self._session()
+        if sess is None:
+            self._error(400, "no session - request GET /api/session first")
+            return
+        self._require_csrf(sess)
+
+        username = str(data.get("username") or "")
+        password = str(data.get("password") or "")
+        if not username or not password:
+            self._error(400, "a user name and a password are required")
+            return
+
+        try:
+            new = auth.sign_in(username, password, self._address())
+        except auth_mod.RateLimited as exc:
+            self._error(429, str(exc), code="rate_limited",
+                        retry_after=exc.retry_after)
+            return
+        except NotAuthenticated:
+            self.server.activity.add("anonymous", "sign-in", "failed",
+                                      "wrong user name or password")
+            self._error(401, "wrong user name or password",
+                        code="not_authenticated")
+            return
+
+        self.server.activity.add(new.username or username, "sign-in", "ok")
+        self._json(200, {
+            "authenticated": True,
+            "username": new.username,
+            "csrf": new.csrf,
+        }, {"Set-Cookie": self._session_cookie_header(
+            auth.sessions.cookie_value(new.sid))})
+
+    def _api_logout(self) -> None:
+        auth = self.server.auth
+        sess = self._session()
+        if sess is not None:
+            self._require_csrf(sess)
+            auth.sessions.destroy(sess.sid)
+            self.server.activity.add(sess.username or "anonymous", "sign-out",
+                                     "ok")
+        self._json(200, {"authenticated": False},
+                   {"Set-Cookie": self._clear_cookie_header()})
+
+    def _api_status(self, query: str) -> None:
+        try:
+            sess = self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        force = "refresh=1" in query
+        try:
+            cluster = cfg.load()
+            snap = self.server.cached_snapshot(force)
+            notes = assessments(cluster, snap)
+            fence = fencing_state(cluster)
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._json(200, {
+            **snap,
+            "fencing": fence,
+            "assessments": notes,
+            "read_only": self.server.read_only,
+            "signed_in_as": sess.username,
+        })
+
+    def _api_credentials(self) -> None:
+        """The state of the shared key and of every node.
+
+        No secret is in this answer: a private key or a password is
+        never sent back, only a fingerprint and whether something is
+        set.
+        """
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        store = sshkeys.get_store()
+        self._json(200, store.state([n.name for n in cluster.nodes]))
+
+    def _api_servers(self) -> None:
+        """Disk, memory, the PostgreSQL state and the logs, per node."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        force = "refresh=1" in self.path.split("?")[1] if "?" in self.path \
+            else False
+        try:
+            servers = self.server.cached_servers(force)
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        timed_out = [s["name"] for s in servers if s.get("timed_out")]
+        self._json(200, {
+            "servers": servers,
+            "timed_out": timed_out,
+            "timeout_seconds": SERVER_TIMEOUT,
+        })
+
+    def _api_shared_key(self) -> None:
+        """Generate or import the shared key pair."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            # Replacing the shared key takes every node's access away
+            # until it is re-bootstrapped, so read-only mode means
+            # read-only here too.
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        store = sshkeys.get_store()
+        action = str(data.get("action") or "")
+        had_key = store.has_shared_key()
+        if action not in ("generate", "import"):
+            self._error(400, "the action has to be generate or import")
+            return
+        # Replacing the shared key takes every node's access away until
+        # it is re-bootstrapped. Both ways of setting it are confirmed
+        # the same way - the confirmation is about what it does to the
+        # cluster, not about how the pair was made.
+        if had_key and str(data.get("confirm") or "") != "replace":
+            self._error(400,
+                        "there is already a shared key. A new one "
+                        "replaces it on every node, so type 'replace' "
+                        "to confirm.")
+            return
+        try:
+            if action == "generate":
+                fingerprint = store.generate_shared_key()
+            else:
+                private_key = str(data.get("private_key") or "")
+                public_key = str(data.get("public_key") or "")
+                if not private_key:
+                    raise sshkeys.CredentialError(
+                        "a private key is needed - paste the private key, "
+                        "and the public key if you have it"
+                    )
+                fingerprint = store.write_shared_keys(private_key, public_key)
+        except sshkeys.CredentialError as exc:
+            self._error(400, str(exc))
+            return
+
+        # The values are not in the log - only what was done.
+        self.server.activity.add(
+            sess.username or "operator", "shared SSH key", "ok",
+            "the shared key pair was replaced" if had_key
+            else "a new shared key pair was generated",
+        )
+        self._json(200, {
+            "fingerprint": fingerprint,
+            "public_key": store.read_shared_public_key(),
+            "set": True,
+            "replaced": had_key,
+        })
+
+    def _api_bootstrap(self) -> None:
+        """Onboard a node onto the shared key."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        node_name = str(data.get("node") or "").strip()
+        confirm = str(data.get("confirm") or "").strip()
+        password = data.get("password")
+        bootstrap_key = data.get("bootstrap_key")
+        if not node_name:
+            self._error(400, "a node name is required")
+            return
+        if confirm != node_name:
+            self._error(400,
+                        f"type the node name ({node_name}) exactly to confirm")
+            return
+
+        store = sshkeys.get_store()
+        if not password and not bootstrap_key:
+            # The credential may already be in the store: staged as a
+            # secret file, or handed over in the environment. Then the
+            # operator does not have to paste it again.
+            if store.read_initial_credential(node_name) is None:
+                self._error(400,
+                            "an initial credential is needed for the first "
+                            "connection - a password or a bootstrap key")
+                return
+
+        try:
+            cluster = cfg.load()
+            node = cluster.node(node_name)
+        except Exception as exc:  # noqa: BLE001
+            self._error(400, str(exc))
+            return
+
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(
+                f"bootstrapping {node_name} onto the shared key"
+            )
+            try:
+                result = bootstrap_mod.bootstrap_node(
+                    cluster, node, store,
+                    password=str(password) if password else None,
+                    bootstrap_key=str(bootstrap_key) if bootstrap_key else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # The attempt is recorded too - a bootstrap that failed
+                # is exactly the thing an operator has to see. The
+                # message carries no credential: the bootstrap scrubs
+                # it, and so does the redactor.
+                self.server.activity.add(
+                    actor, f"bootstrap -> {node_name}", "failed",
+                    redact(str(exc)),
+                )
+                raise
+            for line in result.get("steps", []):
+                job.log.append(line)
+            self.server.activity.add(
+                actor, f"bootstrap -> {node_name}", "ok",
+                f"{node_name} is now on the shared key",
+            )
+            return result
+
+        job = self.server.jobs.submit("bootstrap", node_name, run)
+        self._json(202, job.view())
+
+    def _api_activity(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._json(200, {"entries": self.server.activity.entries()})
+
+    # -- the node definitions --------------------------------------------
+
+    def _api_nodes(self) -> None:
+        """The node definitions, as the topology holds them."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._json(200, {
+            "nodes": [node_view(n) for n in cluster.nodes],
+            "primary": cluster.primary,
+            "editable": store_mod.store_path() is not None,
+        })
+
+    def _api_node_add(self) -> None:
+        """Add a node to the topology."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        name = str(data.get("name") or "").strip()
+        if not NODE_NAME_RE.match(name):
+            self._error(400, "the node name has to start with a letter or a "
+                            "digit and may hold letters, digits, dots, dashes "
+                            "and underscores")
+            return
+        try:
+            fields = node_fields(data, {})
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        if "host" not in fields:
+            self._error(400, "the host is required")
+            return
+        fields.setdefault("port", 5432)
+
+        actor = sess.username or "operator"
+
+        def change(cluster):
+            if cluster.has_node(name):
+                raise ValueError(f"there is already a node named {name!r}")
+            cluster.nodes.append(Node(name=name, **fields))
+
+        try:
+            cluster = store.mutate(change)
+        except ValueError as exc:
+            self._error(409, str(exc), code="conflict")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        self.server.activity.add(actor, f"node added -> {name}", "ok",
+                                 f"{name} was added to the topology")
+        self._json(200, {
+            "node": node_view(cluster.node(name)),
+            "primary": cluster.primary,
+        })
+
+    def _api_node_update(self, name: str) -> None:
+        """Change a node's details."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        try:
+            fields = node_fields(data, {})
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+
+        actor = sess.username or "operator"
+        changed: list[str] = []
+
+        def change(cluster):
+            node = cluster.node(name)          # KeyError -> 404
+            before = node_view(node)
+            for key, value in fields.items():
+                if getattr(node, key) != value:
+                    changed.append(key)
+                    setattr(node, key, value)
+
+        try:
+            cluster = store.mutate(change)
+        except KeyError:
+            self._error(404, f"there is no node named {name!r}")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        # The log records *what* changed, never the values.
+        self.server.activity.add(
+            actor, f"node updated -> {name}", "ok",
+            f"{name}: {', '.join(changed) if changed else 'no change'}"
+        )
+        self._json(200, {
+            "node": node_view(cluster.node(name)),
+            "changed": changed,
+        })
+
+    def _api_node_remove(self, name: str) -> None:
+        """Take a node out of the topology."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        confirm = str(data.get("confirm") or "").strip()
+        if confirm != name:
+            self._error(400,
+                        f"type the node name ({name}) exactly to confirm")
+            return
+
+        actor = sess.username or "operator"
+
+        def change(cluster):
+            if name == cluster.primary:
+                raise ValueError(
+                    f"{name!r} is the primary. Promote another node before "
+                    "taking it out of the topology."
+                )
+            cluster.nodes = [n for n in cluster.nodes if n.name != name]
+
+        try:
+            cluster = store.mutate(change)
+        except ValueError as exc:
+            self._error(409, str(exc), code="conflict")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        self.server.activity.add(actor, f"node removed -> {name}", "ok",
+                                 f"{name} was taken out of the topology")
+        self._json(200, {"removed": name, "primary": cluster.primary})
+
+    def _editable_store(self):
+        """The node store, or an error when the topology cannot be edited.
+
+        The topology is only editable when it lives in the encrypted
+        store. While it is still in `cluster.yaml` - which the compose
+        mounts read-only - the console says so instead of pretending.
+        """
+        store = store_mod.get_store()
+        if store is None:
+            self._error(
+                409,
+                "the node definitions are still in cluster.yaml, which is "
+                "mounted read-only. Configure HA_CONTROL_STORE to make "
+                "them editable from the console.",
+                code="not_editable",
+            )
+            return None
+        return store
+
+    def _api_job(self, job_id: str) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        job = self.server.jobs.get(job_id)
+        if job is None:
+            self._error(404, "no such job")
+            return
+        self._json(200, job.view())
+
+    def _api_switch_plan(self) -> None:
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        target = str(data.get("target") or "").strip()
+        if not target:
+            self._error(400, "a target node name is required")
+            return
+        try:
+            cluster = cfg.load()
+            plan = ops.plan_switch(cluster, target)
+        except (ops.SwitchBlocked, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"switch preview -> {target}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked", target=target)
+            return
+        self._json(200, {
+            "target": plan.target,
+            "current_primary": plan.current_primary,
+            "steps": [
+                {"name": s.name, "description": s.description,
+                 "commands": s.commands, "destructive": s.destructive}
+                for s in plan.steps
+            ],
+            "warnings": plan.warnings,
+            "plan": plan.render(),
+        })
+
+    def _api_switch(self) -> None:
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        target = str(data.get("target") or "").strip()
+        confirm = str(data.get("confirm") or "").strip()
+        if not target:
+            self._error(400, "a target node name is required")
+            return
+        if confirm != target:
+            self._error(400,
+                        f"type the node name ({target}) exactly to confirm")
+            return
+
+        try:
+            cluster = cfg.load()
+            ops.plan_switch(cluster, target)
+        except (ops.SwitchBlocked, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"switch -> {target}", "blocked", str(exc))
+            self._error(409, str(exc), code="blocked", target=target)
+            return
+
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"switching the primary to {target}")
+            result = ops.execute_switch(
+                cluster, target, dry_run=False,
+                log=lambda m: job.log.append(str(m)),
+            )
+            self.server.activity.add(
+                actor, f"switch -> {target}", "ok",
+                f"the primary is now {result.get('new_primary', target)}",
+            )
+            return result
+
+        job = self.server.jobs.submit("switch", target, run)
+        self._json(202, job.view())
+
+    def _api_replica_plan(self) -> None:
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        name = str(data.get("name") or "").strip()
+        host = str(data.get("host") or "").strip()
+        try:
+            port = int(data.get("port") or 5432)
+        except (TypeError, ValueError):
+            self._error(400, "the port must be a number")
+            return
+        if not name or not host:
+            self._error(400, "a node name and a host are required")
+            return
+        try:
+            cluster = cfg.load()
+            plan = replicas.plan_add_replica(cluster, name, host, port)
+        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica preview -> {name}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked", name=name)
+            return
+        self._json(200, {
+            "name": plan.name,
+            "host": plan.host,
+            "port": plan.port,
+            "steps": plan.steps,
+            "warnings": plan.warnings,
+            "plan": plan.render(),
+        })
+
+    def _api_replica(self) -> None:
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        name = str(data.get("name") or "").strip()
+        host = str(data.get("host") or "").strip()
+        try:
+            port = int(data.get("port") or 5432)
+        except (TypeError, ValueError):
+            self._error(400, "the port must be a number")
+            return
+        confirm = str(data.get("confirm") or "").strip()
+        if not name or not host:
+            self._error(400, "a node name and a host are required")
+            return
+        if confirm != name:
+            self._error(400, f"type the node name ({name}) exactly to confirm")
+            return
+
+        try:
+            cluster = cfg.load()
+            replicas.plan_add_replica(cluster, name, host, port)
+        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica -> {name}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked", name=name)
+            return
+
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"adding the replica {name} at {host}:{port}")
+            result = replicas.execute_add_replica(
+                cluster, name, host, port, dry_run=False,
+                log=lambda m: job.log.append(str(m)),
+            )
+            self.server.activity.add(actor, f"add replica -> {name}", "ok",
+                                     f"{name} is streaming")
+            return result
+
+        job = self.server.jobs.submit("add-replica", name, run)
+        self._json(202, job.view())
 
 
 def serve() -> None:
-    srv = HTTPServer(("0.0.0.0", PORT), Handler)
+    authenticator = auth_mod.Authenticator()
+    for warning in authenticator.config.warnings:
+        print(f"ha-control: {warning}", flush=True)
+    if not authenticator.config.configured:
+        print(
+            "ha-control: the management API is CLOSED - no UI credential is "
+            "configured. /healthz still answers.",
+            flush=True,
+        )
+    # The node store is seeded from the configuration file the first
+    # time the app starts with one configured. The seed file stays
+    # read-only; the store is what the console edits.
+    try:
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            print(f"ha-control: seeded the node store {store.path} from "
+                  f"{cfg.DEFAULT_CONFIG_PATH}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: the node store could not be seeded: "
+              f"{redact(str(exc))}", flush=True)
+    srv = Server(("0.0.0.0", PORT), Handler, authenticator)
+    print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 
 

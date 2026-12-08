@@ -3,6 +3,21 @@
 The app is built and tested. Two things must be in place before a
 switch can be performed, and one is outstanding.
 
+## 0. The console's credential
+
+The management console is closed until a credential is configured in
+the container's environment:
+
+```
+HA_CONTROL_UI_USERNAME=admin
+HA_CONTROL_UI_PASSWORD=...        # or HA_CONTROL_UI_PASSWORD_HASH / _FILE
+HA_CONTROL_UI_SESSION_SECRET=...  # so a restart does not sign everybody out
+```
+
+Without one, the management API answers `503` and refuses everything;
+`/healthz` keeps working, so the container healthcheck still passes.
+See `deploy/.env.example` for the full list.
+
 ## 1. The `ha_admin` role (done on the primary)
 
 Applied to the primary. The standby needs the same role, but a standby
@@ -101,10 +116,15 @@ Without either, `pg_rewind` cannot find the common divergence point,
 so demoting the old primary means a **full 48 GB base backup** rather
 than a rewind.
 
-The app reports this on every `status` run and as a warning on every
-switch plan. Enabling `wal_log_hints` on the primary requires a
-restart of the primary, which is a separate, deliberate operation - it
-is not something the app does on its own.
+The app reports this on every `status` run, as a warning on every
+switch plan, and in the console's Attention panel. A switch does not
+turn the old primary back into a replica - it is left stopped and
+read-only, and it has to be rebuilt from a base backup before it is
+allowed to serve writes again.
+
+Enabling `wal_log_hints` on the primary requires a restart of the
+primary, which is a separate, deliberate operation - it is not
+something the app does on its own.
 
 ## 5. Archiving
 

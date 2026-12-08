@@ -11,13 +11,22 @@ Both are deliberately thin. The interesting logic lives in `ops.py`.
 """
 from __future__ import annotations
 
+import base64
 import csv
 import io
+import os
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import secrets as _secrets
+
+# Where the host keys are recorded. It has to be somewhere the app can
+# write: the compose mounts /root/.ssh read-only, so ssh cannot keep
+# its own file there.
+DEFAULT_KNOWN_HOSTS = "/etc/ha-control/secrets/known_hosts"
 
 # Point libpq at the .pgpass file before any connection is made, so
 # passwords never appear on a command line.
@@ -136,6 +145,37 @@ class SSHResult:
         return self.stdout.strip()
 
 
+def known_hosts_path() -> str | None:
+    """A writable file for the host keys, or None.
+
+    The compose mounts `/root/.ssh` **read-only**, so ssh cannot write
+    `~/.ssh/known_hosts`: with `StrictHostKeyChecking=accept-new` the
+    host key is accepted for that one connection and then forgotten,
+    and nothing notices when it changes later - the initial password
+    would go to a host nobody has checked.
+
+    The file lives in the credential store instead, which is a volume
+    the app owns. `accept-new` then records the key on the first
+    connection and refuses the host afterwards if the key changes.
+    """
+    raw = os.environ.get("HA_CONTROL_KNOWN_HOSTS", "").strip()
+    path = Path(raw) if raw else Path(DEFAULT_KNOWN_HOSTS)
+    try:
+        if path.parent.is_dir() and os.access(path.parent, os.W_OK):
+            return str(path)
+    except OSError:
+        pass
+    return None
+
+
+def _host_key_options() -> list[str]:
+    """The options that make the host keys writable and recorded."""
+    path = known_hosts_path()
+    if not path:
+        return []
+    return ["-o", f"UserKnownHostsFile={path}"]
+
+
 def ssh_exec(
     host: str,
     command: str,
@@ -143,6 +183,7 @@ def ssh_exec(
     key: str | None = None,
     timeout: int = 60,
     check: bool = True,
+    password: str | None = None,
 ) -> SSHResult:
     """Run a shell command on a remote host over SSH.
 
@@ -158,23 +199,45 @@ def ssh_exec(
     the literal quote characters and treats the whole thing as one
     word, so `test -f x && echo y` becomes a single argument and the
     `&&` never separates the commands.
+
+    A `password` is only for a node's *first* connection, during the
+    key bootstrap. It is handed to `sshpass` through the environment
+    (`SSHPASS`), never on the command line and never written down, so
+    it cannot show up in `ps` or in a log line. It *is* visible in
+    `/proc/<pid>/environ` to root while the connection is open.
     """
-    cmd = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "ConnectTimeout=10",
-        "-o", "LogLevel=ERROR",
-    ]
+    cmd = ["ssh"]
+    if password:
+        # sshpass reads the password from the environment and feeds it
+        # to ssh's prompt. BatchMode has to go: it stops ssh asking
+        # for a password at all, which is the one thing sshpass is
+        # there to answer.
+        cmd = ["sshpass", "-e", "ssh"]
+        cmd += ["-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR",
+                "-o", "NumberOfPasswordPrompts=1",
+                "-o", "PreferredAuthentications=password,keyboard-interactive"]
+    else:
+        cmd += ["-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR"]
+    cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
     # One argument, so the remote shell sees exactly this. It must not
     # be quoted - the remote shell would then treat it as a single word.
     cmd += [f"{user}@{host}", command]
 
+    env = None
+    if password:
+        env = dict(os.environ)
+        env["SSHPASS"] = password
+
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as exc:
         raise SSHError(f"ssh to {host} timed out after {timeout}s") from exc
@@ -191,11 +254,12 @@ def ssh_exec(
 
 
 def ssh_reachable(host: str, user: str = "root", key: str | None = None,
-                  timeout: int = 8) -> bool:
+                  timeout: int = 8, password: str | None = None) -> bool:
     """Can we open an SSH connection and run a trivial command?"""
     try:
         res = ssh_exec(
-            host, "true", user=user, key=key, timeout=timeout, check=False
+            host, "true", user=user, key=key, timeout=timeout, check=False,
+            password=password,
         )
         return res.ok
     except SSHError:
@@ -206,6 +270,7 @@ def scp_to(local: str, remote: str, host: str, user: str = "root",
            key: str | None = None, timeout: int = 60) -> None:
     cmd = ["scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
            "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
+    cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
     cmd += [local, f"{user}@{host}:{remote}"]
@@ -243,14 +308,32 @@ AUTO_CONF_LOCATIONS = (
 )
 
 
-def find_auto_conf(node, major: int = 17) -> str | None:
+def _key_for(node) -> str | None:
+    """The private key to use for an ordinary connection to a node.
+
+    A node that has been onboarded with the shared key is reached with
+    the shared key and nothing else; every other node is reached with
+    the key its configuration names.
+    """
+    from . import sshkeys
+
+    try:
+        return sshkeys.resolve_key(node)
+    except sshkeys.CredentialError as exc:
+        raise SSHError(str(exc)) from exc
+
+
+def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
     """Locate postgresql.auto.conf on a node, over SSH.
 
-    A node that runs PostgreSQL in a container has the file at a
-    different path on the host than inside the container, so each
-    candidate is tried on the host first and then inside the container.
+    Returns `(prefix, path)`. The prefix is empty when the file is on
+    the host, and `docker exec <container>` when it lives inside the
+    container that runs PostgreSQL. A node that runs PostgreSQL in a
+    container has the file at a different path on the host than inside
+    the container, so each candidate is tried on the host first and
+    then inside the container.
     """
-    key = node.ssh_key
+    key = _key_for(node)
     user = node.ssh_user
 
     for tmpl in AUTO_CONF_LOCATIONS:
@@ -261,7 +344,7 @@ def find_auto_conf(node, major: int = 17) -> str | None:
             user=user, key=key, timeout=20, check=False,
         )
         if res.ok and res.out:
-            return res.out.strip().splitlines()[-1]
+            return "", res.out.strip().splitlines()[-1]
 
     # Not on the host - look inside the container.
     if node.is_service:
@@ -282,7 +365,7 @@ def find_auto_conf(node, major: int = 17) -> str | None:
                     user=user, key=key, timeout=20, check=False,
                 )
                 if res.ok and res.out:
-                    return f"docker exec {container} {path}"
+                    return f"docker exec -i {container}", path
     return None
 
 
@@ -301,33 +384,39 @@ def set_recovery_settings(node, settings: dict[str, str]) -> str:
     <container> <path>` command, in which case the edit runs inside
     the container.
     """
-    path = find_auto_conf(node)
-    if not path:
+    for key in settings:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", key):
+            raise SSHError(f"refusing to write the setting {key!r}")
+
+    found = find_auto_conf(node)
+    if not found:
         raise SSHError(
             f"could not find postgresql.auto.conf on {node.name} "
             f"({node.host}) - looked in "
             f"{', '.join(t.format(major=17) for t in AUTO_CONF_LOCATIONS)}"
         )
-
-    # The file path, and the optional prefix needed to reach it.
-    if path.startswith("docker exec "):
-        parts = path.split(" ", 3)
-        prefix = "docker exec %s %s" % (parts[2], parts[3])
-        file_path = parts[3]
-    else:
-        prefix = ""
-        file_path = path
+    prefix, file_path = found
 
     # Build the setting lines.
     lines = []
     for k, v in settings.items():
         escaped = str(v).replace("'", "''")
         lines.append(f"{k} = '{escaped}'")
-    block = "\\n".join(lines)
+    block = "\n".join(lines) + "\n"
+    # The block travels base64-encoded, so nothing an operator typed -
+    # a password with a quote in it, a `$(...)` in it - can change the
+    # shape of the remote command.
+    payload = base64.b64encode(block.encode("utf-8")).decode("ascii")
     keys = " ".join(settings.keys())
 
     # The script is built here, on the app side, so the remote shell
     # only ever sees a fixed shape.
+    #
+    # `-i` matters: without it `docker exec` does not attach stdin, so
+    # the payload would never reach the file - and the `sed` above has
+    # already deleted the old setting. The grep at the end is the
+    # check that the write actually happened: a silent no-op has to be
+    # a loud failure.
     script = f"""
 set -e
 F='{file_path}'
@@ -338,11 +427,16 @@ run touch "$F"
 for K in {keys}; do
     run sed -i "/^[[:space:]]*$K[[:space:]]*=/d" "$F"
 done
-printf '%s\\n' '{block}' | run tee -a "$F" > /dev/null
-run grep -E '^(primary_conninfo|default_transaction_read_only)' "$F" || true
+printf '%s' '{payload}' | base64 -d | run tee -a "$F" > /dev/null
+for K in {keys}; do
+    run grep -qE "^[[:space:]]*$K[[:space:]]*=" "$F" || {{
+        echo "the setting $K was not written to $F" >&2
+        exit 1
+    }}
+done
 """
-    res = ssh_exec(
-        node.host, script, user=node.ssh_user, key=node.ssh_key,
+    ssh_exec(
+        node.host, script, user=node.ssh_user, key=_key_for(node),
         timeout=60, check=True,
     )
-    return path
+    return file_path

@@ -92,11 +92,15 @@ jobs:
       - name: Install the package
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          pip install -e ".[dev]"
       - name: Check the package imports and the CLI parses
         run: |
           python -c "import ha_control; print(ha_control.__version__)"
           python -m ha_control.cli --help
+          python -m ha_control.auth --help
+      - name: Run the test suite
+        run: |
+          python -m pytest
       - name: Check the config model round-trips
         run: |
           python -c "
@@ -106,6 +110,15 @@ jobs:
           assert cl.primary == 'primary-1', cl.primary
           assert len(cl.nodes) == 2, cl.nodes
           print('cluster.yaml is valid:', cl.primary, [n.name for n in cl.nodes])
+          "
+      - name: Check the console files are in the package
+        run: |
+          python -c "
+          from ha_control.api import STATIC_DIR
+          for name in ('index.html', 'app.css', 'app.js'):
+              p = STATIC_DIR / name
+              assert p.is_file(), p
+          print('the console files are packaged:', STATIC_DIR)
           "
 
   deploy:
@@ -148,24 +161,85 @@ jobs:
         env:
           DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
           DOKPLOY_STATUS_URL: ${{ secrets.DOKPLOY_STATUS_URL }}
+          HA_CONTROL_UI_USERNAME: ${{ secrets.HA_CONTROL_UI_USERNAME }}
+          HA_CONTROL_UI_PASSWORD: ${{ secrets.HA_CONTROL_UI_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -z "${DOKPLOY_STATUS_URL}" ]; then
             echo "DOKPLOY_STATUS_URL is not set - skipping the verification"
             exit 0
           fi
-          # The app exposes a read-only status endpoint. Wait for it to
-          # report the cluster, which proves the new container is up.
+          # /healthz is open - it is what the container healthcheck
+          # calls - so it is enough to prove the new container is up.
+          # /readyz goes one step further: it proves the app can read
+          # its cluster configuration, which is what a bad mount breaks.
+          healthy=0
           for i in $(seq 1 30); do
-            if body=$(curl -sS --max-time 10 "${DOKPLOY_STATUS_URL}/api/status" 2>/dev/null); then
-              echo "status: ${body}" | head -c 400; echo
-              if echo "$body" | grep -q '"actual_primary"'; then
-                echo "the app is up and reporting the cluster"
-                exit 0
+            if body=$(curl -sS --max-time 10 "${DOKPLOY_STATUS_URL}/healthz" 2>/dev/null); then
+              echo "health: ${body}" | head -c 200; echo
+              if echo "$body" | grep -q '"status"'; then
+                echo "the app is up"
+                healthy=1
+                break
               fi
             fi
             echo "waiting for the app to come up ($i)..."
             sleep 10
           done
-          echo "the app did not come up in time" >&2
+          if [ "$healthy" != "1" ]; then
+            echo "the app did not come up in time" >&2
+            exit 1
+          fi
+
+          code=$(curl -sS --max-time 20 -o /tmp/ready.out -w '%{http_code}' \
+                 "${DOKPLOY_STATUS_URL}/readyz")
+          echo "ready: $(head -c 200 /tmp/ready.out)"
+          if [ "$code" != "200" ]; then
+            echo "the app cannot read its cluster configuration" >&2
+            exit 1
+          fi
+
+          # The status endpoint is behind the console's credential, so
+          # it is only checked when the credential is available as a
+          # secret. Without it the health endpoint above is the
+          # verification.
+          if [ -z "${HA_CONTROL_UI_USERNAME}" ] || [ -z "${HA_CONTROL_UI_PASSWORD}" ]; then
+            echo "the console credentials are not set as secrets - " \
+                 "the status endpoint was not checked"
+            exit 0
+          fi
+
+          jar=$(mktemp)
+          for i in $(seq 1 30); do
+            csrf=$(curl -sS -c "$jar" --max-time 10 \
+                   "${DOKPLOY_STATUS_URL}/api/session" 2>/dev/null \
+                   | sed -n 's/.*"csrf": "\([^"]*\)".*/\1/p')
+            if [ -n "$csrf" ]; then
+              # The body goes through stdin, so the passphrase is not on
+              # the command line, and python does the JSON quoting.
+              code=$(python -c '
+import json, os, sys
+sys.stdout.write(json.dumps({
+    "username": os.environ["HA_CONTROL_UI_USERNAME"],
+    "password": os.environ["HA_CONTROL_UI_PASSWORD"],
+}))' | curl -sS -b "$jar" -c "$jar" --max-time 10 -o /tmp/login.out \
+                     -w '%{http_code}' -X POST "${DOKPLOY_STATUS_URL}/api/session" \
+                     -H 'Content-Type: application/json' \
+                     -H "X-CSRF-Token: ${csrf}" \
+                     --data @-)
+              if [ "$code" = "200" ]; then
+                break
+              fi
+            fi
+            echo "waiting to sign in ($i)..."
+            sleep 10
+          done
+
+          body=$(curl -sS -b "$jar" --max-time 20 "${DOKPLOY_STATUS_URL}/api/status")
+          echo "status: ${body}" | head -c 400; echo
+          if echo "$body" | grep -q '"actual_primary"'; then
+            echo "the app is up and reporting the cluster"
+            exit 0
+          fi
+          echo "the app did not report the cluster" >&2
           exit 1

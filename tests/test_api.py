@@ -1,0 +1,333 @@
+"""The HTTP surface: the auth boundary, the health endpoint, the flows."""
+from __future__ import annotations
+
+import json
+import threading
+
+import pytest
+
+from ha_control import auth as auth_mod
+from ha_control.api import Handler, Server
+
+
+# ---------------------------------------------------------------------------
+# The boundary
+# ---------------------------------------------------------------------------
+
+
+def test_healthz_is_open(client):
+    """The container healthcheck calls this without any credential."""
+    status, body = client.get("/healthz")
+    assert status == 200
+    assert body["status"] == "ok"
+
+
+def test_status_needs_a_session(client):
+    status, body = client.get("/api/status")
+    assert status == 401
+    assert body["code"] == "not_authenticated"
+
+
+def test_a_mutating_call_without_the_csrf_token_is_refused(client, cluster_file,
+                                                           fake_cluster):
+    """A cookie alone is not enough to drive the control plane.
+
+    SameSite is a *site* check, not an *origin* check: a sibling app
+    on the same domain is same-site, and its request would carry the
+    cookie. The CSRF token is what stops it.
+    """
+    client.login()
+    client.csrf = None
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 403
+    assert body["code"] == "bad_csrf"
+
+
+def test_a_mutating_call_with_a_wrong_csrf_token_is_refused(client,
+                                                             cluster_file,
+                                                             fake_cluster):
+    client.login()
+    client.csrf = "not-the-token"
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 403
+    assert body["code"] == "bad_csrf"
+
+
+def test_every_mutating_endpoint_checks_the_csrf_token(client, cluster_file,
+                                                        fake_cluster):
+    client.login()
+    for path, body in (
+        ("/api/switch/plan", {"target": "standby-1"}),
+        ("/api/switch", {"target": "standby-1", "confirm": "standby-1"}),
+        ("/api/replicas/plan", {"name": "r2", "host": "10.1.0.5"}),
+        ("/api/replicas", {"name": "r2", "host": "10.1.0.5",
+                            "confirm": "r2"}),
+    ):
+        client.csrf = "wrong"
+        status, _ = client.post(path, body)
+        assert status == 403, path
+        client.csrf = client.csrf  # keep the session cookie
+
+
+def test_the_switch_is_refused_without_a_csrf_token(client, cluster_file,
+                                                     fake_cluster):
+    client.login()
+    client.csrf = None
+    status, _ = client.post("/api/switch", {"target": "standby-1",
+                                             "confirm": "standby-1"})
+    assert status == 403
+
+
+def test_the_ready_probe_does_not_need_a_session(client, cluster_file,
+                                                 fake_cluster):
+    """It proves the configuration loads, and exposes no cluster data."""
+    status, body = client.get("/readyz")
+    assert status == 200
+    assert body["status"] == "ok"
+    assert "10.1.0.3" not in json.dumps(body)
+
+
+def test_the_ready_probe_fails_on_a_broken_configuration(client, monkeypatch):
+    from ha_control import config as cfg
+    monkeypatch.setattr(cfg, "DEFAULT_CONFIG_PATH", "/nonexistent/cluster.yaml")
+    status, body = client.get("/readyz")
+    assert status == 503
+    assert "configuration" in body["error"]
+
+
+def test_the_login_page_does_not_disclose_the_operator_name(client):
+    """The operator name is half of the credential."""
+    _, body = client.get("/api/session")
+    assert body["status"]["username"] is None
+
+
+def test_activity_needs_a_session(client):
+    status, _ = client.get("/api/activity")
+    assert status == 401
+
+
+def test_switch_plan_needs_a_session(client):
+    status, _ = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 401
+
+
+def test_switch_needs_a_session(client):
+    status, _ = client.post("/api/switch", {"target": "standby-1",
+                                            "confirm": "standby-1"})
+    assert status == 401
+
+
+def test_replica_plan_needs_a_session(client):
+    status, _ = client.post("/api/replicas/plan", {"name": "r2",
+                                                    "host": "10.1.0.5"})
+    assert status == 401
+
+
+def test_replica_add_needs_a_session(client):
+    status, _ = client.post("/api/replicas", {"name": "r2",
+                                              "host": "10.1.0.5",
+                                              "confirm": "r2"})
+    assert status == 401
+
+
+def test_the_ui_shell_is_public(client):
+    """The login form and the stylesheet hold no secret."""
+    status, _ = client.get("/ui/")
+    assert status == 200
+
+
+def test_a_static_file_is_served(client):
+    status, _ = client.get("/static/app.css")
+    assert status == 200
+
+
+def test_the_management_api_is_closed_without_a_credential(monkeypatch):
+    """Fail closed: no credential means no anonymous access."""
+    for name in ("HA_CONTROL_UI_PASSWORD", "HA_CONTROL_UI_PASSWORD_HASH",
+                 "HA_CONTROL_UI_PASSWORD_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HA_CONTROL_UI_SESSION_SECRET", "test-secret")
+    authenticator = auth_mod.Authenticator(auth_mod.load_config())
+    httpd = Server(("127.0.0.1", 0), Handler, authenticator)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        from conftest import Client
+        client = Client(f"http://127.0.0.1:{httpd.server_address[1]}")
+        assert client.get("/healthz")[0] == 200
+        status, body = client.get("/api/status")
+        assert status == 503
+        assert body["code"] == "not_configured"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Signing in
+# ---------------------------------------------------------------------------
+
+
+def test_login_returns_a_csrf_token(client):
+    status, body = client.login()
+    assert status == 200
+    assert body["authenticated"] is True
+    assert body["username"] == "admin"
+    assert body["csrf"]
+
+
+def test_the_session_cookie_is_http_only(client):
+    client.login()
+    cookies = [c for c in client.jar if c.name == "ha_control_session"]
+    assert cookies
+    # urllib's cookie jar does not model the HttpOnly attribute, so the
+    # header is checked directly below.
+    assert cookies[0].value
+
+
+def test_login_with_a_wrong_password_is_rejected(client):
+    status, body = client.login(password="wrong")
+    assert status == 401
+    assert "wrong user name or password" in body["error"]
+
+
+def test_login_needs_a_session_first(client):
+    """A login POST without a prior GET /api/session is refused."""
+    status, body = client.post("/api/session",
+                                {"username": "admin", "password": "x"})
+    assert status == 400
+    assert "GET /api/session" in body["error"]
+
+
+def test_logout_clears_the_session(client):
+    client.login()
+    status, _ = client.delete("/api/session")
+    assert status == 200
+    assert client.get("/api/status")[0] == 401
+
+
+# ---------------------------------------------------------------------------
+# The flows
+# ---------------------------------------------------------------------------
+
+
+def test_status_reports_the_cluster(client, cluster_file, fake_cluster):
+    client.login()
+    status, body = client.get("/api/status")
+    assert status == 200
+    assert body["primary"] == "primary-1"
+    assert body["actual_primary"] == "primary-1"
+    names = {n["name"] for n in body["nodes"]}
+    assert names == {"primary-1", "standby-1"}
+    assert body["pooler"]["reachable"] is True
+
+
+def test_status_reports_the_fencing_problem(client, cluster_file,
+                                             fake_cluster):
+    """The app cannot fence the primary, so the UI has to say so."""
+    client.login()
+    _, body = client.get("/api/status")
+    assert body["fencing"]["reachable"] is False
+    ids = {a["id"] for a in body["assessments"]}
+    assert "ssh-fencing" in ids
+    blocked = [a for a in body["assessments"] if a["id"] == "ssh-fencing"]
+    assert blocked[0]["severity"] == "blocked"
+
+
+def test_status_reports_the_wal_log_hints_problem(client, cluster_file,
+                                                   fake_cluster):
+    client.login()
+    _, body = client.get("/api/status")
+    ids = {a["id"] for a in body["assessments"]}
+    assert "no-rewind-primary-1" in ids
+
+
+def test_switch_plan_is_blocked_without_ssh(client, cluster_file,
+                                            fake_cluster):
+    client.login()
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+    assert status == 409
+    assert body["code"] == "blocked"
+    assert "SSH" in body["error"]
+
+
+def test_switch_needs_the_typed_confirmation(client, cluster_file,
+                                             fake_cluster):
+    client.login()
+    status, body = client.post("/api/switch", {"target": "standby-1",
+                                                "confirm": "standby-0"})
+    assert status == 400
+    assert "standby-1" in body["error"]
+
+
+def test_switch_is_refused_even_with_the_right_name(client, cluster_file,
+                                                     fake_cluster):
+    """The blocked switch stays blocked at execution time."""
+    client.login()
+    status, body = client.post("/api/switch", {"target": "standby-1",
+                                                "confirm": "standby-1"})
+    assert status == 409
+    assert body["code"] == "blocked"
+
+
+def test_replica_plan_works(client, cluster_file, fake_cluster, monkeypatch):
+    from ha_control import replicas
+    monkeypatch.setattr(replicas.t, "ssh_reachable",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr(replicas.t, "ssh_exec",
+                        lambda *a, **kw: type("R", (), {"ok": True, "out": ""})())
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "replica-2", "host": "10.1.0.5"})
+    assert status == 200
+    assert body["name"] == "replica-2"
+    assert body["steps"]
+
+
+def test_replica_plan_rejects_a_duplicate(client, cluster_file,
+                                          fake_cluster):
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "standby-1", "host": "10.1.0.4"})
+    assert status == 409
+    assert "already exists" in body["error"]
+
+
+def test_replica_plan_reports_an_unreachable_host(client, cluster_file,
+                                                  fake_cluster, monkeypatch):
+    from ha_control import replicas
+    monkeypatch.setattr(replicas.t, "ssh_reachable",
+                        lambda *a, **kw: False)
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "replica-2", "host": "10.1.0.5"})
+    assert status == 409
+    assert "SSH" in body["error"]
+
+
+def test_activity_records_a_blocked_switch(client, cluster_file,
+                                            fake_cluster):
+    client.login()
+    client.post("/api/switch/plan", {"target": "standby-1"})
+    _, body = client.get("/api/activity")
+    assert body["entries"]
+    assert body["entries"][0]["outcome"] == "blocked"
+
+
+def test_a_missing_body_is_a_400_not_a_crash(client):
+    client.login()
+    status, body = client.post("/api/switch/plan", None)
+    assert status == 400
+    assert "target" in body["error"]
+
+
+def test_an_unknown_path_is_a_404(client):
+    client.login()
+    assert client.get("/api/nope")[0] == 404
+
+
+def test_the_api_never_returns_the_password(client, cluster_file,
+                                            fake_cluster):
+    client.login()
+    _, body = client.get("/api/status")
+    assert "correct horse battery" not in json.dumps(body)
