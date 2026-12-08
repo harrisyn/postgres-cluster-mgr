@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, pki, provision, replicas, security
+from . import ops, pgdog, pki, provision, replicas, security
 from . import validate as v
 from .config import ConfigError
 
@@ -402,6 +402,63 @@ def cmd_provision(args) -> int:
     return 0
 
 
+def _run_pooler_plan(cluster, p, yes: bool) -> int:
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    pgdog.execute(cluster, p, log=lambda m: print(DIM(f"  {m}")))
+    print(GREEN("\n  Done.\n"))
+    return 0
+
+
+def cmd_pgdog_deploy(args) -> int:
+    cluster = cfg.load(args.config)
+    return _run_pooler_plan(cluster, pgdog.plan_deploy(
+        cluster, args.image, metrics_port=args.metrics_port), args.yes)
+
+
+def cmd_pgdog_apply(args) -> int:
+    cluster = cfg.load(args.config)
+    return _run_pooler_plan(cluster, pgdog.plan_apply(
+        cluster, metrics_port=args.metrics_port), args.yes)
+
+
+def cmd_pgdog_user_add(args) -> int:
+    cluster = cfg.load(args.config)
+    if not args.yes:
+        print(BOLD(f"\n  Would create login {args.name} on the primary "
+                   f"(CONNECT on {args.database}, no other privileges) with a "
+                   "generated password stored as a SCRAM verifier, and record "
+                   "it for PgDog. Re-run with --yes.\n"))
+        return 0
+    password = pgdog.add_user(cluster, args.name, args.database)
+    print(GREEN(f"\n  {args.name} created."))
+    if args.show_password:
+        # Only on request, and only to a terminal.
+        if not sys.stdout.isatty():
+            print(RED("  refusing to print a password to a pipe or file\n"))
+            return 2
+        print(f"  password: {password}")
+    else:
+        print(DIM("  The password is in the credential store (pgdog/users.json, "
+                  "0600). Pass --show-password to print it once."))
+    print(DIM("  Run 'ha-control pgdog apply --yes' to give it to PgDog.\n"))
+    return 0
+
+
+def cmd_pgdog_user_list(args) -> int:
+    users = pgdog.Credentials().users()
+    print()
+    for name, u in sorted(users.items()):
+        print(f"  {name:<24} {u['database']}")
+    print() if users else print(DIM("  no application logins\n"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -468,6 +525,29 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_provision)
 
+    pg = sub.add_parser("pgdog", help="the PgDog pooler")
+    pgsub = pg.add_subparsers(dest="pgdog_command", required=True)
+    s = pgsub.add_parser("deploy", help="install PgDog on the pooler host")
+    s.add_argument("--image", required=True,
+                   help="pinned image, e.g. ghcr.io/pgdogdev/pgdog:v0.1.65")
+    s.add_argument("--metrics-port", type=int, help="OpenMetrics port")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_deploy)
+    s = pgsub.add_parser("apply", help="re-render the config and reload")
+    s.add_argument("--metrics-port", type=int, help="OpenMetrics port")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_apply)
+    u = pgsub.add_parser("user", help="application logins")
+    usub = u.add_subparsers(dest="user_command", required=True)
+    s = usub.add_parser("add", help="create or re-key an application login")
+    s.add_argument("--name", required=True)
+    s.add_argument("--database", required=True)
+    s.add_argument("--show-password", action="store_true")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_user_add)
+    s = usub.add_parser("list", help="the application logins")
+    s.set_defaults(func=cmd_pgdog_user_list)
+
     tls = sub.add_parser("tls", help="the cluster's certificate authority")
     tsub = tls.add_subparsers(dest="tls_command", required=True)
     s = tsub.add_parser("init-ca", help="create the cluster CA")
@@ -514,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
         print(RED(f"\n  Switch blocked: {exc}\n"))
         return 2
     except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
-            provision.ProvisionError) as exc:
+            provision.ProvisionError, pgdog.PgDogError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

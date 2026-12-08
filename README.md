@@ -387,6 +387,30 @@ file has to be writable for a primary: the compose mounts
 at a file in the secrets volume before provisioning from the
 container.
 
+## PgDog
+
+```bash
+ha-control pgdog user add --name app --database appdb --yes     # an application login
+ha-control pgdog deploy --image ghcr.io/pgdogdev/pgdog:v0.1.65  # the plan
+ha-control pgdog deploy --image ghcr.io/pgdogdev/pgdog:v0.1.65 --yes
+ha-control pgdog apply --yes        # after a topology change: re-render and RELOAD
+```
+
+The config is generated from the topology: one `[[databases]]` entry
+per database per node, all `role = "auto"`, so PgDog follows the
+primary through a switch by itself. TLS is required both ways -
+`tls_client_required = true` for applications, and
+`tls_verify = "verify_full"` against the cluster CA for the servers.
+PgDog listens on the pooler's own address, never `0.0.0.0`.
+
+| Property | How it is handled |
+|---|---|
+| Image | pinned to a release tag or a digest; `main` and `latest` are refused |
+| Service | `pgdog.service`: Docker with `--read-only`, `--cap-drop ALL`, `no-new-privileges`, as an unprivileged `pgdog` user |
+| Application logins | created on the primary with only `CONNECT` on their database; PostgreSQL stores a SCRAM verifier, PgDog gets the password in `users.toml` (0600) |
+| Passwords | generated, never on a command line, kept in the credential store (`pgdog/`, 0600); `--show-password` prints one only to a terminal |
+| Admin database | password generated and written to the pgpass file, so the console can read PgDog's view |
+
 ## TLS and the security audit
 
 ### Certificate-checked connections
@@ -532,6 +556,7 @@ ha_control/            the application
   pki.py               the cluster CA and the node certificates
   security.py          the security audit, and the hardened roles and pg_hba
   provision.py         installing a PostgreSQL version on a node
+  pgdog.py             PgDog's config, service and application logins
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)
