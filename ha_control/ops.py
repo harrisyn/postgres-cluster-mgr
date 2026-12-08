@@ -125,11 +125,33 @@ class ClusterStatus:
         return None
 
 
-def inspect_node(node: Node) -> NodeStatus:
-    """Collect everything we can learn about a node from PostgreSQL."""
+def inspect_node(node: Node, deadline: float | None = None) -> NodeStatus:
+    """Collect everything we can learn about a node from PostgreSQL.
+
+    `deadline` is the moment the collection has to be finished by. No
+    query is started after it, and a query that is already running is
+    given the time that is left - so a database that answers the first
+    query and then hangs cannot hold the whole answer up. Without a
+    deadline every query gets its usual timeout.
+    """
     st = NodeStatus(name=node.name)
+
+    def left(cap: int = 30) -> int:
+        """How long the next query may run.
+
+        A query asked to run for longer than the time that is left
+        would hold the whole answer up, so it is given what is left -
+        and no query is started at all once the deadline has passed.
+        """
+        if deadline is None:
+            return cap
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise t.SQLError("the collection ran out of time")
+        return max(1, min(cap, int(remaining)))
+
     try:
-        r = t.query(node.dsn(), "SELECT 1", timeout=8)
+        r = t.query(node.dsn(), "SELECT 1", timeout=left(8))
         st.reachable = True
     except t.SQLError as exc:
         st.error = str(exc)[:300]
@@ -138,23 +160,30 @@ def inspect_node(node: Node) -> NodeStatus:
     try:
         # PostgreSQL returns booleans as 't'/'f', not 'true'/'false'.
         st.in_recovery = _as_bool(
-            t.scalar(node.dsn(), "SELECT pg_is_in_recovery()")
+            t.scalar(node.dsn(), "SELECT pg_is_in_recovery()", timeout=left())
         )
-        st.version = t.scalar(node.dsn(), "SHOW server_version")
-        st.wal_log_hints = t.scalar(node.dsn(), "SHOW wal_log_hints")
+        st.version = t.scalar(node.dsn(), "SHOW server_version",
+                               timeout=left())
+        st.wal_log_hints = t.scalar(node.dsn(), "SHOW wal_log_hints",
+                                    timeout=left())
         st.data_checksums = _as_bool(
-            t.scalar(node.dsn(), "SHOW data_checksums")
+            t.scalar(node.dsn(), "SHOW data_checksums", timeout=left())
         )
         st.read_only = _as_bool(
-            t.scalar(node.dsn(), "SHOW default_transaction_read_only")
+            t.scalar(node.dsn(), "SHOW default_transaction_read_only",
+                     timeout=left())
         )
-        st.replay_lsn = t.scalar(node.dsn(), "SELECT pg_last_wal_replay_lsn()")
-        st.wal_position = t.scalar(node.dsn(), "SELECT pg_current_wal_lsn()")
+        st.replay_lsn = t.scalar(node.dsn(),
+                                 "SELECT pg_last_wal_replay_lsn()",
+                                 timeout=left())
+        st.wal_position = t.scalar(node.dsn(), "SELECT pg_current_wal_lsn()",
+                                   timeout=left())
         st.databases = [
             r["datname"]
             for r in t.query(
                 node.dsn(),
                 "SELECT datname FROM pg_database WHERE datistemplate = false",
+                timeout=left(),
             ).dicts()
         ]
     except t.SQLError as exc:

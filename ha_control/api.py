@@ -70,10 +70,14 @@ _REDACT = (
     (re.compile(r"(?i)\bmd5[0-9a-f]{32}\b"), "md5***"),
     (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
     # A private key spans several lines, so the pattern has to as well.
-    # The second one catches a block whose END is missing.
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+    # The second one catches a block whose END is missing - it drops
+    # everything from the BEGIN onwards, because a key that was cut
+    # short has no end that can be found.
+    #
+    # The markers are matched without regard to their case.
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
                 r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
      "*** private key ***"),
 )
 
@@ -236,11 +240,16 @@ def snapshot() -> dict:
     }
 
 
-def snap_of(cluster) -> list[dict]:
-    """The SQL-side state of every node, for the server status view."""
+def snap_of(cluster, deadline: float | None = None) -> list[dict]:
+    """The SQL-side state of every node, for the server status view.
+
+    `deadline` is the moment the collection has to be finished by. The
+    queries that read the state are inside it, so a database that
+    hangs cannot hold the request open.
+    """
     out = []
     for node in cluster.nodes:
-        ns = ops.inspect_node(node)
+        ns = ops.inspect_node(node, deadline=deadline)
         out.append({
             "name": ns.name,
             "version": ns.version,
@@ -554,22 +563,27 @@ class Server(ThreadingHTTPServer):
 
         Collecting it opens an SSH connection per node, so it is kept
         for longer than the cluster snapshot. The whole collection
-        has a deadline: a node that does not answer is reported as
-        timed out, and the rest of the cluster is still shown.
+        has a deadline - **the database included**: the cluster
+        snapshot is a query, and a database that hangs must not hold
+        the request open past the time it advertises. A node that does
+        not answer is reported as timed out, and the rest of the
+        cluster is still shown.
         """
         now = time.time()
         with self._server_lock:
             if (not force and self._server_cache
                     and now - self._server_cache[0] < SERVER_TTL):
                 return self._server_cache[1]
+        # The deadline is taken *before* the cluster snapshot is read,
+        # so the snapshot is inside it.
+        deadline = time.monotonic() + SERVER_TIMEOUT
         cluster = cfg.load()
         sql_by_node = {}
         try:
-            for node in snap_of(cluster):
+            for node in snap_of(cluster, deadline=deadline):
                 sql_by_node[node["name"]] = node
         except Exception:  # noqa: BLE001
             sql_by_node = {}
-        deadline = time.monotonic() + SERVER_TIMEOUT
         servers = serverstatus.collect(cluster, sql_by_node, deadline=deadline)
         if not any(s.get("timed_out") for s in servers):
             # A collection that ran out of time is not kept: the next
@@ -1080,16 +1094,23 @@ class Handler(BaseHTTPRequestHandler):
         store = sshkeys.get_store()
         action = str(data.get("action") or "")
         had_key = store.has_shared_key()
+        if action not in ("generate", "import"):
+            self._error(400, "the action has to be generate or import")
+            return
+        # Replacing the shared key takes every node's access away until
+        # it is re-bootstrapped. Both ways of setting it are confirmed
+        # the same way - the confirmation is about what it does to the
+        # cluster, not about how the pair was made.
+        if had_key and str(data.get("confirm") or "") != "replace":
+            self._error(400,
+                        "there is already a shared key. A new one "
+                        "replaces it on every node, so type 'replace' "
+                        "to confirm.")
+            return
         try:
             if action == "generate":
-                if had_key and str(data.get("confirm") or "") != "replace":
-                    self._error(400,
-                                "there is already a shared key. A new one "
-                                "replaces it on every node, so type 'replace' "
-                                "to confirm.")
-                    return
                 fingerprint = store.generate_shared_key()
-            elif action == "import":
+            else:
                 private_key = str(data.get("private_key") or "")
                 public_key = str(data.get("public_key") or "")
                 if not private_key:
@@ -1098,9 +1119,6 @@ class Handler(BaseHTTPRequestHandler):
                         "and the public key if you have it"
                     )
                 fingerprint = store.write_shared_keys(private_key, public_key)
-            else:
-                self._error(400, "the action has to be generate or import")
-                return
         except sshkeys.CredentialError as exc:
             self._error(400, str(exc))
             return

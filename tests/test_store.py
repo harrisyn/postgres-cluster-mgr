@@ -81,6 +81,41 @@ def test_a_store_without_a_key_refuses_to_open(seeded_store, monkeypatch):
     assert "no key was given" in str(exc.value)
 
 
+def test_a_store_without_a_key_fails_the_management_api_closed(
+        client, seeded_store, monkeypatch):
+    """With the store there and the key gone, the app refuses to answer.
+
+    It does not fall back to the seed file: the seed is the *seed*, and
+    the store is the live topology once it exists. Without the key the
+    topology cannot be read, so the endpoints that need it fail -
+    loudly, rather than with a topology nobody asked for.
+    """
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY", raising=False)
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY_FILE", raising=False)
+    client.login()
+
+    status, body = client.get("/api/servers")
+
+    assert status == 500
+    assert "key" in body["error"].lower()
+
+
+def test_without_a_store_file_the_seed_is_still_the_source_of_truth(
+        cluster_file, monkeypatch, tmp_path):
+    """A store path with no key and no store file changes nothing.
+
+    This is what makes the upgrade safe: setting `HA_CONTROL_STORE`
+    alone changes nothing until there is a key to encrypt with.
+    """
+    monkeypatch.setenv("HA_CONTROL_STORE", str(tmp_path / "cluster.db.enc"))
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY", raising=False)
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY_FILE", raising=False)
+
+    assert store_mod.get_store() is None
+    cluster = cfg.load()
+    assert cluster.primary == "primary-1"
+
+
 def test_the_topology_round_trips(seeded_store):
     def change(cluster):
         cluster.nodes[1].host = "10.1.0.9"

@@ -120,8 +120,11 @@ def test_session_cookie_is_signed(monkeypatch):
     # A tampered signature is rejected.
     sid, _, signature = cookie.rpartition(".")
     assert auth.sessions.parse_cookie(f"{sid}.{signature[:-1]}x") is None
-    # A tampered session id is rejected.
-    assert auth.sessions.parse_cookie(f"x{sid[1:]}.{signature}") is None
+    # A tampered session id is rejected. The first character is
+    # replaced with a *different* one: a random id may well start with
+    # an "x" already, and then nothing would have been tampered with.
+    replacement = "y" if sid[0] != "y" else "z"
+    assert auth.sessions.parse_cookie(f"{replacement}{sid[1:]}.{signature}") is None
     assert auth.sessions.parse_cookie("nonsense") is None
     assert auth.sessions.parse_cookie("") is None
 

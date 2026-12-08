@@ -77,7 +77,7 @@ def fake_cluster(monkeypatch):
     replica is streaming, and SSH to the primary does not work - the
     condition the control plane refuses to switch through.
     """
-    def inspect_node(node):
+    def inspect_node(node, deadline=None):
         st = ops.NodeStatus(name=node.name)
         if node.name == PRIMARY:
             st.reachable = True

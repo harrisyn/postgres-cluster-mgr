@@ -16,6 +16,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import tempfile
@@ -37,6 +39,11 @@ _BLOB = base64.b64encode(
 ).decode("ascii")
 
 TEST_PUBLIC_KEY = f"ssh-ed25519 {_BLOB} ha-control test key"
+# A second, different pair - so a test can tell the two apart.
+_OTHER_BLOB = base64.b64encode(
+    b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32, 64))
+).decode("ascii")
+OTHER_PUBLIC_KEY = f"ssh-ed25519 {_OTHER_BLOB} ha-control second test key"
 TEST_PRIVATE_KEY = (
     "-----BEGIN OPENSSH PRIVATE KEY-----\n"
     "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\n"
@@ -178,6 +185,77 @@ class ServerSSH:
 def reachable_for(host, user="root", key=None, timeout=8, password=None):
     """Only the replica answers."""
     return host == "10.1.0.4"
+
+
+class FakeHost:
+    """A node with a real `authorized_keys` file.
+
+    The two scripts the bootstrap sends are interpreted: the install
+    takes a backup and appends the shared public key, the restore
+    copies the backup back. The restore can be made to fail (`cp:
+    permission denied`) and the node can be made unreachable while it
+    runs, so a test can see what state the node is really in
+    afterwards - not only what the app says about it.
+
+    The verification with the shared key always fails, so the bootstrap
+    always reaches the rollback.
+    """
+
+    def __init__(self, authorized_keys="", restore="ok",
+                 shared_key_path=None):
+        self.authorized_keys = authorized_keys
+        self.backup = None
+        # "ok", "error" (the command fails) or "unreachable".
+        self.restore = restore
+        self.shared_key_path = shared_key_path
+        self.calls = []
+        self.restored = False
+
+    def _install(self, command):
+        # The key is the quoted word after `grep -qxF`.
+        match = re.search(r"grep -qxF\s+('[^']*'|\S+)", command)
+        assert match, command
+        key = shlex.split(match.group(1))[0]
+        self.backup = self.authorized_keys
+        if key not in self.authorized_keys.splitlines():
+            self.authorized_keys = (
+                (self.authorized_keys + "\n" + key).strip("\n") + "\n"
+            )
+        return t.SSHResult("", "", 0)
+
+    def _restore(self):
+        if self.restore == "unreachable":
+            raise t.SSHError("ssh to 10.1.0.4 timed out after 60s")
+        if self.restore == "error":
+            # The command ran and failed: a non-zero exit code, not an
+            # exception.
+            return t.SSHResult("", "cp: permission denied", 1)
+        if self.backup is not None:
+            self.authorized_keys = self.backup
+            self.backup = None
+        self.restored = True
+        return t.SSHResult("", "", 0)
+
+    def __call__(self, host, command, user="root", key=None, timeout=60,
+                 check=True, password=None):
+        self.calls.append({"host": host, "command": command, "key": key,
+                           "password": password})
+        if command.strip() == "true":
+            # The first connection (with the initial credential) or the
+            # verification (with the shared key).
+            if key == self.shared_key_path:
+                res = t.SSHResult("", "Permission denied (publickey).", 255)
+                if check:
+                    raise t.SSHError(
+                        f"command failed on {host} (rc=255): {res.stderr}"
+                    )
+                return res
+            return t.SSHResult("", "", 0)
+        if "grep -qxF" in command:
+            return self._install(command)
+        if "authorized_keys.ha-control.bak" in command and "rm -f" in command:
+            return self._restore()
+        return t.SSHResult("", "", 0)
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +606,76 @@ def test_a_failed_rollback_says_the_node_may_have_changed(store, monkeypatch):
     assert "put back the way it was" not in str(exc.value)
 
 
+def test_a_restore_that_works_says_the_node_is_back(store, monkeypatch):
+    """The restore succeeded, so the node is the way it was.
+
+    The shared public key must not be on the node any more.
+    """
+    node = make_node()
+    host = FakeHost(authorized_keys="ssh-ed25519 AAAA other-key\n",
+                    restore="ok",
+                    shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", host)
+
+    with pytest.raises(bootstrap_mod.BootstrapError) as exc:
+        bootstrap_mod.bootstrap_node(None, node, store,
+                                     password=INITIAL_PASSWORD)
+
+    assert "put back the way it was" in str(exc.value)
+    assert host.restored is True
+    # The file is the one that was there before the install.
+    assert host.authorized_keys == "ssh-ed25519 AAAA other-key\n"
+    assert TEST_PUBLIC_KEY.split()[1] not in host.authorized_keys
+
+
+def test_a_restore_that_fails_says_the_node_may_have_changed(store,
+                                                              monkeypatch):
+    """A restore that fails is not a restore.
+
+    `cp: permission denied` is a non-zero exit code, not an exception:
+    the connection is fine, the command failed. The old code ignored
+    the result of the restore and reported that the node had been put
+    back the way it was - while the shared key was still on it.
+    """
+    node = make_node()
+    host = FakeHost(restore="error",
+                    shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", host)
+
+    with pytest.raises(bootstrap_mod.BootstrapError) as exc:
+        bootstrap_mod.bootstrap_node(None, node, store,
+                                     password=INITIAL_PASSWORD)
+
+    message = str(exc.value)
+    assert "may have been changed" in message
+    assert "put back the way it was" not in message
+    # The operator is told what went wrong and what to do about it.
+    assert "permission denied" in message
+    assert "authorized_keys" in message
+    # And the node really does still hold the shared public key.
+    assert TEST_PUBLIC_KEY.split()[1] in host.authorized_keys
+
+
+def test_an_unreachable_node_during_the_restore_says_it_may_have_changed(
+        store, monkeypatch):
+    """The node cannot be reached while the restore runs."""
+    node = make_node()
+    host = FakeHost(restore="unreachable",
+                    shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", host)
+
+    with pytest.raises(bootstrap_mod.BootstrapError) as exc:
+        bootstrap_mod.bootstrap_node(None, node, store,
+                                     password=INITIAL_PASSWORD)
+
+    message = str(exc.value)
+    assert "may have been changed" in message
+    assert "put back the way it was" not in message
+    assert "authorized_keys" in message
+    # The shared public key is still on the node: nobody removed it.
+    assert TEST_PUBLIC_KEY.split()[1] in host.authorized_keys
+
+
 def test_the_bootstrap_needs_a_shared_key(store, monkeypatch):
     """Nothing is installed without a key to install."""
     empty = sshkeys.CredentialStore(store.dir.parent / "empty")
@@ -776,6 +924,225 @@ def test_a_multi_line_private_key_is_scrubbed_from_an_error(monkeypatch):
     out = api.redact("the connection failed:\n" + PEM_BLOCK)
     assert "b3BlbnNzaC1rZXktdjE" not in out
     assert "BEGIN OPENSSH" not in out
+
+
+# The body of a private key. It is not a real key: it is the marker
+# every redaction test looks for.
+KEY_BODY = "c2VjcmV0LWtleS1tYXRlcmlhbC1ub3QtcmVhbGx5LXNlY3JldC1hdC1hbGw"
+
+
+def _block_shapes():
+    """The shapes of a private key, split at the BEGIN marker.
+
+    The first list is the line the block starts on, the second is the
+    rest of it. A test can put the first list above the window the
+    console shows and the second inside it - which is the case the
+    redaction used to miss, because a pattern that needs the BEGIN and
+    the END in the same text cannot match a block whose BEGIN is not in
+    the window any more.
+    """
+    return {
+        "upper case": (
+            ["-----BEGIN OPENSSH PRIVATE KEY-----"],
+            [KEY_BODY, "-----END OPENSSH PRIVATE KEY-----"],
+        ),
+        "lower case": (
+            ["-----begin openssh private key-----"],
+            [KEY_BODY, "-----end openssh private key-----"],
+        ),
+        "mixed case": (
+            ["-----Begin OpenSSH Private Key-----"],
+            [KEY_BODY, "-----End OpenSSH Private Key-----"],
+        ),
+        "no END": (
+            ["-----BEGIN OPENSSH PRIVATE KEY-----"],
+            [KEY_BODY],
+        ),
+        "two blocks": (
+            ["-----BEGIN OPENSSH PRIVATE KEY-----"],
+            [KEY_BODY, "-----END OPENSSH PRIVATE KEY-----",
+             "-----BEGIN RSA PRIVATE KEY-----",
+             KEY_BODY + "-second", "-----END RSA PRIVATE KEY-----"],
+        ),
+        "split by other lines": (
+            ["-----BEGIN OPENSSH PRIVATE KEY-----"],
+            [KEY_BODY, "LOG: a line inside the block", KEY_BODY,
+             "-----END OPENSSH PRIVATE KEY-----"],
+        ),
+    }
+
+
+@pytest.mark.parametrize("shape", list(_block_shapes()))
+def test_a_private_key_that_starts_above_the_window_is_redacted(monkeypatch,
+                                                                shape):
+    """A block whose BEGIN is above the window is still private."""
+    head, tail = _block_shapes()[shape]
+    log = (
+        head
+        + [f"LOG: filler line {i}" for i in range(70)]
+        + tail
+        + [f"LOG: ordinary line {i}" for i in range(29)]
+    )
+    node = make_node()
+    ssh = ServerSSH()
+    ssh.LOG = log
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    status = serverstatus.server_status(node)
+    blob = json.dumps(status)
+
+    assert KEY_BODY not in blob
+    assert "BEGIN OPENSSH" not in blob
+    assert "begin openssh" not in blob
+
+
+def test_the_log_around_a_redacted_block_is_kept(monkeypatch):
+    """The redaction takes the block out, not the log with it."""
+    node = make_node()
+    ssh = ServerSSH()
+    ssh.LOG = (
+        ["-----BEGIN OPENSSH PRIVATE KEY-----"]
+        + [f"LOG: filler line {i}" for i in range(70)]
+        + [KEY_BODY, "-----END OPENSSH PRIVATE KEY-----"]
+        + [f"LOG: ordinary line {i}" for i in range(29)]
+    )
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    status = serverstatus.server_status(node)
+    blob = json.dumps(status)
+
+    assert KEY_BODY not in blob
+    # The rest of the log is still there.
+    assert "ordinary line 28" in blob
+
+
+def test_a_private_key_above_the_window_never_reaches_the_api(
+        client, cluster_file, fake_cluster, monkeypatch):
+    """Nothing private is in the answer the browser gets."""
+    client.login()
+    head, tail = _block_shapes()["upper case"]
+    ssh = ServerSSH()
+    ssh.LOG = (
+        head
+        + [f"LOG: filler line {i}" for i in range(70)]
+        + tail
+        + [f"LOG: ordinary line {i}" for i in range(29)]
+    )
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    status, body = client.get("/api/servers")
+
+    assert status == 200
+    blob = json.dumps(body)
+    assert KEY_BODY not in blob
+    assert "BEGIN OPENSSH" not in blob
+
+
+def test_a_lowercase_private_key_is_redacted():
+    """The markers are matched without regard to their case."""
+    out = serverstatus.redact_log(
+        "-----begin openssh private key-----\n"
+        f"{KEY_BODY}\n"
+        "-----end openssh private key-----")
+    assert KEY_BODY not in out
+    assert "private key" in out
+
+
+def test_a_mixed_case_private_key_is_redacted():
+    """Mixed case is mixed case too."""
+    out = serverstatus.redact_log(
+        "-----Begin OpenSSH Private Key-----\n"
+        f"{KEY_BODY}\n"
+        "-----End OpenSSH Private Key-----")
+    assert KEY_BODY not in out
+    assert "private key" in out
+
+
+def test_a_lowercase_private_key_is_scrubbed_from_an_error():
+    """The error scrubber matches the same way."""
+    from ha_control import api
+
+    out = api.redact("the connection failed:\n"
+                     "-----begin openssh private key-----\n"
+                     f"{KEY_BODY}\n"
+                     "-----end openssh private key-----")
+    assert KEY_BODY not in out
+    assert "BEGIN OPENSSH" not in out.upper()
+
+
+def test_two_private_keys_are_redacted():
+    """Two blocks in one log are both removed."""
+    out = serverstatus.redact_log(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        f"{KEY_BODY}\n"
+        "-----END OPENSSH PRIVATE KEY-----\n"
+        "LOG: a line between the two blocks\n"
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        f"{KEY_BODY}-second\n"
+        "-----END RSA PRIVATE KEY-----")
+    assert KEY_BODY not in out
+    assert f"{KEY_BODY}-second" not in out
+    # The line between them was not inside a block, so it is kept.
+    assert "a line between the two blocks" in out
+
+
+def test_a_private_key_split_by_other_lines_is_redacted():
+    """Other log lines inside the block do not stop it being removed."""
+    out = serverstatus.redact_log(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        f"{KEY_BODY}\n"
+        "LOG: another line inside the block\n"
+        f"{KEY_BODY}-continued\n"
+        "-----END OPENSSH PRIVATE KEY-----")
+    assert KEY_BODY not in out
+    assert "another line inside the block" not in out
+
+
+def test_a_private_key_on_one_long_line_is_redacted():
+    """A block written on a single long line is still a block."""
+    out = serverstatus.redact_log(
+        "-----BEGIN OPENSSH PRIVATE KEY----- " + ("A" * 5000) +
+        " -----END OPENSSH PRIVATE KEY-----")
+    assert "AAAA" not in out
+    assert "private key" in out
+
+
+def test_a_private_key_on_one_long_line_is_redacted_in_any_case():
+    """The same line, with markers that are not in upper case.
+
+    The line is long enough that it is cut to the window's length
+    after the redaction - the redaction has to happen first, or the
+    marker at the end of the line is cut away and the body survives.
+    """
+    out = serverstatus.redact_log(
+        "-----begin openssh private key----- " + ("A" * 5000) +
+        " -----end openssh private key-----")
+    assert "AAAA" not in out
+    assert "private key" in out
+
+
+def test_a_truncated_private_key_erases_the_lines_after_it():
+    """A block whose END is missing is removed - and so is what follows.
+
+    There is no way to tell where a key that was cut short ends, so
+    everything from the BEGIN onwards is dropped. The log after it is
+    lost with it. That is the safe way round: a key that is not shown
+    is better than a key that is.
+    """
+    out = serverstatus.redact_log(
+        "LOG: something went wrong\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        f"{KEY_BODY}\n"
+        "LOG: a line that comes after it\n")
+    assert KEY_BODY not in out
+    assert "BEGIN" not in out
+    assert "a line that comes after it" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -1100,6 +1467,57 @@ def test_the_collection_reports_the_nodes_it_did_not_reach(cluster_file,
     assert all("ran out of time" in s["reason"] for s in out)
 
 
+def test_the_server_endpoint_keeps_to_its_deadline_when_the_database_hangs(
+        client, cluster_file, monkeypatch):
+    """The deadline covers the database, not only the SSH commands.
+
+    A database that answers the first query and then stops must not
+    hold the request open past the time the endpoint advertises. The
+    cluster snapshot is a database query, so it has to be inside the
+    deadline too - and the time that is left is what the queries are
+    given.
+    """
+    from ha_control import api
+
+    monkeypatch.setattr(api, "SERVER_TIMEOUT", 2.0)
+    monkeypatch.setattr(t, "ssh_exec", ServerSSH())
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+
+    calls = []
+
+    def hanging_query(dsn, sql, timeout=30):
+        calls.append((sql, timeout))
+        if sql.strip() == "SELECT 1":
+            return t.SQLResult(["?column?"], [("1",)])
+        # The database answers the first query and then stops.
+        time.sleep(timeout)
+        raise t.SQLError(f"query timed out after {timeout}s")
+
+    def hanging_scalar(dsn, sql, timeout=30):
+        calls.append((sql, timeout))
+        time.sleep(timeout)
+        raise t.SQLError(f"query timed out after {timeout}s")
+
+    monkeypatch.setattr(t, "query", hanging_query)
+    monkeypatch.setattr(t, "scalar", hanging_scalar)
+
+    client.login()
+    started = time.monotonic()
+    status, body = client.get("/api/servers")
+    elapsed = time.monotonic() - started
+
+    assert status == 200
+    assert body["timeout_seconds"] == 2.0
+    # The request is back within the deadline it advertises.
+    assert elapsed < 3.5, f"the request took {elapsed:.1f}s"
+    # And no query was given more time than the deadline had left.
+    assert calls
+    for sql, timeout in calls:
+        assert timeout <= 2.0, (sql, timeout)
+    # The nodes that were not reached are reported as such.
+    assert body["timed_out"] == ["primary-1", "standby-1"]
+
+
 def test_a_missing_key_blocks_the_switch(client, cluster_file, fake_cluster,
                                          monkeypatch):
     """A missing key is a blocked switch, not a server error."""
@@ -1142,6 +1560,77 @@ def test_replacing_the_shared_key_needs_the_confirmation(client, cluster_file,
 
     assert status == 400
     assert "replace" in body["error"]
+
+
+def test_importing_over_an_existing_key_needs_the_confirmation(client,
+                                                                cluster_file,
+                                                                secret_dir):
+    """Pasting a pair over an existing one replaces it as well.
+
+    The paste is a way of setting the shared key, so it is confirmed
+    the same way a new pair is - the confirmation is not about how the
+    pair was made.
+    """
+    client.login()
+    client.post("/api/credentials/shared-key",
+                {"action": "import",
+                 "private_key": TEST_PRIVATE_KEY,
+                 "public_key": TEST_PUBLIC_KEY})
+    store = sshkeys.CredentialStore(secret_dir)
+    before = store.shared_fingerprint()
+
+    status, body = client.post("/api/credentials/shared-key",
+                               {"action": "import",
+                                "private_key": TEST_PRIVATE_KEY,
+                                "public_key": TEST_PUBLIC_KEY})
+
+    assert status == 400
+    assert "replace" in body["error"]
+    # The pair that was there is still there.
+    assert store.shared_fingerprint() == before
+
+
+def test_importing_over_an_existing_key_works_with_the_confirmation(
+        client, cluster_file, secret_dir):
+    """With the confirmation, the pair is replaced."""
+    client.login()
+    client.post("/api/credentials/shared-key",
+                {"action": "import",
+                 "private_key": TEST_PRIVATE_KEY,
+                 "public_key": TEST_PUBLIC_KEY})
+    store = sshkeys.CredentialStore(secret_dir)
+    before = store.shared_fingerprint()
+
+    status, body = client.post("/api/credentials/shared-key",
+                               {"action": "import",
+                                "confirm": "replace",
+                                "private_key": TEST_PRIVATE_KEY,
+                                "public_key": OTHER_PUBLIC_KEY})
+
+    assert status == 200
+    assert body["replaced"] is True
+    assert store.shared_fingerprint() == body["fingerprint"]
+    assert store.shared_fingerprint() != before
+
+
+def test_the_console_asks_for_the_confirmation_when_a_pair_is_pasted_over():
+    """The console asks for the same confirmation.
+
+    The API refuses an import over an existing pair without it, so the
+    console has to ask for it and send it - otherwise the paste fails
+    with an error the operator did not expect.
+    """
+    from ha_control.api import STATIC_DIR
+
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    start = js.index("function renderImportForm")
+    end = js.index("function renderBootstrapForm")
+    form = js[start:end]
+    # The form asks for the typed confirmation ...
+    assert "replace" in form
+    assert "confirm" in form
+    # ... and sends it.
+    assert "confirm:" in form
 
 
 @needs_ssh_keygen

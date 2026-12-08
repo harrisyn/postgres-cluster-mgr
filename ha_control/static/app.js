@@ -939,7 +939,9 @@ function renderCredentials(state) {
     else sharedKeyAction('generate');
   });
   const imp = $('#btn-key-import');
-  if (imp) imp.addEventListener('click', () => renderImportForm());
+  // A pair pasted over an existing one replaces it, so the form asks
+  // for the confirmation - the same one a new pair asks for.
+  if (imp) imp.addEventListener('click', () => renderImportForm(!!shared.set));
   body.querySelectorAll('[data-bootstrap]').forEach((btn) => {
     btn.addEventListener('click', () => renderBootstrapForm(btn.dataset.bootstrap));
   });
@@ -989,11 +991,17 @@ function renderReplaceForm() {
   });
 }
 
-function renderImportForm() {
+function renderImportForm(hasKey) {
   const box = $('#cred-form');
   box.innerHTML = `
-    <div class="subpanel">
+    <div class="subpanel${hasKey ? ' subpanel--danger' : ''}">
       <p class="micro">Paste an existing key pair</p>
+      ${hasKey ? `
+      <p class="hint">
+        A shared key is already set. Pasting a pair replaces it, and every
+        node that was onboarded still holds the old public key - so it has
+        to be confirmed the same way a new pair is.
+      </p>` : ''}
       <div class="formgrid">
         <label class="field">
           <span class="field__label">Private key</span>
@@ -1005,22 +1013,46 @@ function renderImportForm() {
           <textarea class="field__input field__input--area" id="key-public" spellcheck="false"
                     placeholder="ssh-ed25519 AAAA... — derived from the private key if left empty"></textarea>
         </label>
-        <div class="actions">
-          <button class="btn btn--primary btn--sm" id="btn-key-import-go">Store the key pair</button>
-          <button class="btn btn--ghost btn--sm" id="btn-key-import-cancel">Cancel</button>
-        </div>
+        ${hasKey ? `
+        <label class="field">
+          <span class="field__label">Type <b>replace</b> to confirm</span>
+          <input class="field__input" type="text" id="key-import-confirm" placeholder="replace">
+        </label>` : ''}
       </div>
-      <p class="hint">The private key is written to the app host and is not shown again.</p>
-    </div>`;
-  $('#btn-key-import-go').addEventListener('click', async () => {
+      <div class="actions">
+        <button class="btn btn--primary btn--sm" id="btn-key-import-go">Store the key pair</button>
+        <button class="btn btn--ghost btn--sm" id="btn-key-import-cancel">Cancel</button>
+      </div>
+    </div>
+    <p class="hint">The private key is written to the app host and is not shown again.</p>`;
+  const go = $('#btn-key-import-go');
+  const confirmField = $('#key-import-confirm');
+  if (confirmField) {
+    // The button stays disabled until the word is typed: a pair is not
+    // replaced by a stray click.
+    const sync = () => { go.disabled = confirmField.value.trim() !== 'replace'; };
+    confirmField.addEventListener('input', sync);
+    sync();
+  }
+  go.addEventListener('click', async () => {
     const privateKey = $('#key-private').value;
     const publicKey = $('#key-public').value;
+    const confirm = confirmField ? confirmField.value.trim() : '';
     if (!privateKey.trim()) { toast('a private key is needed', 'warn'); return; }
+    if (hasKey && confirm !== 'replace') {
+      toast('type replace to confirm', 'warn');
+      return;
+    }
     try {
       await api('/api/credentials/shared-key', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'import', private_key: privateKey, public_key: publicKey }),
+        body: JSON.stringify({
+          action: 'import',
+          private_key: privateKey,
+          public_key: publicKey,
+          confirm: confirm || undefined,
+        }),
       });
       $('#cred-form').innerHTML = '';
       toast('the shared key pair was stored', 'ok');

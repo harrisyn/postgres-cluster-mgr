@@ -142,15 +142,19 @@ def bootstrap_node(
             message = message.replace(value, "***")
         return message
 
-    def rollback() -> bool:
+    def rollback() -> tuple[bool, str]:
         """Put the node's `authorized_keys` back the way it was.
 
-        Returns True when the node was put back, and False when the
-        rollback itself failed - the caller then has to say that the
-        node may have been changed, rather than claim it was not.
+        Returns `(restored, reason)`. `restored` is True only when the
+        restore actually worked. A restore that fails is *not* a
+        restore: the command can fail with a non-zero exit code - `cp:
+        permission denied` - and the node can be unreachable - and in
+        both cases the shared key is still on the node. The caller then
+        has to say that the node may have been changed, rather than
+        claim that it was not.
         """
         try:
-            t.ssh_exec(
+            res = t.ssh_exec(
                 node.host,
                 _rollback_script(),
                 user=node.ssh_user,
@@ -159,15 +163,27 @@ def bootstrap_node(
                 check=False,
                 password=value if kind == "password" else None,
             )
-            return True
-        except t.SSHError:
-            return False
+        except t.SSHError as exc:
+            return False, ("The node could not be reached to restore it "
+                           f"({scrub(str(exc))}).")
+        if not res.ok:
+            detail = (res.stderr or res.stdout or "").strip()[:200]
+            return False, (f"The restore command failed "
+                           f"({scrub(detail) or 'no output'}).")
+        return True, ""
 
-    def state_sentence(restored: bool) -> str:
+    def state_sentence(restored: bool, reason: str = "") -> str:
+        """What state the node is in."""
         if restored:
             return "The node has been put back the way it was."
-        return ("The node may have been changed - check its "
-                "authorized_keys.")
+        parts = ["The node may have been changed."]
+        if reason:
+            parts.append(reason)
+        parts.append(
+            "The shared public key may still be in its authorized_keys: "
+            "check the file and remove the key if it is there."
+        )
+        return " ".join(parts)
 
     try:
         # 1. the first connection, with the initial credential -------
@@ -214,10 +230,10 @@ def bootstrap_node(
             exc.args = (detail,)
             # The file may have been touched before the command failed,
             # so the node is put back before the error is raised.
-            restored = rollback()
+            restored, reason = rollback()
             raise BootstrapError(
                 f"the shared key could not be installed on {node.name}: "
-                f"{detail}. {state_sentence(restored)}"
+                f"{detail}. {state_sentence(restored, reason)}"
             ) from exc
         steps.append(f"installed the shared public key on {node.name}")
 
@@ -239,14 +255,14 @@ def bootstrap_node(
             failure = None
         if res is None or not res.ok:
             # Put the node back the way it was.
-            restored = rollback()
+            restored, reason = rollback()
             detail = failure or (
                 scrub((res.stderr or res.stdout or "").strip()[:200])
                 if res is not None else "the connection failed"
             )
             raise BootstrapError(
                 f"the shared key did not work on {node.name} ({detail}). "
-                f"{state_sentence(restored)}"
+                f"{state_sentence(restored, reason)}"
             )
         steps.append(f"reconnected to {node.name} with the shared key")
 

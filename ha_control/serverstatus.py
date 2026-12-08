@@ -12,9 +12,11 @@ nothing in this module can change the cluster.
    read with `tail -n N`;
 3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
 
-At most `MAX_LOG_LINES` lines are read, each one is truncated, and
+At most `MAX_LOG_LINES` lines are **shown**, each one is truncated, and
 anything that looks like a credential is redacted before it leaves
-the process.
+the process. More is *read* than is shown - `LOG_FETCH_LINES` - so
+that a private key which starts above the window can still be
+recognised, and removed, as a whole.
 """
 from __future__ import annotations
 
@@ -27,6 +29,11 @@ from .config import Cluster, Node
 from .transport import _key_for
 
 MAX_LOG_LINES = 60
+# How much of the log is read before it is redacted. The console shows
+# `MAX_LOG_LINES` of it, but a private key that starts *above* that
+# window is still a private key: the text above the window has to be
+# read for the block to be recognised, and removed, as a whole.
+LOG_FETCH_LINES = 1000
 MAX_LINE_LENGTH = 400
 
 # Anything that looks like a credential is replaced before a log line
@@ -37,6 +44,16 @@ MAX_LINE_LENGTH = 400
 # the same string never matches it. The second pattern catches a block
 # whose END is missing - a truncated log - by dropping everything from
 # the BEGIN onwards.
+#
+# The markers are matched without regard to their case: a tool that
+# writes `-----begin openssh private key-----` is still writing a
+# private key.
+#
+# The second pattern is greedy on purpose. A block whose END is
+# missing has no end that can be found, so everything from the BEGIN
+# onwards is dropped - including the log lines that came after it.
+# That is a lot of log to lose over one truncated key, and it is the
+# safe way round: a key that is not shown is better than a key that is.
 _REDACTIONS = (
     (re.compile(r"(?i)(password\s*=\s*)\S+"), r"\1***"),
     (re.compile(r"(?i)(PGPASSWORD\s*=\s*)\S+"), r"\1***"),
@@ -47,9 +64,9 @@ _REDACTIONS = (
     (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
     # The private key patterns come before the catch-all below: a PEM
     # block has to be removed whole, or its body is left behind.
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
                 r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
+    (re.compile(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
      "*** private key ***"),
     (re.compile(r"(?i)\bkey\s*=\s*\S{16,}"), "key=***"),
 )
@@ -211,9 +228,15 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
 
     The log is read, never written. Whatever it contains is redacted
     before it is shown.
+
+    More is read than is shown. A private key that starts above the
+    window the console displays is still a private key, and the block
+    can only be recognised - and removed as a whole - if the text
+    above the window was read too.
     """
     source = None
     lines: list[str] = []
+    fetch = max(LOG_FETCH_LINES, limit)
 
     if node.is_service:
         ok, out = _run(node, "docker ps --filter "
@@ -222,7 +245,7 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
                               "| head -1", deadline=deadline)
         container = out.strip() if ok else ""
         if container:
-            ok, out = _run(node, f"docker logs --tail {limit} "
+            ok, out = _run(node, f"docker logs --tail {fetch} "
                                  f"{shlex.quote(container)} 2>&1",
                            deadline=deadline)
             if ok:
@@ -233,13 +256,13 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
         if path:
             # The path comes from the server, so it is quoted before it
             # reaches the remote shell.
-            ok, out = _run(node, f"tail -n {limit} {shlex.quote(path)}",
+            ok, out = _run(node, f"tail -n {fetch} {shlex.quote(path)}",
                            deadline=deadline)
             if ok:
                 source = path
                 lines = out.splitlines()
     if source is None:
-        ok, out = _run(node, f"journalctl -u postgresql -n {limit} "
+        ok, out = _run(node, f"journalctl -u postgresql -n {fetch} "
                              "--no-pager -o cat", deadline=deadline)
         if ok:
             source = "journalctl -u postgresql"
@@ -249,12 +272,14 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
         return {"available": False, "source": None, "lines": [],
                 "reason": "the log could not be located on this node"}
 
-    # The whole block is redacted before it is split into lines again:
-    # a private key spans several lines, and a redaction that works on
-    # one line at a time can never catch it.
-    text = redact_log("\n".join(lines[-limit:]))
+    # The whole block is redacted before it is cut to the window: a
+    # private key spans several lines, and a redaction that works on
+    # one line at a time can never catch it. Cutting first would hide
+    # the BEGIN marker of a block that starts above the window, and
+    # the body of the key would be shown.
+    text = redact_log("\n".join(lines))
     cleaned = []
-    for line in text.split("\n"):
+    for line in text.split("\n")[-limit:]:
         line = line.rstrip()
         if len(line) > MAX_LINE_LENGTH:
             line = line[:MAX_LINE_LENGTH] + " …"

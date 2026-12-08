@@ -138,9 +138,10 @@ leaves the console closed rather than open.
 - **Credentials** — the shared key pair, and which nodes are still on
   an initial credential. The private key is never sent back to the
   browser: the console shows a fingerprint and the public key.
-  Replacing the key takes every node's access away until it is
+  Replacing the key — whether it is generated or pasted over the
+  existing one — takes every node's access away until it is
   re-bootstrapped, so the console asks you to type `replace` before it
-  does.
+  does, and the API insists on the same `confirm` field.
 - **Servers** — per node: disk usage, memory usage, whether PostgreSQL
   is running, whether it is in recovery or read-only, its version, the
   replication lag where it applies, and the last few lines of the
@@ -187,7 +188,7 @@ them: a node can be added, changed and removed there.
 | Encryption | AES-256-GCM over the whole database; the plaintext only exists in memory |
 | Key | `HA_CONTROL_STORE_KEY` (or `HA_CONTROL_STORE_KEY_FILE`) — PBKDF2, 600 000 rounds, with the salt in the file header |
 | Seed | `cluster.yaml` stays the seed: the store is seeded from it the first time the app starts with a key, and stays read-only |
-| Without a key | the seed file remains the source of truth and the console says the topology cannot be edited — so setting the path alone changes nothing |
+| Without a key | and without a store file yet: the seed file remains the source of truth and the console says the topology cannot be edited — so setting the path alone changes nothing. Once the store file exists the key is what opens it, and without it the app fails closed rather than falling back to the seed |
 | Secrets | none. The SSH private keys and the initial credentials stay in the credential store, which is a root-owned directory with 0600 files |
 | A broken change | refused: the topology is validated before it is written, so a change that would leave the cluster without a primary is never saved |
 | Activity log | the change is recorded with the *names* of the fields that changed, never their values |
@@ -214,15 +215,27 @@ installs the shared public key into the node's `authorized_keys`.
 | A bootstrap *key* is written to a temporary file | ssh can only read a key from a file, so it goes into a 0600 temporary file that is deleted straight after the connection |
 | It is never logged | the password reaches `sshpass` through the environment, never on a command line |
 | It is never sent back to the browser | the console shows "set" / "not set" and a fingerprint, nothing else |
-| A failed bootstrap says what state the node is in | `authorized_keys` is backed up before it is touched and restored when anything fails afterwards; if the restore itself fails, the error says the node may have been changed |
+| A failed bootstrap says what state the node is in | `authorized_keys` is backed up before it is touched and restored when anything fails afterwards; the result of the restore is checked, and if the restore itself fails — the command errors, or the node cannot be reached — the error says the node may have been changed and what to do about it |
 | Success has to be proven | the app reconnects with the shared key before it reports success |
 
-**The password is visible to root while the connection is open.** It is
-handed to `sshpass` through the environment, so it never appears on a
-command line, in `ps`, or in a log line — but `/proc/<pid>/environ` is
-readable by root on the host for as long as the connection lasts. The
-same is true of the environment variable it was read from. Treat the
-host as trusted for root, or use a bootstrap key instead of a password.
+**Where the password is visible.** It is never written to a file, and
+it never appears on a command line, in `ps`, or in a log line. It is
+handed to `sshpass` through the environment, and `sshpass` blanks
+`SSHPASS` in its own environment as soon as it has read it — so the
+value is *not* in `/proc/<sshpass-pid>/environ` while the connection
+runs.
+
+The exposure that is left is the app's own environment. When the
+credential comes from `HA_CONTROL_INITIAL_CREDENTIAL` (or
+`..._<NODE>`), the value sits in the app's environment for as long as
+the app runs, and `/proc/<app-pid>/environ` is readable by root on the
+host the whole time. The `sshpass` child inherits that variable too,
+because the app hands it a copy of its own environment; only `SSHPASS`
+is blanked. A credential that was typed into the browser is not in the
+app's environment at all — it only ever reaches `SSHPASS`.
+
+Treat the host as trusted for root, or use a bootstrap key instead of a
+password.
 
 After the onboarding the node is reached with the shared key **and
 nothing else** — the key named in `cluster.yaml` is not used for it any
@@ -306,9 +319,12 @@ it has its own endpoint (`/api/servers`), so the main status stays
 cheap.
 
 The whole collection has a deadline, `HA_CONTROL_SERVER_TIMEOUT`
-(45 seconds by default). A node that does not answer in time is
-reported as timed out, and the rest of the cluster is still shown —
-one slow node cannot hold the whole answer up.
+(45 seconds by default). **The database is inside it too**: the
+cluster snapshot that goes with the per-server status is a query, and a
+query that hangs is given the time that is left rather than its own
+timeout. A node that does not answer in time is reported as timed out,
+and the rest of the cluster is still shown — one slow node, or one slow
+database, cannot hold the whole answer up.
 
 A node that cannot be reached says so. It does not show zeroes.
 
@@ -320,10 +336,24 @@ A node that cannot be reached says so. It does not show zeroes.
    read with `tail -n N`;
 3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
 
-At most 60 lines are read, each one is truncated to 400 characters,
+At most 60 lines are *shown*, each one is truncated to 400 characters,
 and anything that looks like a credential — `password=`, a URL with a
 password in it, an MD5 or SHA-256 digest, a private key block — is
 redacted before the line leaves the process.
+
+More is *read* than is shown (1000 lines), and the redaction runs on
+that whole text before the window is cut. A private key that starts
+above the 60 lines the console displays is still a private key, and
+the block can only be recognised — and removed as a whole — if the text
+above the window was read too. The markers are matched without regard
+to their case.
+
+One consequence is worth knowing: a block whose `END` marker is
+missing — a truncated log — has no end that can be found, so
+**everything from the `BEGIN` marker onwards is dropped**, including
+the log lines that came after it. That is a lot of log to lose over
+one truncated key, and it is the safe way round: a key that is not
+shown is better than a key that is.
 
 
 ## Design rules
@@ -656,10 +686,18 @@ onboarded.
 | `HA_CONTROL_STORE_KEY` | the passphrase the store is encrypted with |
 | `HA_CONTROL_STORE_KEY_FILE` | a mounted file holding that passphrase |
 
-Without `HA_CONTROL_STORE_KEY` (or the file) the store is not used:
-`cluster.yaml` remains the source of truth and the console reports
-that the topology cannot be edited. With a key, the store is seeded
-from `cluster.yaml` on the next start and becomes the live topology.
+Without `HA_CONTROL_STORE_KEY` (or the file) **and without a store
+file yet**, the store is not used: `cluster.yaml` remains the source of
+truth and the console reports that the topology cannot be edited.
+
+Once the store file exists, the key is what opens it. Without the key
+the store cannot be decrypted, and the app **fails closed**: the
+management endpoints answer `500` rather than fall back to
+`cluster.yaml`. The seed is the seed, and the store is the live
+topology from then on.
+
+With a key, the store is seeded from `cluster.yaml` on the next start
+and becomes the live topology.
 
 ## Tests
 
@@ -678,6 +716,13 @@ fake.
 It also covers the three promises the credential work makes: the
 initial credential is not persisted and not logged, the shared key is
 required after a node has been onboarded (and a failed onboarding puts
-the node back), and the server status is either complete or clearly
+the node back — and says so honestly when the restore of the node did
+not work), and the server status is either complete or clearly
 marked as unreachable.
+
+The log redaction is checked against the shapes a private key can
+have: a block that starts above the window the console shows, markers
+in lower or mixed case, a block whose `END` is missing, two blocks in
+one log, a block with other log lines inside it, and a block on a
+single long line. None of them may reach `/api/servers`.
 
