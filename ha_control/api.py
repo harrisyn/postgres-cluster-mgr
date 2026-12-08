@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import threading
 import time
 import traceback
@@ -31,29 +32,47 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import auth as auth_mod
+from . import bootstrap as bootstrap_mod
 from . import config as cfg
 from . import ops
 from . import replicas
+from . import serverstatus
+from . import sshkeys
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
 
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 64 * 1024
 SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
+SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
 SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
 
-# Anything that looks like a password is scrubbed out of an error
+# Anything that looks like a credential is scrubbed out of an error
 # message before it leaves the process. libpq and ssh do not put
 # passwords in their errors, but a third-party tool might.
-_REDACT = (("password=", "***"), ("PASSWORD=", "***"))
+#
+# The patterns replace the *value*, not just the name: replacing
+# `password=` on its own would leave `***hunter2` behind, which is the
+# secret just as much.
+_REDACT = (
+    (re.compile(r"(?i)(password\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(PGPASSWORD\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(secret\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(token\s*=\s*)\S+"), r"\1***"),
+    (re.compile(r"(?i)(://[^:/\s]+:)[^@\s]+(@)"), r"\1***\2"),
+    (re.compile(r"(?i)\bmd5[0-9a-f]{32}\b"), "md5***"),
+    (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+                r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
+)
 
 
 def redact(text: str) -> str:
     if not text:
         return ""
     out = str(text)
-    for needle, replacement in _REDACT:
-        out = out.replace(needle, replacement)
+    for pattern, replacement in _REDACT:
+        out = pattern.sub(replacement, out)
     return out
 
 
@@ -105,6 +124,22 @@ def snapshot() -> dict:
     }
 
 
+def snap_of(cluster) -> list[dict]:
+    """The SQL-side state of every node, for the server status view."""
+    out = []
+    for node in cluster.nodes:
+        ns = ops.inspect_node(node)
+        out.append({
+            "name": ns.name,
+            "version": ns.version,
+            "in_recovery": ns.in_recovery,
+            "read_only": ns.read_only,
+            "lag_bytes": ns.lag_bytes,
+            "lag_seconds": ns.lag_seconds,
+        })
+    return out
+
+
 def fencing_state(cluster) -> dict:
     """Can the app fence the current primary over SSH?
 
@@ -115,7 +150,20 @@ def fencing_state(cluster) -> dict:
     from . import transport as t
 
     primary = cluster.primary_node
-    key = (primary.name, primary.host, primary.ssh_user, primary.ssh_key)
+    # The probe uses the same key an ordinary connection would: the
+    # shared key, when the node has been onboarded with it, and the
+    # key from the configuration otherwise. A node that was onboarded
+    # must not be reported as unreachable just because the configured
+    # key no longer works for it.
+    try:
+        key_path = t._key_for(primary)
+    except Exception as exc:  # noqa: BLE001
+        key_path = None
+        key_error = redact(str(exc))
+    else:
+        key_error = None
+
+    key = (primary.name, primary.host, primary.ssh_user, key_path)
     now = time.time()
     cached = _SSH_CACHE.get("key")
     if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
@@ -125,7 +173,7 @@ def fencing_state(cluster) -> dict:
     error = None
     try:
         reachable = t.ssh_reachable(
-            primary.host, user=primary.ssh_user, key=primary.ssh_key,
+            primary.host, user=primary.ssh_user, key=key_path,
             timeout=8,
         )
         if not reachable:
@@ -135,6 +183,8 @@ def fencing_state(cluster) -> dict:
             )
     except Exception as exc:  # noqa: BLE001
         error = redact(str(exc))
+    if key_error:
+        error = key_error
 
     out = {
         "node": primary.name,
@@ -373,6 +423,8 @@ class Server(ThreadingHTTPServer):
         ).strip().lower() in ("1", "true", "yes", "on")
         self._snapshot_cache: tuple[float, dict] | None = None
         self._snapshot_lock = threading.Lock()
+        self._server_cache: tuple[float, list] | None = None
+        self._server_lock = threading.Lock()
 
     def cached_snapshot(self, force: bool = False) -> dict:
         now = time.time()
@@ -384,6 +436,29 @@ class Server(ThreadingHTTPServer):
         with self._snapshot_lock:
             self._snapshot_cache = (time.time(), snap)
         return snap
+
+    def cached_servers(self, force: bool = False) -> list:
+        """The per-server status, cached.
+
+        Collecting it opens an SSH connection per node, so it is kept
+        for longer than the cluster snapshot.
+        """
+        now = time.time()
+        with self._server_lock:
+            if (not force and self._server_cache
+                    and now - self._server_cache[0] < SERVER_TTL):
+                return self._server_cache[1]
+        cluster = cfg.load()
+        sql_by_node = {}
+        try:
+            for node in snap_of(cluster):
+                sql_by_node[node["name"]] = node
+        except Exception:  # noqa: BLE001
+            sql_by_node = {}
+        servers = serverstatus.collect(cluster, sql_by_node)
+        with self._server_lock:
+            self._server_cache = (time.time(), servers)
+        return servers
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -621,6 +696,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/activity":
             self._api_activity()
             return
+        if path == "/api/credentials":
+            self._api_credentials()
+            return
+        if path == "/api/servers":
+            self._api_servers()
+            return
         if path.startswith("/api/jobs/"):
             self._api_job(path[len("/api/jobs/"):])
             return
@@ -646,6 +727,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/replicas":
                 self._api_replica()
+                return
+            if path == "/api/credentials/shared-key":
+                self._api_shared_key()
+                return
+            if path == "/api/nodes/bootstrap":
+                self._api_bootstrap()
                 return
         except ValueError as exc:
             self._error(400, str(exc))
@@ -790,6 +877,150 @@ class Handler(BaseHTTPRequestHandler):
             "read_only": self.server.read_only,
             "signed_in_as": sess.username,
         })
+
+    def _api_credentials(self) -> None:
+        """The state of the shared key and of every node.
+
+        No secret is in this answer: a private key or a password is
+        never sent back, only a fingerprint and whether something is
+        set.
+        """
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        store = sshkeys.get_store()
+        self._json(200, store.state([n.name for n in cluster.nodes]))
+
+    def _api_servers(self) -> None:
+        """Disk, memory, the PostgreSQL state and the logs, per node."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        force = "refresh=1" in self.path.split("?")[1] if "?" in self.path \
+            else False
+        try:
+            servers = self.server.cached_servers(force)
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._json(200, {"servers": servers})
+
+    def _api_shared_key(self) -> None:
+        """Generate or import the shared key pair."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        store = sshkeys.get_store()
+        action = str(data.get("action") or "")
+        try:
+            if action == "generate":
+                fingerprint = store.generate_shared_key()
+            elif action == "import":
+                private_key = str(data.get("private_key") or "")
+                public_key = str(data.get("public_key") or "")
+                if not private_key:
+                    raise sshkeys.CredentialError(
+                        "a private key is needed - paste the private key, "
+                        "and the public key if you have it"
+                    )
+                fingerprint = store.write_shared_keys(private_key, public_key)
+            else:
+                self._error(400, "the action has to be generate or import")
+                return
+        except sshkeys.CredentialError as exc:
+            self._error(400, str(exc))
+            return
+
+        # The values are not in the log - only what was done.
+        self.server.activity.add(
+            sess.username or "operator", "shared SSH key", "ok",
+            "the shared key pair was replaced",
+        )
+        self._json(200, {
+            "fingerprint": fingerprint,
+            "public_key": store.read_shared_public_key(),
+            "set": True,
+        })
+
+    def _api_bootstrap(self) -> None:
+        """Onboard a node onto the shared key."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
+        node_name = str(data.get("node") or "").strip()
+        confirm = str(data.get("confirm") or "").strip()
+        password = data.get("password")
+        bootstrap_key = data.get("bootstrap_key")
+        if not node_name:
+            self._error(400, "a node name is required")
+            return
+        if confirm != node_name:
+            self._error(400,
+                        f"type the node name ({node_name}) exactly to confirm")
+            return
+        if not password and not bootstrap_key:
+            self._error(400,
+                        "an initial credential is needed for the first "
+                        "connection - a password or a bootstrap key")
+            return
+
+        try:
+            cluster = cfg.load()
+            node = cluster.node(node_name)
+        except Exception as exc:  # noqa: BLE001
+            self._error(400, str(exc))
+            return
+
+        store = sshkeys.get_store()
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(
+                f"bootstrapping {node_name} onto the shared key"
+            )
+            result = bootstrap_mod.bootstrap_node(
+                cluster, node, store,
+                password=str(password) if password else None,
+                bootstrap_key=str(bootstrap_key) if bootstrap_key else None,
+            )
+            for line in result.get("steps", []):
+                job.log.append(line)
+            self.server.activity.add(
+                actor, f"bootstrap -> {node_name}", "ok",
+                f"{node_name} is now on the shared key",
+            )
+            return result
+
+        job = self.server.jobs.submit("bootstrap", node_name, run)
+        self._json(202, job.view())
 
     def _api_activity(self) -> None:
         try:

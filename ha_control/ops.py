@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import transport as t
 from .config import Cluster, Node
+from .transport import _key_for
 
 # ---------------------------------------------------------------------------
 # Inspection
@@ -344,7 +345,12 @@ class SwitchPlan:
 
 
 def _ssh_cmd(node: Node, command: str) -> str:
-    key = node.ssh_key
+    # The key shown here is the key the command would actually use: the
+    # shared key for a node that has been onboarded with it.
+    try:
+        key = _key_for(node)
+    except Exception:  # noqa: BLE001
+        key = node.ssh_key
     opts = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new"
     if key:
         opts += f" -i {key}"
@@ -395,8 +401,13 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
     # --- fencing needs SSH to the old primary -------------------------
     # Without SSH we cannot stop the old primary, so we cannot rule out
     # split brain. This is checked before anything else is considered.
+    #
+    # The key used here is the node's own - or the shared key, if the
+    # node has been onboarded with it. Either way the guard is the
+    # same: the app has to be able to fence the old primary, or it
+    # stops.
     if not t.ssh_reachable(
-        current.host, user=current.ssh_user, key=current.ssh_key, timeout=8
+        current.host, user=current.ssh_user, key=_key_for(current), timeout=8
     ):
         raise SwitchBlocked(
             f"cannot reach {current.name!r} over SSH at {current.host}. The "
@@ -624,13 +635,13 @@ def execute_switch(
             t.ssh_exec(
                 current.host,
                 f"docker service update --replicas 0 {current.service}",
-                user=current.ssh_user, key=current.ssh_key, timeout=120,
+                user=current.ssh_user, key=_key_for(current), timeout=120,
             )
         else:
             t.ssh_exec(
                 current.host,
                 "systemctl stop postgresql",
-                user=current.ssh_user, key=current.ssh_key, timeout=120,
+                user=current.ssh_user, key=_key_for(current), timeout=120,
             )
         steps_run.append(f"fenced {current.name}")
     except t.SSHError as exc:

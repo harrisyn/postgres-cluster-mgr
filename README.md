@@ -132,6 +132,13 @@ leaves the console closed rather than open.
   the destructive ones marked), then type the node name to confirm.
 - **Add replica** — the same shape: a preview, then the typed
   confirmation.
+- **Credentials** — the shared key pair, and which nodes are still on
+  an initial credential. The private key is never sent back to the
+  browser: the console shows a fingerprint and the public key.
+- **Servers** — per node: disk usage, memory usage, whether PostgreSQL
+  is running, whether it is in recovery or read-only, its version, the
+  replication lag where it applies, and the last few lines of the
+  PostgreSQL log.
 - **Activity** — who signed in and which operation was attempted,
   with the outcome.
 
@@ -149,7 +156,78 @@ python tools/mock_cluster.py
 
 `MOCK_SSH_OK=1` makes the mock pretend the primary can be reached
 over SSH, which is how the dry-run preview and the typed confirmation
-are exercised.
+are exercised. `MOCK_BOOTSTRAP=1` makes the mock accept only an
+initial credential on the primary, and only the shared key once the
+key has been installed — that is how the credential bootstrap is
+exercised.
+
+### The credential bootstrap
+
+Every node ends up on **one shared key pair**. A node that has not
+been onboarded yet is reached with an *initial* credential — a password
+or a one-time bootstrap private key — and that first connection
+installs the shared public key into the node's `authorized_keys`.
+
+| Rule | Why |
+|---|---|
+| The initial credential is used for one connection only | it is a credential that more people know than the shared key |
+| It is never written to disk (by default) | `HA_CONTROL_SSH_INITIAL_EPHEMERAL=1` — the console never persists it |
+| It is never logged | the password reaches `sshpass` through the environment, never on a command line |
+| It is never sent back to the browser | the console shows "set" / "not set" and a fingerprint, nothing else |
+| A failed bootstrap leaves the node as it was | `authorized_keys` is backed up before it is touched, and restored when the verification fails |
+| Success has to be proven | the app reconnects with the shared key before it reports success |
+
+After the onboarding the node is reached with the shared key **and
+nothing else** — the key named in `cluster.yaml` is not used for it any
+more. The fencing guard is unchanged: the app still refuses a switch
+when it cannot reach the old primary.
+
+The credential store is a root-owned directory outside the repository:
+
+```
+/etc/ha-control/secrets/      HA_CONTROL_SSH_SECRET_DIR
+  id_rsa                      the shared private key   0600
+  id_rsa.pub                  the shared public key    0644
+  initial_<node>.pass|.key    an initial credential    0600
+  onboarded/<node>            a marker: the node is on the shared key
+```
+
+The directory is 0700 and it is a Docker volume, so it survives a
+redeploy and it is never part of the image or of the repository.
+
+An initial credential can also come from outside the console — an
+environment variable or a mounted secret file that the app reads and
+never copies. With `HA_CONTROL_SSH_INITIAL_EPHEMERAL=0` the console
+may keep one in the secret directory instead; the bootstrap deletes it
+as soon as the node is onboarded.
+
+### The per-server status
+
+The **Servers** view shows, for each node: disk usage, memory usage,
+whether PostgreSQL is running, whether it is in recovery or read-only,
+its version, the replication lag where it applies, and the last few
+lines of the PostgreSQL log.
+
+It is collected over the same SSH transport the rest of the app uses,
+and it is read-only — nothing in the collector can change the cluster.
+It is cached for `HA_CONTROL_SERVER_TTL` seconds (30 by default) and
+it has its own endpoint (`/api/servers`), so the main status stays
+cheap.
+
+A node that cannot be reached says so. It does not show zeroes.
+
+**Where the log comes from**, in this order:
+
+1. a node that runs PostgreSQL in a container (`service:` in
+   `cluster.yaml`) → `docker logs --tail N <container>`;
+2. otherwise the file PostgreSQL itself reports, `pg_current_logfile()`,
+   read with `tail -n N`;
+3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
+
+At most 60 lines are read, each one is truncated to 400 characters,
+and anything that looks like a credential — `password=`, a URL with a
+password in it, an MD5 or SHA-256 digest, a private key block — is
+redacted before the line leaves the process.
 
 
 ## Design rules
@@ -218,6 +296,9 @@ ha_control/            the application
   replicas.py          adding and removing replicas
   secrets.py           .pgpass handling
   auth.py              the console's credentials and sessions
+  sshkeys.py           the credential store and the shared key
+  bootstrap.py         onboarding a node onto the shared key
+  serverstatus.py      disk, memory, the PostgreSQL state and the log
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)
@@ -447,9 +528,24 @@ management API answers `503` and only `/healthz` works.
 | `HA_CONTROL_MAX_LAG_BYTES` | refuse to switch above this lag (default 16 MiB) |
 | `HA_CONTROL_API_PORT` | the port the API and the console listen on (default `8080`) |
 | `HA_CONTROL_STATUS_TTL` | how long a status snapshot is cached (default `5` seconds) |
+| `HA_CONTROL_SERVER_TTL` | how long the per-server status is cached (default `30` seconds) |
 
 The environment wins over `cluster.yaml` for the backup directory and
 the lag limit.
+
+### The SSH credentials
+
+| Variable | Purpose |
+|---|---|
+| `HA_CONTROL_SSH_SECRET_DIR` | where the shared key and the onboarding markers live (default `/etc/ha-control/secrets`) |
+| `HA_CONTROL_SSH_INITIAL_EPHEMERAL` | `1` (the default) refuses to keep an initial credential on disk |
+| `HA_CONTROL_SSH_PROBE_TTL` | how long the fencing probe is cached (default `60` seconds) |
+
+The secret directory is outside the repository and is mounted as a
+volume. It holds the shared private key, the onboarding markers, and
+— only when `HA_CONTROL_SSH_INITIAL_EPHEMERAL=0` — a staged initial
+credential, which the bootstrap deletes as soon as the node is
+onboarded.
 
 ## Tests
 
@@ -464,4 +560,10 @@ does not), the switch plan and its blocked states, the configuration
 model, and the shape of the SSH commands that reach a host. It does
 not need a PostgreSQL cluster: the transport layer is replaced with a
 fake.
+
+It also covers the three promises the credential work makes: the
+initial credential is not persisted and not logged, the shared key is
+required after a node has been onboarded (and a failed onboarding puts
+the node back), and the server status is either complete or clearly
+marked as unreachable.
 

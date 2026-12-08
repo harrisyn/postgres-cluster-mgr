@@ -1,0 +1,441 @@
+"""The SSH credential store, and the shared key.
+
+Every server ends up sharing one key pair. A node that has not been
+onboarded yet is reached with an *initial* credential - a password or
+a one-time bootstrap private key - and the first connection installs
+the shared public key into the node's `authorized_keys`. From then on
+the node is reached with the shared key and nothing else.
+
+**Nothing secret lives in the repository.** The store is a
+root-owned directory outside the source tree:
+
+    /etc/ha-control/secrets/          HA_CONTROL_SSH_SECRET_DIR
+      id_rsa                          the shared private key   0600
+      id_rsa.pub                      the shared public key    0644
+      initial_<node>.pass             an initial password      0600
+      initial_<node>.key              an initial private key   0600
+      onboarded/<node>                a marker: the node is on
+                                      the shared key
+
+The directory is 0700 and the files are 0600. The store never hands a
+private key or a password back to the caller: it reports whether
+something is set and what its fingerprint is, and nothing else.
+
+An initial credential is for a node's *first* connection only. In the
+default, ephemeral mode it is never written to disk at all - the
+operator supplies it to the bootstrap request, or has it in an
+environment variable or a mounted secret file that the app reads and
+never copies. In stored mode the console may keep it in the secret
+directory, and the bootstrap deletes it as soon as the node is
+onboarded.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import shlex
+import subprocess
+import time
+from pathlib import Path
+
+DEFAULT_SECRET_DIR = "/etc/ha-control/secrets"
+SHARED_KEY_NAME = "id_rsa"
+ONBOARDED_DIR = "onboarded"
+
+
+class CredentialError(RuntimeError):
+    """The credential store cannot do what was asked."""
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def secret_dir() -> Path:
+    return Path(os.environ.get("HA_CONTROL_SSH_SECRET_DIR",
+                               DEFAULT_SECRET_DIR))
+
+
+def ephemeral_initial() -> bool:
+    """Is an initial credential forbidden from being written to disk?
+
+    On by default: the initial credential is used for one connection
+    and then forgotten.
+    """
+    return _env_flag("HA_CONTROL_SSH_INITIAL_EPHEMERAL", True)
+
+
+def public_key_fingerprint(public_key: str | None) -> str | None:
+    """The OpenSSH fingerprint of a public key line.
+
+    `ssh-keygen -lf` prints `SHA256:<base64 without padding>`; the
+    same value is computed here so the app does not have to shell out
+    to describe a key.
+    """
+    if not public_key:
+        return None
+    parts = public_key.strip().split()
+    if len(parts) < 2:
+        return None
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, TypeError):
+        return None
+    digest = hashlib.sha256(blob).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def looks_like_public_key(value: str) -> bool:
+    """Is this a public key we can install?
+
+    Only the key type and the base64 blob are kept; the comment is
+    dropped, so nothing an operator typed can end up in a shell
+    command.
+    """
+    parts = (value or "").strip().split()
+    if len(parts) < 2:
+        return False
+    if not parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
+        return False
+    try:
+        base64.b64decode(parts[1], validate=True)
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def normalise_public_key(value: str) -> str:
+    """`ssh-ed25519 AAAA... comment` -> `ssh-ed25519 AAAA...`."""
+    parts = (value or "").strip().split()
+    if len(parts) < 2:
+        return (value or "").strip()
+    return f"{parts[0]} {parts[1]}"
+
+
+def looks_like_private_key(value: str) -> bool:
+    return "PRIVATE KEY" in (value or "")
+
+
+class CredentialStore:
+    """The root-owned directory that holds the secrets."""
+
+    def __init__(self, directory: Path | str | None = None) -> None:
+        self.dir = Path(directory) if directory else secret_dir()
+        self.ephemeral = ephemeral_initial()
+
+    # -- the directory ---------------------------------------------------
+
+    def ensure_dir(self) -> Path:
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.dir, 0o700)
+        except OSError as exc:
+            raise CredentialError(
+                f"the credential directory {self.dir} could not be created "
+                f"or secured: {exc}"
+            ) from exc
+        return self.dir
+
+    def _writable(self) -> Path:
+        try:
+            self.ensure_dir()
+            if not os.access(self.dir, os.W_OK):
+                raise CredentialError(
+                    f"the credential directory {self.dir} is not writable by "
+                    "this process"
+                )
+        except CredentialError:
+            raise
+        return self.dir
+
+    # -- the shared key --------------------------------------------------
+
+    @property
+    def shared_key_path(self) -> Path:
+        return self.dir / SHARED_KEY_NAME
+
+    @property
+    def shared_pubkey_path(self) -> Path:
+        return self.dir / f"{SHARED_KEY_NAME}.pub"
+
+    def has_shared_key(self) -> bool:
+        return (self.shared_key_path.is_file()
+                and self.shared_pubkey_path.is_file())
+
+    def read_shared_private_key(self) -> str | None:
+        try:
+            return self.shared_key_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def read_shared_public_key(self) -> str | None:
+        try:
+            return self.shared_pubkey_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def shared_fingerprint(self) -> str | None:
+        return public_key_fingerprint(self.read_shared_public_key())
+
+    def write_shared_keys(self, private_key: str,
+                          public_key: str | None = None) -> str:
+        """Store the shared key pair. The private key is never returned.
+
+        When only the private key is given, the public key is derived
+        from it with `ssh-keygen -y`.
+        """
+        if not looks_like_private_key(private_key):
+            raise CredentialError(
+                "that is not a private key - it should start with "
+                "'-----BEGIN OPENSSH PRIVATE KEY-----' or "
+                "'-----BEGIN RSA PRIVATE KEY-----'"
+            )
+        d = self._writable()
+
+        # Derive the public key from a copy, so the store is never left
+        # with a private key and no public key.
+        if not public_key:
+            derived = self._derive_public_key(private_key)
+            if not derived:
+                raise CredentialError(
+                    "the public key could not be derived from that private "
+                    "key - paste the public key as well"
+                )
+            public_key = derived
+        if not looks_like_public_key(public_key):
+            raise CredentialError(
+                "that is not a public key - it should look like "
+                "'ssh-ed25519 AAAA...'"
+            )
+
+        key_path = d / SHARED_KEY_NAME
+        pub_path = d / f"{SHARED_KEY_NAME}.pub"
+        # Write the private key with its permissions already set, so
+        # it is never briefly world-readable.
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(private_key if private_key.endswith("\n")
+                     else private_key + "\n")
+        os.chmod(key_path, 0o600)
+        pub_path.write_text(normalise_public_key(public_key) + "\n",
+                             encoding="utf-8")
+        os.chmod(pub_path, 0o644)
+        return self.shared_fingerprint() or ""
+
+    def _derive_public_key(self, private_key: str) -> str | None:
+        """The public key of a private key, via ssh-keygen."""
+        import tempfile
+
+        fd, path = tempfile.mkstemp(prefix="ha-control-key-", suffix=".key")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(private_key if private_key.endswith("\n")
+                         else private_key + "\n")
+            os.chmod(path, 0o600)
+            proc = subprocess.run(
+                ["ssh-keygen", "-y", "-f", path],
+                capture_output=True, text=True, timeout=30,
+            )
+            if proc.returncode != 0:
+                return None
+            return proc.stdout.strip()
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def generate_shared_key(self) -> str:
+        """Generate a new shared key pair with ssh-keygen."""
+        d = self._writable()
+        key_path = d / SHARED_KEY_NAME
+        pub_path = d / f"{SHARED_KEY_NAME}.pub"
+        try:
+            proc = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C",
+                 "ha-control shared key", "-f", str(key_path)],
+                capture_output=True, text=True, timeout=60,
+            )
+        except FileNotFoundError as exc:
+            raise CredentialError(
+                "ssh-keygen is not installed, so a key pair cannot be "
+                "generated. Paste an existing key pair instead."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise CredentialError(
+                "ssh-keygen did not finish in time"
+            ) from exc
+        if proc.returncode != 0:
+            raise CredentialError(
+                "ssh-keygen could not create the key pair: "
+                f"{(proc.stderr or proc.stdout or '').strip()[:200]}"
+            )
+        os.chmod(key_path, 0o600)
+        if pub_path.exists():
+            os.chmod(pub_path, 0o644)
+        return self.shared_fingerprint() or ""
+
+    def derive_public_key(self) -> str | None:
+        """Derive the public key from the stored private key."""
+        if not self.shared_key_path.is_file():
+            return None
+        try:
+            proc = subprocess.run(
+                ["ssh-keygen", "-y", "-f", str(self.shared_key_path)],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip()
+
+    # -- the initial credential -----------------------------------------
+
+    def initial_path(self, node: str) -> Path:
+        safe = "".join(c for c in node if c.isalnum() or c in "-_.")
+        return self.dir / f"initial_{safe}"
+
+    def read_initial_credential(self, node: str) -> tuple[str, str] | None:
+        """The initial credential for a node: `(kind, value)` or None."""
+        base = self.initial_path(node)
+        for suffix, kind in ((".pass", "password"), (".key", "key")):
+            path = base.with_suffix(suffix)
+            try:
+                if path.is_file():
+                    return kind, path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+        return None
+
+    def write_initial_credential(self, node: str, kind: str, value: str) -> None:
+        """Store an initial credential.
+
+        Refused in the default, ephemeral mode: the initial credential
+        is for one connection and is not kept on disk.
+        """
+        if self.ephemeral:
+            raise CredentialError(
+                "initial credentials are not stored on disk in this "
+                "instance (HA_CONTROL_SSH_INITIAL_EPHEMERAL is on). Supply "
+                "the credential to the bootstrap request, or mount it as a "
+                "secret file."
+            )
+        if kind not in ("password", "key"):
+            raise CredentialError(
+                "the initial credential has to be a password or a key"
+            )
+        if not value:
+            raise CredentialError("the initial credential is empty")
+        d = self._writable()
+        suffix = ".pass" if kind == "password" else ".key"
+        path = self.initial_path(node).with_suffix(suffix)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(value)
+        os.chmod(path, 0o600)
+
+    def delete_initial_credential(self, node: str) -> None:
+        base = self.initial_path(node)
+        for suffix in (".pass", ".key"):
+            try:
+                base.with_suffix(suffix).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # -- onboarding markers ----------------------------------------------
+
+    def _onboarded_dir(self) -> Path:
+        return self.dir / ONBOARDED_DIR
+
+    def is_onboarded(self, node: str) -> bool:
+        marker = self._onboarded_dir() / node
+        try:
+            return marker.is_file()
+        except OSError:
+            return False
+
+    def mark_onboarded(self, node: str) -> None:
+        d = self._onboarded_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        except OSError as exc:
+            raise CredentialError(
+                f"the onboarding marker for {node} could not be written: "
+                f"{exc}"
+            ) from exc
+        marker = d / node
+        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          encoding="utf-8")
+        os.chmod(marker, 0o600)
+
+    def clear_onboarded(self, node: str) -> None:
+        try:
+            (self._onboarded_dir() / node).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # -- the key to use for a connection ---------------------------------
+
+    def resolve_key(self, node) -> str | None:
+        """The private key to use for an ordinary connection to a node.
+
+        A node that has been onboarded is reached with the shared key
+        and nothing else. A node that has not is reached with the key
+        its configuration names.
+        """
+        name = getattr(node, "name", node)
+        if self.is_onboarded(str(name)):
+            if not self.has_shared_key():
+                raise CredentialError(
+                    f"{name} is onboarded with the shared key, but the "
+                    "shared key is not in the credential store any more - "
+                    "the node cannot be reached"
+                )
+            return str(self.shared_key_path)
+        return getattr(node, "ssh_key", None)
+
+    # -- what the console is allowed to see ------------------------------
+
+    def state(self, node_names: list[str]) -> dict:
+        """The credential state. Never a secret."""
+        shared = {
+            "set": self.has_shared_key(),
+            "fingerprint": self.shared_fingerprint(),
+            "public_key": self.read_shared_public_key(),
+            "ephemeral_initial": self.ephemeral,
+        }
+        nodes = []
+        for name in node_names:
+            initial = self.read_initial_credential(name)
+            nodes.append({
+                "name": name,
+                "onboarded": self.is_onboarded(name),
+                "initial_credential": "set" if initial else "not set",
+                "initial_kind": initial[0] if initial else None,
+            })
+        return {"shared": shared, "nodes": nodes}
+
+
+def get_store() -> CredentialStore:
+    """The process-wide store."""
+    return CredentialStore()
+
+
+def resolve_key(node) -> str | None:
+    """The private key for an ordinary connection to a node."""
+    return get_store().resolve_key(node)
+
+
+def quote_public_key(public_key: str) -> str:
+    """A public key, quoted for a remote shell."""
+    return shlex.quote(normalise_public_key(public_key))

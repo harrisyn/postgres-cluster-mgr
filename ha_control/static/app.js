@@ -116,7 +116,8 @@ async function boot() {
   if (session.authenticated) {
     state.user = session.username;
     showConsole();
-    await Promise.all([loadStatus(), loadActivity()]);
+    await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
+                       loadServers()]);
     startActivityPoll();
   } else {
     showLogin();
@@ -610,15 +611,15 @@ async function runJob(path, payload, kind, target) {
     state.plan = null;
     state.replicaPlan = null;
     renderPanelFor(kind);
-    pollJob(job.id, kind);
-  } catch (err) {
+    pollJob(job.id, kind);  } catch (err) {
     toast(err.message, 'bad');
   }
 }
 
 function renderPanelFor(kind) {
   if (kind === 'switch') renderSwitchPanel(state.status);
-  else renderReplicaPanel(state.status);
+  else if (kind === 'add-replica') renderReplicaPanel(state.status);
+  else if (kind === 'bootstrap') loadCredentials();
 }
 
 function pollJob(jobId, kind) {
@@ -633,23 +634,286 @@ function pollJob(jobId, kind) {
       return;
     }
     state.job = job;
-    renderPanelFor(kind);
     if (job.state !== 'running') {
       clearInterval(state.poll);
       state.poll = null;
       if (job.state === 'ok') {
         toast(job.action === 'switch'
           ? `the primary is now ${job.target}`
-          : `${job.target} is streaming`, 'ok');
+          : (job.action === 'bootstrap'
+            ? `${job.target} is now on the shared key`
+            : `${job.target} is streaming`), 'ok');
       } else {
         toast(job.error || 'the operation failed', 'bad');
       }
-      await Promise.all([loadStatus(true), loadActivity()]);
+      await Promise.all([loadStatus(true), loadActivity(), loadCredentials()]);
     }
   }, 1200);
 }
 
-/* ------------------------------------------------------------ activity -- */
+/* ------------------------------------------------------------ credentials -- */
+
+function renderCredentials(state) {
+  const body = $('#credentials-body');
+  if (!state) { body.innerHTML = '<div class="skeleton" style="height:160px"></div>'; return; }
+  const shared = state.shared || {};
+  const sharedBlock = shared.set ? `
+    <div class="kvrow">
+      <div><span class="kv__k">Shared key</span><span class="kv__v is-ok">set</span></div>
+      <div><span class="kv__k">Fingerprint</span><span class="kv__v">${esc(shared.fingerprint || '—')}</span></div>
+    </div>
+    <div class="pubkey">
+      <span class="kv__k">Public key</span>
+      <pre class="pubkey__text">${esc(shared.public_key || '')}</pre>
+    </div>`
+    : `
+    <div class="kvrow">
+      <div><span class="kv__k">Shared key</span><span class="kv__v is-warn">not set</span></div>
+      <div><span class="kv__k">Fingerprint</span><span class="kv__v is-dim">—</span></div>
+    </div>`;
+
+  const nodes = (state.nodes || []).map((n) => {
+    const onboarded = n.onboarded;
+    const label = onboarded ? 'on the shared key'
+      : (n.initial_credential === 'set' ? `on an initial ${n.initial_kind}` : 'not onboarded');
+    const cls = onboarded ? 'is-ok' : (n.initial_credential === 'set' ? 'is-warn' : 'is-bad');
+    return `
+      <div class="nodecred">
+        <div class="nodecred__name">${esc(n.name)}</div>
+        <div class="nodecred__state kv__v ${cls}">${esc(label)}</div>
+        <div class="nodecred__actions">
+          <button class="btn btn--ghost btn--sm" data-bootstrap="${esc(n.name)}" ${onboarded ? 'disabled' : ''}>Bootstrap</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  body.innerHTML = `
+    ${sharedBlock}
+    <div class="actions">
+      <button class="btn btn--primary btn--sm" id="btn-key-generate">Generate a new key pair</button>
+      <button class="btn btn--ghost btn--sm" id="btn-key-import">Paste an existing pair</button>
+    </div>
+    <p class="hint">
+      The private key is written to the credential store on the app host
+      (${esc('root-owned, outside the repository')}) and is never sent back to
+      the browser. After a node is bootstrapped it is reached with the
+      shared key only.
+    </p>
+    <div class="credtable">
+      <p class="micro">Nodes</p>
+      ${nodes || '<p class="hint">No nodes are configured.</p>'}
+    </div>
+    <div id="cred-form"></div>`;
+
+  const gen = $('#btn-key-generate');
+  if (gen) gen.addEventListener('click', () => sharedKeyAction('generate'));
+  const imp = $('#btn-key-import');
+  if (imp) imp.addEventListener('click', () => renderImportForm());
+  body.querySelectorAll('[data-bootstrap]').forEach((btn) => {
+    btn.addEventListener('click', () => renderBootstrapForm(btn.dataset.bootstrap));
+  });
+}
+
+function renderImportForm() {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel">
+      <p class="micro">Paste an existing key pair</p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Private key</span>
+          <textarea class="field__input field__input--area" id="key-private" spellcheck="false"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+        <label class="field">
+          <span class="field__label">Public key (optional)</span>
+          <textarea class="field__input field__input--area" id="key-public" spellcheck="false"
+                    placeholder="ssh-ed25519 AAAA... — derived from the private key if left empty"></textarea>
+        </label>
+        <div class="actions">
+          <button class="btn btn--primary btn--sm" id="btn-key-import-go">Store the key pair</button>
+          <button class="btn btn--ghost btn--sm" id="btn-key-import-cancel">Cancel</button>
+        </div>
+      </div>
+      <p class="hint">The private key is written to the app host and is not shown again.</p>
+    </div>`;
+  $('#btn-key-import-go').addEventListener('click', async () => {
+    const privateKey = $('#key-private').value;
+    const publicKey = $('#key-public').value;
+    if (!privateKey.trim()) { toast('a private key is needed', 'warn'); return; }
+    try {
+      await api('/api/credentials/shared-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'import', private_key: privateKey, public_key: publicKey }),
+      });
+      $('#cred-form').innerHTML = '';
+      toast('the shared key pair was stored', 'ok');
+      await loadCredentials();
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+  $('#btn-key-import-cancel').addEventListener('click', () => { $('#cred-form').innerHTML = ''; });
+}
+
+function renderBootstrapForm(node) {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel">
+      <p class="micro">Bootstrap ${esc(node)}</p>
+      <p class="hint">
+        The initial credential is used for one connection only: the app
+        installs the shared public key into the node's authorized_keys,
+        reconnects with the shared key to prove it works, and forgets the
+        initial credential. It is never written to disk or logged.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Password (for the first connection)</span>
+          <input class="field__input" type="password" id="boot-password" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field__label">…or a one-time bootstrap private key</span>
+          <textarea class="field__input field__input--area" id="boot-key" spellcheck="false"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+        <label class="field">
+          <span class="field__label">Type the node name to confirm</span>
+          <input class="field__input" type="text" id="boot-confirm" placeholder="${esc(node)}">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-boot-go">Bootstrap</button>
+          <button class="btn btn--ghost btn--sm" id="btn-boot-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+  $('#btn-boot-go').addEventListener('click', async () => {
+    const password = $('#boot-password').value;
+    const bootstrapKey = $('#boot-key').value;
+    const confirm = $('#boot-confirm').value.trim();
+    if (confirm !== node) { toast('the node name does not match', 'bad'); return; }
+    if (!password && !bootstrapKey.trim()) { toast('an initial credential is needed', 'warn'); return; }
+    try {
+      const job = await api('/api/nodes/bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          node,
+          confirm,
+          password: password || null,
+          bootstrap_key: bootstrapKey.trim() || null,
+        }),
+      });
+      state.job = job;
+      $('#cred-form').innerHTML = '';
+      pollJob(job.id, 'bootstrap');
+      toast(`bootstrapping ${node}`, 'warn');
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+  $('#btn-boot-cancel').addEventListener('click', () => { $('#cred-form').innerHTML = ''; });
+}
+
+async function sharedKeyAction(action) {
+  try {
+    await api('/api/credentials/shared-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    toast('a new shared key pair was generated', 'ok');
+    await loadCredentials();
+  } catch (err) {
+    toast(err.message, 'bad');
+  }
+}
+
+async function loadCredentials() {
+  try {
+    const state = await api('/api/credentials');
+    state.credentials = state;
+    renderCredentials(state);
+  } catch (err) {
+    $('#credentials-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* -------------------------------------------------------------- servers -- */
+
+function renderServers(data) {
+  const body = $('#servers-body');
+  const servers = (data && data.servers) || [];
+  if (!servers.length) {
+    body.innerHTML = '<p class="hint">No nodes are configured.</p>';
+    return;
+  }
+  body.innerHTML = servers.map((s) => {
+    if (!s.reachable) {
+      return `
+        <article class="server server--down">
+          <div class="server__head">
+            <span class="server__name">${esc(s.name)}</span>
+            <span class="server__addr">${esc(s.host)}</span>
+            <span class="chip chip--bad"><i class="chip__dot"></i>unreachable</span>
+          </div>
+          <p class="server__reason">${esc(s.reason || 'the node could not be reached')}</p>
+        </article>`;
+    }
+    const disk = s.disk || {};
+    const mem = s.memory || {};
+    const pg = s.postgres || {};
+    const log = s.log || {};
+    const bar = (pct) => `<span class="meter"><i style="width:${Math.min(100, pct || 0)}%"></i></span>`;
+    return `
+      <article class="server">
+        <div class="server__head">
+          <span class="server__name">${esc(s.name)}</span>
+          <span class="server__addr">${esc(s.host)}</span>
+          <span class="chip ${pg.running ? 'chip--ok' : 'chip--bad'}"><i class="chip__dot"></i>${pg.running ? 'postgres running' : 'postgres not running'}</span>
+          ${pg.in_recovery === true ? '<span class="chip chip--info"><i class="chip__dot"></i>in recovery</span>' : ''}
+          ${pg.read_only ? '<span class="chip chip--warn"><i class="chip__dot"></i>read-only</span>' : ''}
+        </div>
+        <div class="server__grid">
+          <div class="kv">
+            <span class="kv__k">Disk</span>
+            ${disk.available
+              ? `<span class="kv__v">${esc(bytes(disk.used_kb * 1024))} of ${esc(bytes(disk.total_kb * 1024))} · ${esc(disk.percent)}%</span>${bar(disk.percent)}`
+              : `<span class="kv__v is-dim">${esc(disk.reason || 'unknown')}</span>`}
+          </div>
+          <div class="kv">
+            <span class="kv__k">Memory</span>
+            ${mem.available
+              ? `<span class="kv__v">${esc(bytes(mem.used_kb * 1024))} of ${esc(bytes(mem.total_kb * 1024))} · ${esc(mem.percent)}%</span>${bar(mem.percent)}`
+              : `<span class="kv__v is-dim">${esc(mem.reason || 'unknown')}</span>`}
+          </div>
+          <div class="kv">
+            <span class="kv__k">PostgreSQL</span>
+            <span class="kv__v">${esc(pg.version || '—')}${pg.lag_bytes !== null && pg.lag_bytes !== undefined ? ` · lag ${esc(bytes(pg.lag_bytes))}` : ''}</span>
+          </div>
+          <div class="kv">
+            <span class="kv__k">Log</span>
+            <span class="kv__v">${esc(log.source || 'not located')}</span>
+          </div>
+        </div>
+        ${log.available && log.lines.length
+          ? `<pre class="loglines">${log.lines.map((l) => esc(l)).join('\n')}</pre>`
+          : `<p class="server__reason">${esc(log.reason || 'no log lines')}</p>`}
+      </article>`;
+  }).join('');
+}
+
+async function loadServers(force) {
+  try {
+    const data = await api(`/api/servers${force ? '?refresh=1' : ''}`);
+    renderServers(data);
+  } catch (err) {
+    $('#servers-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* ------------------------------------------------------------- activity -- */
 
 async function loadActivity() {
   try {
@@ -700,7 +964,8 @@ document.addEventListener('DOMContentLoaded', () => {
       state.user = body.username;
       $('#login-password').value = '';
       showConsole();
-      await Promise.all([loadStatus(), loadActivity()]);
+      await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
+                         loadServers()]);
       startActivityPoll();
     } catch (err) {
       error.textContent = err.message;
@@ -710,7 +975,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  $('#btn-refresh').addEventListener('click', () => loadStatus(true));
+  $('#btn-refresh').addEventListener('click', () => {
+    loadStatus(true);
+    loadServers(true);
+  });
+
+  $('#btn-servers-refresh').addEventListener('click', () => loadServers(true));
 
   $('#btn-logout').addEventListener('click', async () => {
     try {

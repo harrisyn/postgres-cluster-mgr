@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import os
 import re
 import shlex
 import subprocess
@@ -145,6 +146,7 @@ def ssh_exec(
     key: str | None = None,
     timeout: int = 60,
     check: bool = True,
+    password: str | None = None,
 ) -> SSHResult:
     """Run a shell command on a remote host over SSH.
 
@@ -160,23 +162,43 @@ def ssh_exec(
     the literal quote characters and treats the whole thing as one
     word, so `test -f x && echo y` becomes a single argument and the
     `&&` never separates the commands.
+
+    A `password` is only for a node's *first* connection, during the
+    key bootstrap. It is handed to `sshpass` through the environment
+    (`SSHPASS`), never on the command line and never written down, so
+    it cannot show up in `ps` or in a log line.
     """
-    cmd = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "ConnectTimeout=10",
-        "-o", "LogLevel=ERROR",
-    ]
+    cmd = ["ssh"]
+    if password:
+        # sshpass reads the password from the environment and feeds it
+        # to ssh's prompt. BatchMode has to go: it stops ssh asking
+        # for a password at all, which is the one thing sshpass is
+        # there to answer.
+        cmd = ["sshpass", "-e", "ssh"]
+        cmd += ["-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR",
+                "-o", "NumberOfPasswordPrompts=1",
+                "-o", "PreferredAuthentications=password,keyboard-interactive"]
+    else:
+        cmd += ["-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR"]
     if key:
         cmd += ["-i", key]
     # One argument, so the remote shell sees exactly this. It must not
     # be quoted - the remote shell would then treat it as a single word.
     cmd += [f"{user}@{host}", command]
 
+    env = None
+    if password:
+        env = dict(os.environ)
+        env["SSHPASS"] = password
+
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as exc:
         raise SSHError(f"ssh to {host} timed out after {timeout}s") from exc
@@ -193,11 +215,12 @@ def ssh_exec(
 
 
 def ssh_reachable(host: str, user: str = "root", key: str | None = None,
-                  timeout: int = 8) -> bool:
+                  timeout: int = 8, password: str | None = None) -> bool:
     """Can we open an SSH connection and run a trivial command?"""
     try:
         res = ssh_exec(
-            host, "true", user=user, key=key, timeout=timeout, check=False
+            host, "true", user=user, key=key, timeout=timeout, check=False,
+            password=password,
         )
         return res.ok
     except SSHError:
@@ -245,6 +268,21 @@ AUTO_CONF_LOCATIONS = (
 )
 
 
+def _key_for(node) -> str | None:
+    """The private key to use for an ordinary connection to a node.
+
+    A node that has been onboarded with the shared key is reached with
+    the shared key and nothing else; every other node is reached with
+    the key its configuration names.
+    """
+    from . import sshkeys
+
+    try:
+        return sshkeys.resolve_key(node)
+    except sshkeys.CredentialError as exc:
+        raise SSHError(str(exc)) from exc
+
+
 def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
     """Locate postgresql.auto.conf on a node, over SSH.
 
@@ -255,7 +293,7 @@ def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
     the container, so each candidate is tried on the host first and
     then inside the container.
     """
-    key = node.ssh_key
+    key = _key_for(node)
     user = node.ssh_user
 
     for tmpl in AUTO_CONF_LOCATIONS:
@@ -358,7 +396,7 @@ for K in {keys}; do
 done
 """
     ssh_exec(
-        node.host, script, user=node.ssh_user, key=node.ssh_key,
+        node.host, script, user=node.ssh_user, key=_key_for(node),
         timeout=60, check=True,
     )
     return file_path

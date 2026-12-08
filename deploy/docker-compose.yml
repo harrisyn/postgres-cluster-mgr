@@ -47,6 +47,19 @@ services:
       # Traefik is in front of the app, so the forwarding headers are
       # the ones to believe.
       HA_CONTROL_TRUST_PROXY: "1"
+      # The SSH credential store. It holds the shared key pair and any
+      # staged initial credential. It is a root-owned volume, outside
+      # the repository, and never committed.
+      HA_CONTROL_SSH_SECRET_DIR: /etc/ha-control/secrets
+      # Initial credentials are for one connection only. While this is
+      # on they are never written to disk: the operator supplies one
+      # to the bootstrap request, or mounts it as a secret file.
+      HA_CONTROL_SSH_INITIAL_EPHEMERAL: "${HA_CONTROL_SSH_INITIAL_EPHEMERAL:-1}"
+      # How long the per-server status is cached, in seconds.
+      HA_CONTROL_SERVER_TTL: "${HA_CONTROL_SERVER_TTL:-30}"
+      # How long the status snapshot and the fencing probe are cached.
+      HA_CONTROL_STATUS_TTL: "${HA_CONTROL_STATUS_TTL:-5}"
+      HA_CONTROL_SSH_PROBE_TTL: "${HA_CONTROL_SSH_PROBE_TTL:-60}"
     volumes:
       # Absolute source paths. A relative source (`./cluster.yaml`) makes
       # Docker create an empty DIRECTORY when the file is not in the
@@ -56,6 +69,7 @@ services:
       - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
       - /root/.ssh:/root/.ssh:ro
       - backups:/backups
+      - ha-control-secrets:/etc/ha-control/secrets
     labels:
       - traefik.enable=true
       - traefik.docker.network=dokploy-network
@@ -79,3 +93,7 @@ networks:
 volumes:
   backups:
     name: ha-control-backups
+  # The credential store: the shared key pair and the onboarding
+  # markers. It is a root-owned volume, outside the repository.
+  ha-control-secrets:
+    name: ha-control-secrets
