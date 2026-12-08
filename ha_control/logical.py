@@ -75,15 +75,17 @@ def _run(node: Node, script: str, stdin: str | None = None, timeout: int = 600) 
                       timeout=timeout, input=stdin).stdout
 
 
-def logical_conninfo(source: Node, db: str) -> str:
-    return (f"host={source.host} port={source.port} user={LOGICAL_ROLE} "
+def logical_conninfo(source: Node, db: str, client=None) -> str:
+    host = pv.peer_address(source, client) if client is not None else source.host
+    return (f"host={host} port={source.port} user={LOGICAL_ROLE} "
             f"dbname={v.pg_ident(db, 'database')} sslmode=verify-full "
             f"sslrootcert={pv.TLS_DIR}/ca.crt passfile={LOGICAL_PASSFILE}")
 
 
 def _passfile_body(cluster: Cluster, password: str) -> str:
-    return "".join(f"{pgpass._escape(n.host)}:{n.port}:*:{LOGICAL_ROLE}:"
-                   f"{pgpass._escape(password)}\n" for n in cluster.nodes)
+    return "".join(f"{pgpass._escape(h)}:{n.port}:*:{LOGICAL_ROLE}:"
+                   f"{pgpass._escape(password)}\n" for n in cluster.nodes
+                   for h in dict.fromkeys((n.peer, n.host)))
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +199,7 @@ def _subscribe_bundle(cluster: Cluster, source: Node, target: Node,
     if not password:
         raise LogicalError(f"{LOGICAL_ROLE}'s password is not in the pgpass file")
     sub = sub_name(copy_name, db)
-    conninfo = logical_conninfo(source, db).replace("'", "")
+    conninfo = logical_conninfo(source, db, target).replace("'", "")
     # CREATE SUBSCRIPTION cannot run inside a transaction block, so the
     # "only once" check is psql's \if rather than a DO block.
     sql = (f"SELECT count(*) > 0 AS exists FROM pg_subscription WHERE subname = '{sub}' \\gset sub_\n"

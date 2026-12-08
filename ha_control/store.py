@@ -266,6 +266,8 @@ class Store:
         if "pg_cluster" not in cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN pg_cluster TEXT "
                          "NOT NULL DEFAULT 'main'")
+        if "mesh_ip" not in cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN mesh_ip TEXT")
 
     def _cluster_from(self, conn: sqlite3.Connection) -> Cluster:
         meta = {k: v for k, v in conn.execute(
@@ -274,11 +276,11 @@ class Store:
         for row in conn.execute(
             "SELECT name, host, port, public_host, ssh_user, ssh_key, "
             "superuser, admin_user, service, process_name, databases, "
-            "allowed_roles, pg_cluster FROM nodes ORDER BY position, name"
+            "allowed_roles, pg_cluster, mesh_ip FROM nodes ORDER BY position, name"
         ):
             (name, host, port, public_host, ssh_user, ssh_key, superuser,
              admin_user, service, process_name, databases,
-             allowed_roles, pg_cluster) = row
+             allowed_roles, pg_cluster, mesh_ip) = row
             nodes.append(Node(
                 name=name,
                 host=host,
@@ -293,6 +295,7 @@ class Store:
                 databases=json.loads(databases or "[]"),
                 allowed_roles=json.loads(allowed_roles or '["replica"]'),
                 pg_cluster=pg_cluster or "main",
+                mesh_ip=mesh_ip or None,
             ))
         pooler = None
         row = conn.execute(
@@ -317,6 +320,7 @@ class Store:
             app_cidrs=json.loads(meta.get("app_cidrs") or "[]"),
             logical=[LogicalCopy.from_dict(d)
                      for d in json.loads(meta.get("logical") or "[]")],
+            mesh=json.loads(meta.get("mesh") or "{}"),
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -337,6 +341,7 @@ class Store:
                 ("control_cidrs", json.dumps(list(cluster.control_cidrs))),
                 ("app_cidrs", json.dumps(list(cluster.app_cidrs))),
                 ("logical", json.dumps([lc.view() for lc in cluster.logical])),
+                ("mesh", json.dumps(cluster.mesh or {})),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],
@@ -349,13 +354,14 @@ class Store:
                 json.dumps(n.databases), json.dumps(n.allowed_roles),
                 position,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                n.pg_cluster or "main",
+                n.pg_cluster or "main", n.mesh_ip,
             ))
         conn.executemany(
             "INSERT INTO nodes (name, host, port, public_host, ssh_user, "
             "ssh_key, superuser, admin_user, service, process_name, "
-            "databases, allowed_roles, position, updated_at, pg_cluster) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            "databases, allowed_roles, position, updated_at, pg_cluster, "
+            "mesh_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows)
         if cluster.pooler:
             conn.execute(
                 "INSERT INTO pooler (id, name, host, port, admin_db, "

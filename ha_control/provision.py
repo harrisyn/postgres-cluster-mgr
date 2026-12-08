@@ -135,6 +135,8 @@ def new_password() -> str:
 def render_conf(node: Node, version: int) -> str:
     listen = "localhost" if node.host in ("localhost", "127.0.0.1") \
         else f"localhost,{node.host}"
+    if node.mesh_ip and node.mesh_ip != node.host:
+        listen += f",{node.mesh_ip}"
     tls = tls_dir(node)
     return f"""# Managed by ha-control. Changes here are overwritten by
 # 'ha-control provision'; put local overrides in a later file.
@@ -479,14 +481,23 @@ def plan(cluster: Cluster, node_name: str, version: int,
 REPL_PASSFILE = "/var/lib/postgresql/.ha-control-replication.pgpass"
 
 
-def replication_conninfo(primary: Node, name: str) -> str:
+def peer_address(target, client) -> str:
+    """The address `client` uses to reach `target`: the mesh when both
+    have joined it, otherwise the servers' own addresses."""
+    if getattr(target, "mesh_ip", None) and getattr(client, "mesh_ip", None):
+        return target.mesh_ip
+    return target.host
+
+
+def replication_conninfo(primary: Node, replica: Node) -> str:
     """How a replica connects to the primary.
 
     The replicator role over verify-full TLS against the cluster CA,
     with the password in a passfile on the replica - so neither
     `primary_conninfo` nor a command line ever holds it.
     """
-    return (f"host={primary.host} port={primary.port} "
+    name = replica.name
+    return (f"host={peer_address(primary, replica)} port={primary.port} "
             f"user={ROLE_NAMES['replicator']} sslmode=verify-full "
             f"sslrootcert={TLS_DIR}/ca.crt passfile={REPL_PASSFILE} "
             f"application_name={v.node_name(name)}")
@@ -545,8 +556,11 @@ def _repl_passfile(cluster: Cluster) -> str:
         raise ProvisionError(
             "the replicator's password is not in the pgpass file - provision "
             "the primary first (it creates the role and saves the password)")
-    lines = [f"{pgpass._escape(n.host)}:{n.port}:*:{ROLE_NAMES['replicator']}:"
-             f"{pgpass._escape(pw)}" for n in cluster.nodes]
+    # Both addresses: the servers connect by mesh address once there is one.
+    hosts = [(h, n.port) for n in cluster.nodes
+             for h in dict.fromkeys((n.peer, n.host))]
+    lines = [f"{pgpass._escape(h)}:{port}:*:{ROLE_NAMES['replicator']}:"
+             f"{pgpass._escape(pw)}" for h, port in hosts]
     return "\n".join(lines) + "\n"
 
 
@@ -554,7 +568,7 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
                    hba: str) -> None:
     primary = cluster.primary_node
     slot = v.slot_name(node.name)
-    conninfo = replication_conninfo(primary, node.name)
+    conninfo = replication_conninfo(primary, node)
     if primary.name == node.name:
         raise ProvisionError(f"{node.name} is the primary; it cannot be a replica")
     neighbours = [n.name for n in cluster.nodes

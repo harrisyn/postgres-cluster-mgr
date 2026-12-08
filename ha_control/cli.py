@@ -346,6 +346,49 @@ def cmd_copy(args) -> int:
         return 2
 
 
+def cmd_mesh(args) -> int:
+    from . import mesh
+    cluster = cfg.load(args.config)
+    try:
+        if args.mesh_cmd == "status":
+            st = mesh.state(cluster)
+            print(BOLD("\n  Private network (Tailscale)"))
+            print(f"    auth key: " + (GREEN("stored ") + st["key"]["fingerprint"]
+                                      if st["key"]["stored"] else YELLOW("not set")))
+            print(f"    tags: {', '.join(st['tags'])}")
+            for m in st["members"]:
+                print(f"    {m['name']:<14} {m['host']:<16} {m['mesh_ip'] or '-':<16} {m['state']}")
+            print()
+            return 0
+        if args.mesh_cmd == "key":
+            # Never from argv: read it from stdin, or a hidden prompt.
+            if sys.stdin.isatty():
+                import getpass
+                key = getpass.getpass("  Tailscale auth key: ")
+            else:
+                key = sys.stdin.readline()
+            print(GREEN(f"\n  stored, fingerprint {mesh.set_auth_key(key)}\n"))
+            return 0
+        store = _store_or_fail() if args.yes else None
+        save = (lambda f: store.mutate(f)) if store else (lambda f: None)
+        p = mesh.plan(cluster, {"tags": args.tag or None,
+                                "restart_ok": args.restart_ok}, save)
+        print(BOLD("\n  Build the private network"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(p.steps, 1):
+            print(f"  {i}. {st.name} - {st.description}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        mesh.execute(cluster, p, log=lambda m: print(DIM(f"    {m}")))
+        print(GREEN("\n  The servers talk over the private network.\n"))
+        return 0
+    except mesh.MeshError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
 def cmd_credentials(args) -> int:
     from . import credentials as creds
     cluster = cfg.load(args.config)
@@ -927,6 +970,17 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "counts":
             c.add_argument("--yes", action="store_true")
     s.set_defaults(func=cmd_copy)
+
+    s = sub.add_parser("mesh", help="a private Tailscale network between the servers")
+    msub = s.add_subparsers(dest="mesh_cmd", required=True)
+    msub.add_parser("status", help="the auth key and each server's mesh address")
+    msub.add_parser("key", help="store the auth key (read from stdin, never argv)")
+    c = msub.add_parser("up", help="join every server and move the cluster onto the mesh")
+    c.add_argument("--tag", action="append", help="tailnet tag (default tag:ha-control)")
+    c.add_argument("--restart-ok", action="store_true",
+                   help="allow one PostgreSQL restart per server")
+    c.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_mesh)
 
     s = sub.add_parser("credentials", help="database credentials: fingerprints "
                        "and rotation")

@@ -722,6 +722,51 @@ Verified against real PostgreSQL 16: a copy of one database out of two,
 live inserts arriving, matching row counts per table, a resync, and a
 remove that left no slot behind.
 
+## A private network between the servers (Tailscale)
+
+Use this when the servers have no private network to reach each other
+on (different providers, different regions). The Network page, or
+`ha-control mesh`, joins every server to your tailnet and moves the
+server-to-server traffic onto it: streaming replication, pg_rewind,
+read copies and PgDog. The control plane keeps reaching the servers on
+their own addresses, over SSH and TLS as before, so it does not have to
+join the tailnet.
+
+1. In the Tailscale admin console, make a **reusable, pre-approved auth
+   key** for a tag that only these servers carry (`tag:ha-control` by
+   default). Your tailnet policy should let that tag reach itself on the
+   PostgreSQL ports.
+2. Store it on the Network page (or `ha-control mesh key`, which reads it
+   from stdin). It is written 0600 on the app host, and only its
+   fingerprint is shown from then on.
+3. Preview, tick "restart is OK", type `mesh`, and build it.
+
+What runs, per server:
+
+- **install:** Tailscale is installed from its apt repository after the
+  signing key is checked against a pinned fingerprint. Override it with
+  `HA_CONTROL_TAILSCALE_FINGERPRINT` if Tailscale rotates its key.
+  There is no `curl | sh`.
+- **join:** `tailscale up` with the key read from a file in a 0700
+  directory under /run. The key arrives on stdin, so it never appears on
+  a command line, and it is deleted on exit. The server joins with
+  Tailscale SSH, DNS and routes off, and gets its 100.x address
+  recorded.
+- **move:** the certificate is reissued to name the mesh address, so
+  verify-full keeps working. PostgreSQL listens on the mesh address as
+  well, and pg_hba admits each server's mesh /32 as well as its own
+  address, still hostssl with scram-sha-256. This takes one restart per
+  server: replicas go first and the primary last.
+- **then:** the passfiles learn the mesh addresses, replicas are
+  repointed with a reload, read copies' subscriptions are re-pointed,
+  and PgDog's config is re-rendered if its server is on the mesh.
+- **verify:** every replica must be streaming from its mesh address.
+
+Running it again is safe. A server that is already on the tailnet is
+left alone, and servers that have already moved are not restarted. A
+replica added later clones over the primary's own address; Re-apply
+puts it on the mesh.
+
 ## Credentials
 
 The Credentials page (and `ha-control credentials`) lists every login
@@ -1060,6 +1105,7 @@ ha-control sync-check [--wait s] [--json]
 ha-control copy list|add|counts|resync|remove   # read copies of chosen databases
 ha-control credentials list     # every database credential, by fingerprint
 ha-control credentials rotate <role> [--yes]    # new password, rolled out everywhere
+ha-control mesh status|key|up   # a private Tailscale network between the servers
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration

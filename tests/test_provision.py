@@ -106,7 +106,7 @@ def test_a_replica_is_cloned_not_initialised(env):
 
 def test_the_replication_conninfo_never_holds_a_password():
     primary = _cluster().primary_node
-    ci = pv.replication_conninfo(primary, "db-2")
+    ci = pv.replication_conninfo(primary, _cluster().node("db-2"))
     assert "password" not in ci
     assert "sslmode=verify-full" in ci and "user=replicator" in ci
     assert f"passfile={pv.REPL_PASSFILE}" in ci

@@ -153,3 +153,27 @@ def cidr(value: str) -> str:
         raise ValidationError(f"{value} matches every address; name the "
                               "networks instead")
     return str(net)
+
+
+MESH_NETS = (ipaddress.ip_network("100.64.0.0/10"),
+             ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def mesh_ip(value: str) -> str:
+    """An address Tailscale hands out: 100.64.0.0/10 or its IPv6 range."""
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        raise ValidationError(f"{value!r} is not an IP address") from None
+    if not any(ip in net for net in MESH_NETS if net.version == ip.version):
+        raise ValidationError(f"{value} is not a Tailscale address "
+                              "(100.64.0.0/10 or fd7a:115c:a1e0::/48)")
+    return str(ip)
+
+
+def tailscale_tag(value: str) -> str:
+    v = str(value or "").strip()
+    if not re.fullmatch(r"tag:[a-z0-9][a-z0-9-]{0,62}", v):
+        raise ValidationError(f"{value!r} is not a Tailscale tag (tag:name, "
+                              "lower-case letters, digits and dashes)")
+    return v

@@ -94,10 +94,21 @@ primary without ever producing two of them.
 10. **Durable audit and backups.** Audit log in the encrypted store so
    it survives restarts; pgBackRest integration with a restore test.
 
+## Since the December 2026 audit
+
+- Credentials page: every login by fingerprint, one-step rotation of
+  the control-plane roles, app logins for PgDog. Done.
+- Private network: Tailscale between the servers, with server-to-server
+  traffic moved onto it and pg_hba/certificates following. Done.
+- Still open: remove a node cleanly, synchronous replication as an
+  option, monitoring rules for read copies.
+
 ## Security rules that every PR keeps
 
 - No plaintext secret in a file in the repo, a log line, a URL, an
-  argv, or a response to the browser.
+  argv, or a response to the browser. The one exception is a newly
+  generated app-login password, which goes once, in the response to the
+  request that made it, to the operator who asked for it (no-store).
 - TLS on every connection the tool makes or configures; certificate
   verification on by default for anything new.
 - `scram-sha-256` only; no `trust`, no `md5`.

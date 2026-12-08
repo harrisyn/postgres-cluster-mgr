@@ -166,7 +166,7 @@ def repoint_script(cluster: Cluster, replica: Node, primary: Node) -> tuple[str,
             "primary's certificate. Run the setup (or 'ha-control tls init-ca' "
             "and provision the nodes) before switching")
     settings = {
-        "primary_conninfo": pv.replication_conninfo(primary, replica.name),
+        "primary_conninfo": pv.replication_conninfo(primary, replica),
         "primary_slot_name": v.slot_name(replica.name),
     }
     edit, block = _auto_conf_edit(settings)
@@ -214,11 +214,11 @@ class RejoinPlan:
 
 
 def _rewind_script(cluster: Cluster, primary: Node, node: Node) -> tuple[str, str]:
-    source = (pv.replication_conninfo(primary, node.name)
+    source = (pv.replication_conninfo(primary, node)
               .replace(f" application_name={v.node_name(node.name)}", "")
               + " dbname=postgres")
     settings = {
-        "primary_conninfo": pv.replication_conninfo(primary, node.name),
+        "primary_conninfo": pv.replication_conninfo(primary, node),
         "primary_slot_name": v.slot_name(node.name),
         # pg_rewind copies the new primary's auto.conf; the read-only
         # flag the switch set on the old primary goes with it, and this
@@ -380,7 +380,7 @@ def plan_rejoin(cluster: Cluster, name: str, method: str = "rewind") -> RejoinPl
         def clone():
             body = pv._repl_passfile(cluster)
             return (pv._clone_script(version, node.port, slot,
-                                     pv.replication_conninfo(primary, node.name),
+                                     pv.replication_conninfo(primary, node),
                                      node.pg_cluster),
                     _b64(body) + "\n")
         plan.steps.append(pv.Step(
@@ -599,6 +599,11 @@ def plan_add(cluster: Cluster, data: dict) -> tuple[Cluster, Node, pv.Plan]:
         p.warnings.append(
             f"{node.name} is allowed to become the primary, but it shares the "
             "primary's server, so it cannot take over if that server is lost")
+    if (cluster.mesh or {}).get("moved"):
+        p.warnings.append(
+            f"the cluster uses the private network: {node.name} clones over "
+            f"the primary's own address, then run Network > Re-apply to put "
+            f"it on the mesh too")
     if trial.pooler is not None and trial.pooler.enabled:
         p.warnings.append("PgDog's configuration is re-applied afterwards, so "
                           "it starts sending reads to the new replica")

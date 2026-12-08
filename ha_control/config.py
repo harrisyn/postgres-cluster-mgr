@@ -69,6 +69,10 @@ class Node:
     # Two nodes can share a server as long as each has its own port and
     # its own cluster name - a same-server replica is one of these.
     pg_cluster: str = "main"
+    # The node's address on the private mesh (Tailscale), once it has
+    # joined. Server-to-server traffic - replication, pg_rewind, read
+    # copies, PgDog - uses it; the control plane keeps using `host`.
+    mesh_ip: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -87,6 +91,11 @@ class Node:
     @property
     def address(self) -> str:
         return f"{self.host}:{self.port}"
+
+    @property
+    def peer(self) -> str:
+        """The address other servers use to reach this one."""
+        return self.mesh_ip or self.host
 
     def dsn(self, database: str = "postgres") -> str:
         # libpq keyword/value DSN: no URL-encoding surprises.
@@ -134,6 +143,7 @@ class LogicalCopy:
     # The node its subscriptions point at. After a switch it is no
     # longer the primary, and the copy needs a resync.
     source: str | None = None
+    mesh_ip: str | None = None
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
     sslrootcert: str | None = field(default=None, repr=False, compare=False)
 
@@ -143,13 +153,18 @@ class LogicalCopy:
                     ssh_user=self.ssh_user, superuser="ha_monitor",
                     admin_user="ha_admin", databases=list(self.databases),
                     allowed_roles=[ROLE_REPLICA], pg_cluster=self.pg_cluster,
+                    mesh_ip=self.mesh_ip,
                     sslmode=self.sslmode, sslrootcert=self.sslrootcert)
+
+    @property
+    def peer(self) -> str:
+        return self.mesh_ip or self.host
 
     def view(self) -> dict:
         return {"name": self.name, "host": self.host, "port": self.port,
                 "databases": list(self.databases), "pg_cluster": self.pg_cluster,
                 "ssh_user": self.ssh_user, "version": self.version,
-                "source": self.source}
+                "source": self.source, "mesh_ip": self.mesh_ip}
 
     @classmethod
     def from_dict(cls, d: dict) -> "LogicalCopy":
@@ -159,7 +174,8 @@ class LogicalCopy:
                    pg_cluster=str(d.get("pg_cluster") or "main"),
                    ssh_user=str(d.get("ssh_user") or "root"),
                    version=int(d["version"]) if d.get("version") else None,
-                   source=str(d["source"]) if d.get("source") else None)
+                   source=str(d["source"]) if d.get("source") else None,
+                   mesh_ip=str(d["mesh_ip"]) if d.get("mesh_ip") else None)
 
 
 @dataclass
@@ -210,6 +226,10 @@ class Cluster:
     app_cidrs: list[str] = field(default_factory=list)
     # Read copies of chosen databases (logical replication).
     logical: list[LogicalCopy] = field(default_factory=list)
+    # The private mesh (Tailscale): {"tags": [...], "moved": [names]}.
+    # "moved" lists the servers whose PostgreSQL already listens on, and
+    # is certified for, its mesh address.
+    mesh: dict = field(default_factory=dict)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -291,6 +311,11 @@ class Cluster:
                 clusters[(n.host, n.pg_cluster)] = n.name
 
         names = {n.name for n in self.nodes}
+        try:
+            for tag in (self.mesh or {}).get("tags") or []:
+                v.tailscale_tag(tag)
+        except v.ValidationError as exc:
+            raise ConfigError(f"mesh: {exc}") from None
         for lc in self.logical:
             try:
                 v.node_name(lc.name)
@@ -298,6 +323,8 @@ class Cluster:
                 v.port(lc.port)
                 v.pg_cluster(lc.pg_cluster)
                 v.unix_user(lc.ssh_user)
+                if lc.mesh_ip:
+                    v.mesh_ip(lc.mesh_ip)
                 if not lc.databases:
                     raise v.ValidationError("name at least one database to copy")
                 for db in lc.databases:
@@ -374,6 +401,8 @@ def _check_node_fields(n: "Node") -> None:
         v.host(n.host)
         if n.public_host:
             v.host(n.public_host)
+        if n.mesh_ip:
+            v.mesh_ip(n.mesh_ip)
         v.port(n.port)
         v.unix_user(n.ssh_user)
         if n.ssh_key:
@@ -427,6 +456,7 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         process_name=d.get("process_name", "postgres"),
         admin_user=d.get("admin_user"),
         pg_cluster=str(d.get("pg_cluster") or "main"),
+        mesh_ip=d.get("mesh_ip"),
     )
 
 
@@ -509,6 +539,11 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     cluster.control_cidrs = [str(c) for c in net.get("control_cidrs") or []]
     cluster.app_cidrs = [str(c) for c in net.get("app_cidrs") or []]
     cluster.logical = [LogicalCopy.from_dict(d) for d in raw.get("logical") or []]
+    mesh = raw.get("mesh") or {}
+    if not isinstance(mesh, dict):
+        raise ConfigError(f"{p}: 'mesh' has to be a mapping")
+    cluster.mesh = {"tags": [str(x) for x in mesh.get("tags") or []],
+                    "moved": [str(x) for x in mesh.get("moved") or []]}
     return _apply_env(cluster)
 
 
@@ -567,7 +602,7 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user"):
+                  "admin_user", "mesh_ip"):
             v = getattr(n, k)
             if v:
                 entry[k] = v
@@ -585,6 +620,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
                           "app_cidrs": list(cluster.app_cidrs)}
     if cluster.logical:
         doc["logical"] = [lc.view() for lc in cluster.logical]
+    if cluster.mesh:
+        doc["mesh"] = dict(cluster.mesh)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

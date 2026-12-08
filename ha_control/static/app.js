@@ -21,6 +21,7 @@ const state = {
   job: null,
   poll: null,
   creds: { data: null, rotate: null, remove: null, shown: null, rekey: null },
+  mesh: { data: null, plan: null, payload: null },
 };
 
 /* ----------------------------------------------------------- utilities -- */
@@ -156,6 +157,7 @@ const PAGES = {
   copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
   setup: ['Manage', 'Setup'],
+  network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
   activity: ['Manage', 'Activity'],
 };
@@ -676,7 +678,7 @@ function renderJob(kind, job) {
   return `
     <div class="plan">
       <div class="plan__head">
-        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', rotate: 'Rotating', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
+        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', rotate: 'Rotating', mesh: 'Building the private network', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
         ${stateChip}
       </div>
       <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
@@ -708,6 +710,7 @@ function renderPanelFor(kind) {
   else if (kind === 'rejoin') renderRejoinPanel(state.status);
   else if (kind === 'bootstrap') loadCredentials();
   else if (kind === 'rotate') renderDbRoles();
+  else if (kind === 'mesh') loadMesh();
   else if (String(kind).startsWith('read-copy')) { renderCopies(); renderCopyAdd(); }
 }
 
@@ -1234,6 +1237,76 @@ async function sharedKeyAction(action) {
   }
 }
 
+/* ------------------------------------------------------ private network -- */
+
+async function loadMesh() {
+  try { state.mesh.data = await api('/api/mesh'); } catch (err) {
+    const b = $('#mesh-body'); if (b) b.innerHTML = `<p class="hint">${esc(err.message)}</p>`; return;
+  }
+  renderMesh();
+}
+
+function renderMesh() {
+  const body = $('#mesh-body');
+  const d = state.mesh.data;
+  if (!body) return;
+  if (state.job && state.job.action === 'mesh') { body.innerHTML = renderJob('mesh', state.job); return; }
+  if (!d) { body.innerHTML = '<div class="skeleton" style="height:120px"></div>'; return; }
+  const chip = (s) => s === 'on the mesh' ? 'chip--ok' : (s === 'not joined' ? '' : 'chip--warn');
+  const rows = d.members.map((m) => `
+    <div class="noderow">
+      <span class="noderow__name">${esc(m.name)}</span>
+      <span class="noderow__addr">${esc(m.host)}${m.mesh_ip ? ` · <b>${esc(m.mesh_ip)}</b>` : ''}</span>
+      <span class="noderow__meta">${m.kind === 'copy' ? 'read copy' : 'node'}</span>
+      <span class="chip ${chip(m.state)}"><i class="chip__dot"></i>${esc(m.state)}</span>
+    </div>`).join('');
+  const plan = state.mesh.plan;
+  const planBox = plan ? `
+    <div class="plan" style="margin-top:15px">
+      <div class="plan__head"><span class="plan__title">Preview</span><span class="chip chip--info"><i class="chip__dot"></i>dry run</span></div>
+      <ol class="plan__steps">${stepList(plan.steps)}</ol>
+      ${(plan.warnings || []).length ? `<div class="plan__warn">${plan.warnings.map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('')}</div>` : ''}
+    </div>
+    <div class="confirm">
+      <label class="confirm__label" for="mesh-confirm">Type <b>mesh</b> to confirm</label>
+      <div class="confirm__row">
+        <input class="field__input" id="mesh-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="mesh">
+        <button class="btn btn--danger" id="btn-mesh-run" disabled>Build the network</button>
+        <button class="btn btn--ghost btn--sm" data-mesh-cancel="1">Cancel</button>
+      </div>
+    </div>` : '';
+  body.innerHTML = `
+    <p class="hint" style="margin:0 0 15px">Each server joins your tailnet with a tagged auth key and gets a private 100.x address.
+      Replication, read copies and PgDog then use it. The control plane keeps reaching the servers on their own
+      addresses, so it does not need to be on the tailnet. Skip this if the servers already share a private network.</p>
+    <div class="kvrow">
+      <div><span class="kv__k">Auth key</span>${d.key.stored
+        ? `<span class="kv__v is-ok">stored</span> <code class="fp">${esc(d.key.fingerprint)}</code>`
+        : '<span class="kv__v is-warn">not set</span>'}</div>
+      <div><span class="kv__k">Tags</span><span class="kv__v">${esc(d.tags.join(', '))}</span></div>
+    </div>
+    ${state.readOnly ? '' : `
+    <div class="formgrid formgrid--inline">
+      <label class="field"><span class="field__label">${d.key.stored ? 'Replace the auth key' : 'Auth key'}</span>
+        <input class="field__input" id="mesh-key" type="password" autocomplete="off" spellcheck="false" placeholder="tskey-auth-…"></label>
+      <div class="actions" style="align-self:end;margin:0">
+        <button class="btn btn--secondary btn--sm" id="btn-mesh-key">Store key</button>
+        ${d.key.stored ? '<button class="btn btn--ghost btn--sm" id="btn-mesh-key-remove">Forget key</button>' : ''}
+      </div>
+    </div>
+    <p class="hint">Make a reusable, pre-approved auth key for a tag only these servers carry (Tailscale admin console,
+      Settings, Keys). It is stored on the app host and only its fingerprint is shown.</p>`}
+    <div class="noderows noderows--creds" style="margin-top:15px">${rows || '<p class="hint" style="margin:0">No servers yet.</p>'}</div>
+    ${state.readOnly || plan ? '' : `
+    <div class="formgrid formgrid--inline" style="margin-top:15px">
+      <label class="field"><span class="field__label">Tags</span>
+        <input class="field__input" id="mesh-tags" type="text" value="${esc(d.tags.join(','))}" spellcheck="false"></label>
+      <label class="check" style="align-self:end;padding-bottom:9px"><input type="checkbox" id="mesh-restart"> Restarting PostgreSQL once per server is OK</label>
+      <div class="actions" style="align-self:end;margin:0"><button class="btn btn--primary btn--sm" id="btn-mesh-preview">${d.complete ? 'Re-apply' : 'Preview'}</button></div>
+    </div>`}
+    ${planBox}`;
+}
+
 /* ------------------------------------------------- database credentials -- */
 
 async function loadDbCreds() {
@@ -1377,6 +1450,7 @@ async function appLogin(payload, btn) {
 
 async function loadCredentials() {
   loadDbCreds();
+  loadMesh();
   try {
     const state = await api('/api/credentials');
     state.credentials = state;
@@ -2328,6 +2402,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-copy-create');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
     }
+    if (id === 'mesh-confirm') {
+      const btn = $('#btn-mesh-run');
+      if (btn) btn.disabled = ev.target.value.trim() !== 'mesh';
+    }
     if (id === 'rotate-confirm') {
       const btn = $('#btn-rotate-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.creds.rotate ? state.creds.rotate.role : '');
@@ -2356,6 +2434,49 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
     if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('#btn-mesh-key')) {
+      const key = (($('#mesh-key') || {}).value || '').trim();
+      if (!key) { toast('paste the auth key', 'warn'); return; }
+      api('/api/mesh/key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) })
+        .then(() => { toast('the auth key is stored', 'ok'); loadMesh(); loadActivity(); })
+        .catch((err) => toast(err.message, 'bad'));
+      return;
+    }
+    if (sb('#btn-mesh-key-remove')) {
+      api('/api/mesh/key/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(() => { toast('the auth key is forgotten', 'ok'); loadMesh(); })
+        .catch((err) => toast(err.message, 'bad'));
+      return;
+    }
+    if (sb('#btn-mesh-preview')) {
+      const payload = { tags: (($('#mesh-tags') || {}).value || ''), restart_ok: !!(($('#mesh-restart') || {}).checked) };
+      const b = sb('#btn-mesh-preview'); busy(b, true);
+      api('/api/mesh/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then((p) => { state.mesh.plan = p; state.mesh.payload = payload; renderMesh(); })
+        .catch((err) => { toast(err.message, 'bad'); busy(b, false); });
+      return;
+    }
+    if (sb('[data-mesh-cancel]')) { state.mesh.plan = null; renderMesh(); return; }
+    if (sb('#btn-mesh-run') && state.mesh.plan) {
+      const payload = { ...state.mesh.payload, confirm: (($('#mesh-confirm') || {}).value || '').trim() };
+      state.mesh.plan = null;
+      api('/api/mesh/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then((job) => {
+          state.job = job; renderMesh();
+          if (state.poll) clearInterval(state.poll);
+          state.poll = setInterval(async () => {
+            try { state.job = await api(`/api/jobs/${job.id}`); } catch (_) { clearInterval(state.poll); return; }
+            renderMesh();
+            if (state.job.state !== 'running') {
+              clearInterval(state.poll); state.poll = null;
+              toast(state.job.state === 'ok' ? 'the servers talk over the private network' : (state.job.error || 'it stopped'), state.job.state === 'ok' ? 'ok' : 'bad');
+              loadActivity();
+            }
+          }, 1500);
+        })
+        .catch((err) => { toast(err.message, 'bad'); renderMesh(); });
+      return;
+    }
     if (sb('[data-rotate]')) {
       const b = sb('[data-rotate]'); const role = b.getAttribute('data-rotate');
       busy(b, true);

@@ -43,6 +43,7 @@ from . import replicas
 from . import replication
 from . import logical as logical_mod
 from . import credentials as creds_mod
+from . import mesh as mesh_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -125,6 +126,7 @@ def node_view(node) -> dict:
         "host": node.host,
         "port": node.port,
         "public_host": node.public_host,
+        "mesh_ip": node.mesh_ip,
         "ssh_user": node.ssh_user,
         "ssh_key": node.ssh_key,
         "superuser": node.superuser,
@@ -233,6 +235,7 @@ def snapshot() -> dict:
             "host": node.host,
             "port": node.port,
             "public_host": node.public_host,
+            "mesh_ip": node.mesh_ip,
             "reachable": ns.reachable,
             "in_recovery": ns.in_recovery,
             "role": "primary" if ns.writable else (
@@ -916,6 +919,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/credentials/inventory":
             self._api_cred_inventory()
             return
+        if path == "/api/mesh":
+            self._api_mesh()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -966,6 +972,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/logical/remove":
                 self._api_logical_change("remove")
                 return
+            if path == "/api/mesh/key":
+                self._api_mesh_key()
+                return
+            if path == "/api/mesh/key/remove":
+                self._api_mesh_key_remove()
+                return
+            if path == "/api/mesh/plan":
+                self._api_mesh_plan()
+                return
+            if path == "/api/mesh/run":
+                self._api_mesh_run()
+                return
             if path == "/api/credentials/rotate/plan":
                 self._api_cred_rotate_plan()
                 return
@@ -1013,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
                 replication.ReplicationError, logical_mod.LogicalError,
-                creds_mod.CredentialError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
+                creds_mod.CredentialError, mesh_mod.MeshError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1968,6 +1986,78 @@ class Handler(BaseHTTPRequestHandler):
             return result
 
         job = self.server.jobs.submit("rejoin", plan.node, run)
+        self._json(202, job.view())
+
+    # -- the private network (Tailscale) ---------------------------------
+
+    def _api_mesh(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._json(200, mesh_mod.state(cfg.load()))
+
+    def _api_mesh_key(self) -> None:
+        """Store the auth key. Write-only: only its fingerprint comes back."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        fp = mesh_mod.set_auth_key(str(data.get("key") or ""))
+        self.server.activity.add(sess.username or "operator", "mesh key -> stored",
+                                 "ok", f"fingerprint {fp}")
+        self._json(200, {"stored": True, "fingerprint": fp})
+
+    def _api_mesh_key_remove(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        removed = mesh_mod.clear_auth_key()
+        self.server.activity.add(sess.username or "operator", "mesh key -> removed",
+                                 "ok", "servers already joined stay joined")
+        self._json(200, {"removed": removed})
+
+    def _mesh_plan(self, data: dict):
+        return mesh_mod.plan(cfg.load(), data, lambda f: None)
+
+    def _api_mesh_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        p = self._mesh_plan(data)
+        self._json(200, {"steps": [st.view() for st in p.steps],
+                         "warnings": p.warnings, "confirm": "mesh"})
+
+    def _api_mesh_run(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        cluster = cfg.load()
+
+        def save(fn):
+            store_mod.get_store().mutate(fn)
+        p = mesh_mod.plan(cluster, data, save)
+        if str(data.get("confirm") or "").strip() != "mesh":
+            self._error(400, "type mesh to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append("building the private network")
+            try:
+                out = mesh_mod.execute(cluster, p,
+                                       log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, "mesh -> cluster", "failed", str(exc))
+                raise
+            self.server.activity.add(actor, "mesh -> cluster", "ok",
+                                     "servers talk over the private network")
+            return out
+
+        job = self.server.jobs.submit("mesh", "network", run)
         self._json(202, job.view())
 
     # -- database credentials --------------------------------------------

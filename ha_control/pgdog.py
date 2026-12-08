@@ -178,6 +178,7 @@ def render_pgdog_toml(cluster: Cluster, admin_password: str,
         f"user = {_toml_str(v.pg_ident(pooler.admin_user, 'pooler admin_user'))}",
         f"password = {_toml_str(admin_password)}",
     ]
+    mesh = pooler_on_mesh(cluster)
     for db in _databases(cluster):
         for n in cluster.nodes:
             if db not in n.databases:
@@ -186,7 +187,7 @@ def render_pgdog_toml(cluster: Cluster, admin_password: str,
                 "",
                 "[[databases]]",
                 f"name = {_toml_str(db)}",
-                f"host = {_toml_str(n.host)}",
+                f"host = {_toml_str(n.peer if mesh else n.host)}",
                 f"port = {n.port}",
                 f"database_name = {_toml_str(db)}",
                 '# PgDog asks each server whether it is in recovery, so it',
@@ -240,6 +241,23 @@ WantedBy=multi-user.target
 # ---------------------------------------------------------------------------
 # Deploying
 # ---------------------------------------------------------------------------
+
+def pooler_node(cluster: Cluster):
+    """The node that shares the pooler's server, if there is one."""
+    if cluster.pooler is None:
+        return None
+    for n in cluster.nodes:
+        if cluster.pooler.host in (n.host, n.public_host):
+            return n
+    return None
+
+
+def pooler_on_mesh(cluster: Cluster) -> bool:
+    """PgDog reaches the databases by mesh address when its server has
+    joined the mesh."""
+    n = pooler_node(cluster)
+    return bool(n is not None and n.mesh_ip)
+
 
 def _ssh_target(cluster: Cluster) -> tuple[str, str, str | None]:
     """How to reach the pooler host: the SSH user and key of the node
@@ -348,7 +366,8 @@ def verify(cluster: Cluster) -> str:
     pooler = _pooler(cluster)
     r = t.query(pooler.dsn(), "SHOW SERVERS")
     hosts = {row.get("host") for row in r.dicts()}
-    expected = {n.host for n in cluster.nodes if n.databases}
+    mesh = pooler_on_mesh(cluster)
+    expected = {n.peer if mesh else n.host for n in cluster.nodes if n.databases}
     missing = expected - hosts
     if r.rows and missing:
         raise PgDogError(f"PgDog has no server connection to {sorted(missing)} yet")
