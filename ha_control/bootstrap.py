@@ -8,15 +8,19 @@ key and nothing else.
 
 The rules this module exists to keep:
 
-- **The initial credential is used once.** It is never written to
-  disk, never logged, never sent back to the browser, and never used
-  for an ordinary connection.
+- **The initial credential is used once.** It is never logged, never
+  sent back to the browser, and never used for an ordinary
+  connection. A password is never written to disk. A bootstrap *key*
+  is - ssh can only read a key from a file - so it goes into a
+  temporary file with 0600 permissions, is used for the one
+  connection, and is deleted straight afterwards.
 - **Success has to be proven.** A first connection that works is not
   enough: the app reconnects with the shared key and only reports
   success when that works.
-- **A failure leaves the node as it was.** The `authorized_keys` file
-  is backed up before it is touched and restored if the verification
-  fails.
+- **A failure says what state the node is in.** The `authorized_keys`
+  file is backed up before it is touched, and it is restored when
+  anything fails after that. If the restore itself fails, the error
+  says that the node may have been changed.
 
 The shared key is the same for every node, so the operator only ever
 has to bootstrap each node once.
@@ -33,7 +37,11 @@ MAX_LOG_LINES = 60
 
 
 class BootstrapError(RuntimeError):
-    """The node could not be onboarded. The node is untouched."""
+    """The node could not be onboarded.
+
+    The message says what state the node is in: untouched, put back,
+    or - when the rollback itself failed - possibly changed.
+    """
 
 
 def _install_script(public_key: str) -> str:
@@ -78,7 +86,9 @@ def bootstrap_node(
 
     `password` and `bootstrap_key` are the initial credential for this
     node's *first* connection. They are used for one connection and
-    then forgotten: they are never written to disk and never returned.
+    then forgotten, and never returned. A password is never written to
+    disk; a key goes into a temporary 0600 file that is deleted
+    straight afterwards.
     """
     store = store or sshkeys.get_store()
 
@@ -132,6 +142,33 @@ def bootstrap_node(
             message = message.replace(value, "***")
         return message
 
+    def rollback() -> bool:
+        """Put the node's `authorized_keys` back the way it was.
+
+        Returns True when the node was put back, and False when the
+        rollback itself failed - the caller then has to say that the
+        node may have been changed, rather than claim it was not.
+        """
+        try:
+            t.ssh_exec(
+                node.host,
+                _rollback_script(),
+                user=node.ssh_user,
+                key=connect_key,
+                timeout=60,
+                check=False,
+                password=value if kind == "password" else None,
+            )
+            return True
+        except t.SSHError:
+            return False
+
+    def state_sentence(restored: bool) -> str:
+        if restored:
+            return "The node has been put back the way it was."
+        return ("The node may have been changed - check its "
+                "authorized_keys.")
+
     try:
         # 1. the first connection, with the initial credential -------
         try:
@@ -175,9 +212,12 @@ def bootstrap_node(
         except t.SSHError as exc:
             detail = scrub(str(exc))
             exc.args = (detail,)
+            # The file may have been touched before the command failed,
+            # so the node is put back before the error is raised.
+            restored = rollback()
             raise BootstrapError(
                 f"the shared key could not be installed on {node.name}: "
-                f"{detail}. The node has not been changed."
+                f"{detail}. {state_sentence(restored)}"
             ) from exc
         steps.append(f"installed the shared public key on {node.name}")
 
@@ -199,25 +239,14 @@ def bootstrap_node(
             failure = None
         if res is None or not res.ok:
             # Put the node back the way it was.
-            try:
-                t.ssh_exec(
-                    node.host,
-                    _rollback_script(),
-                    user=node.ssh_user,
-                    key=connect_key,
-                    timeout=60,
-                    check=False,
-                    password=value if kind == "password" else None,
-                )
-            except t.SSHError:
-                pass
+            restored = rollback()
             detail = failure or (
                 scrub((res.stderr or res.stdout or "").strip()[:200])
                 if res is not None else "the connection failed"
             )
             raise BootstrapError(
                 f"the shared key did not work on {node.name} ({detail}). "
-                "The node has been put back the way it was."
+                f"{state_sentence(restored)}"
             )
         steps.append(f"reconnected to {node.name} with the shared key")
 

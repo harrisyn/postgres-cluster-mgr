@@ -44,6 +44,13 @@ services:
       HA_CONTROL_UI_SESSION_TTL: "${HA_CONTROL_UI_SESSION_TTL:-3600}"
       HA_CONTROL_UI_MAX_ATTEMPTS: "${HA_CONTROL_UI_MAX_ATTEMPTS:-5}"
       HA_CONTROL_UI_LOCKOUT_SECONDS: "${HA_CONTROL_UI_LOCKOUT_SECONDS:-900}"
+      # Read-only mode: the cluster can be looked at, but nothing can
+      # be changed - not the topology, not the shared key, not a
+      # bootstrap.
+      HA_CONTROL_UI_READ_ONLY: "${HA_CONTROL_UI_READ_ONLY:-}"
+      # Force the Secure flag on the session cookie on or off. Empty
+      # means "follow the proxy's X-Forwarded-Proto".
+      HA_CONTROL_UI_SECURE_COOKIE: "${HA_CONTROL_UI_SECURE_COOKIE:-}"
       # Traefik is in front of the app, so the forwarding headers are
       # the ones to believe.
       HA_CONTROL_TRUST_PROXY: "1"
@@ -57,6 +64,19 @@ services:
       HA_CONTROL_SSH_INITIAL_EPHEMERAL: "${HA_CONTROL_SSH_INITIAL_EPHEMERAL:-1}"
       # How long the per-server status is cached, in seconds.
       HA_CONTROL_SERVER_TTL: "${HA_CONTROL_SERVER_TTL:-30}"
+      # The deadline for the whole per-server status. A node that does
+      # not answer in time is reported as timed out, and the rest of
+      # the cluster is still shown.
+      HA_CONTROL_SERVER_TIMEOUT: "${HA_CONTROL_SERVER_TIMEOUT:-45}"
+      # Where the host keys are recorded. It has to be somewhere the
+      # app can write: the compose mounts /root/.ssh read-only, so ssh
+      # cannot keep its own file there.
+      HA_CONTROL_KNOWN_HOSTS: "${HA_CONTROL_KNOWN_HOSTS:-/etc/ha-control/secrets/known_hosts}"
+      # An initial credential, from the environment, for a node's first
+      # connection. A per-node variable wins:
+      # HA_CONTROL_INITIAL_CREDENTIAL_PRIMARY_1. A mounted secret file
+      # in the secrets volume is the better place for it.
+      HA_CONTROL_INITIAL_CREDENTIAL: "${HA_CONTROL_INITIAL_CREDENTIAL:-}"
       # How long the status snapshot and the fencing probe are cached.
       HA_CONTROL_STATUS_TTL: "${HA_CONTROL_STATUS_TTL:-5}"
       HA_CONTROL_SSH_PROBE_TTL: "${HA_CONTROL_SSH_PROBE_TTL:-60}"

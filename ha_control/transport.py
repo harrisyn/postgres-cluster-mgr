@@ -19,8 +19,14 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import secrets as _secrets
+
+# Where the host keys are recorded. It has to be somewhere the app can
+# write: the compose mounts /root/.ssh read-only, so ssh cannot keep
+# its own file there.
+DEFAULT_KNOWN_HOSTS = "/etc/ha-control/secrets/known_hosts"
 
 # Point libpq at the .pgpass file before any connection is made, so
 # passwords never appear on a command line.
@@ -139,6 +145,37 @@ class SSHResult:
         return self.stdout.strip()
 
 
+def known_hosts_path() -> str | None:
+    """A writable file for the host keys, or None.
+
+    The compose mounts `/root/.ssh` **read-only**, so ssh cannot write
+    `~/.ssh/known_hosts`: with `StrictHostKeyChecking=accept-new` the
+    host key is accepted for that one connection and then forgotten,
+    and nothing notices when it changes later - the initial password
+    would go to a host nobody has checked.
+
+    The file lives in the credential store instead, which is a volume
+    the app owns. `accept-new` then records the key on the first
+    connection and refuses the host afterwards if the key changes.
+    """
+    raw = os.environ.get("HA_CONTROL_KNOWN_HOSTS", "").strip()
+    path = Path(raw) if raw else Path(DEFAULT_KNOWN_HOSTS)
+    try:
+        if path.parent.is_dir() and os.access(path.parent, os.W_OK):
+            return str(path)
+    except OSError:
+        pass
+    return None
+
+
+def _host_key_options() -> list[str]:
+    """The options that make the host keys writable and recorded."""
+    path = known_hosts_path()
+    if not path:
+        return []
+    return ["-o", f"UserKnownHostsFile={path}"]
+
+
 def ssh_exec(
     host: str,
     command: str,
@@ -166,7 +203,8 @@ def ssh_exec(
     A `password` is only for a node's *first* connection, during the
     key bootstrap. It is handed to `sshpass` through the environment
     (`SSHPASS`), never on the command line and never written down, so
-    it cannot show up in `ps` or in a log line.
+    it cannot show up in `ps` or in a log line. It *is* visible in
+    `/proc/<pid>/environ` to root while the connection is open.
     """
     cmd = ["ssh"]
     if password:
@@ -185,6 +223,7 @@ def ssh_exec(
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=10",
                 "-o", "LogLevel=ERROR"]
+    cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
     # One argument, so the remote shell sees exactly this. It must not
@@ -231,6 +270,7 @@ def scp_to(local: str, remote: str, host: str, user: str = "root",
            key: str | None = None, timeout: int = 60) -> None:
     cmd = ["scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
            "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
+    cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
     cmd += [local, f"{user}@{host}:{remote}"]

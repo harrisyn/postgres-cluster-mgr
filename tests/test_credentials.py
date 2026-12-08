@@ -476,6 +476,58 @@ def test_a_failed_verification_puts_the_node_back(store, monkeypatch):
     assert store.resolve_key(node) == "/root/.ssh/id_rsa"
 
 
+def test_a_failed_install_puts_the_node_back(store, monkeypatch):
+    """The install can fail after the key was appended.
+
+    The file may have been touched when the command died, so the node
+    is put back - and the error says what state it is in.
+    """
+    node = make_node()
+    ssh = FakeSSH(shared_key_path=str(store.shared_key_path))
+
+    def boom(host, command, user="root", key=None, timeout=60, check=True,
+             password=None):
+        if "grep -qxF" in command:
+            ssh.installs.append(command)
+            raise t.SSHError("the connection was lost")
+        return ssh(host, command, user=user, key=key, timeout=timeout,
+                   check=check, password=password)
+
+    monkeypatch.setattr(t, "ssh_exec", boom)
+
+    with pytest.raises(bootstrap_mod.BootstrapError) as exc:
+        bootstrap_mod.bootstrap_node(None, node, store,
+                                     password=INITIAL_PASSWORD)
+
+    assert "put back the way it was" in str(exc.value)
+    assert ssh.rollbacks
+    assert not store.is_onboarded("standby-1")
+
+
+def test_a_failed_rollback_says_the_node_may_have_changed(store, monkeypatch):
+    """When the rollback fails, the error must not claim the node is
+    untouched."""
+    node = make_node()
+    ssh = FakeSSH(shared_key_ok=False,
+                  shared_key_path=str(store.shared_key_path))
+
+    def boom(host, command, user="root", key=None, timeout=60, check=True,
+             password=None):
+        if "authorized_keys.ha-control.bak" in command and "rm -f" in command:
+            raise t.SSHError("the connection was lost")
+        return ssh(host, command, user=user, key=key, timeout=timeout,
+                   check=check, password=password)
+
+    monkeypatch.setattr(t, "ssh_exec", boom)
+
+    with pytest.raises(bootstrap_mod.BootstrapError) as exc:
+        bootstrap_mod.bootstrap_node(None, node, store,
+                                     password=INITIAL_PASSWORD)
+
+    assert "may have been changed" in str(exc.value)
+    assert "put back the way it was" not in str(exc.value)
+
+
 def test_the_bootstrap_needs_a_shared_key(store, monkeypatch):
     """Nothing is installed without a key to install."""
     empty = sshkeys.CredentialStore(store.dir.parent / "empty")
@@ -666,6 +718,66 @@ def test_the_redactor_covers_the_usual_shapes():
     assert r("nothing to see here") == "nothing to see here"
 
 
+PEM_BLOCK = (
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\n"
+    "c2VjcmV0LWtleS1tYXRlcmlhbC1ub3QtcmVhbGx5LXNlY3JldC1hdC1hbGw\n"
+    "-----END OPENSSH PRIVATE KEY-----"
+)
+
+
+def test_a_multi_line_private_key_is_redacted():
+    """A PEM block spans lines; a per-line redaction never catches it."""
+    out = serverstatus.redact_log(PEM_BLOCK)
+    assert "BEGIN" not in out
+    assert "b3BlbnNzaC1rZXktdjE" not in out
+    assert "c2VjcmV0LWtleS1tYXRlcmlhbC" not in out
+    assert "private key" in out
+
+
+def test_a_truncated_private_key_is_redacted():
+    """A block whose END is missing must not leak its body either."""
+    out = serverstatus.redact_log(
+        "LOG: something went wrong\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz")
+    assert "b3BlbnNzaC1rZXktdjE" not in out
+    assert "BEGIN" not in out
+
+
+def test_a_multi_line_private_key_never_reaches_the_console(monkeypatch):
+    """The log is redacted as a whole, before it is split into lines."""
+    class KeyLog(ServerSSH):
+        LOG = [
+            "2026-12-07 09:12:01 UTC [12] LOG:  database system is ready",
+            PEM_BLOCK,
+            "2026-12-07 09:13:01 UTC [12] LOG:  done",
+        ]
+
+    node = make_node()
+    monkeypatch.setattr(t, "ssh_exec", KeyLog())
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    status = serverstatus.server_status(node)
+    blob = json.dumps(status)
+
+    assert "b3BlbnNzaC1rZXktdjE" not in blob
+    assert "c2VjcmV0LWtleS1tYXRlcmlhbC" not in blob
+    assert "BEGIN OPENSSH" not in blob
+    # The rest of the log is still there.
+    assert "database system is ready" in blob
+
+
+def test_a_multi_line_private_key_is_scrubbed_from_an_error(monkeypatch):
+    """The job log keeps the traceback, so the scrubber has to catch it."""
+    from ha_control import api
+
+    out = api.redact("the connection failed:\n" + PEM_BLOCK)
+    assert "b3BlbnNzaC1rZXktdjE" not in out
+    assert "BEGIN OPENSSH" not in out
+
+
 # ---------------------------------------------------------------------------
 # The HTTP surface
 # ---------------------------------------------------------------------------
@@ -835,3 +947,249 @@ def test_the_server_endpoint_marks_an_unreachable_node(client, cluster_file,
     for part in ("disk", "memory", "postgres", "log"):
         assert bad[part]["available"] is False
         assert bad[part]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 4. The environment is a source for the initial credential
+# ---------------------------------------------------------------------------
+
+
+def test_the_initial_credential_can_come_from_the_environment(store,
+                                                              monkeypatch):
+    """The README promises it. The code has to read it."""
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL_STANDBY_1",
+                       INITIAL_PASSWORD)
+
+    assert store.read_initial_credential("standby-1") == ("password",
+                                                           INITIAL_PASSWORD)
+    # It is for that node only.
+    assert store.read_initial_credential("primary-1") is None
+
+
+def test_the_generic_environment_credential_is_for_any_node(store, monkeypatch):
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL", INITIAL_PASSWORD)
+    assert store.read_initial_credential("standby-1")[1] == INITIAL_PASSWORD
+    assert store.read_initial_credential("primary-1")[1] == INITIAL_PASSWORD
+
+
+def test_a_private_key_in_the_environment_is_used_as_a_key(store, monkeypatch):
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL", TEST_PRIVATE_KEY)
+
+    kind, value = store.read_initial_credential("standby-1")
+    assert kind == "key"
+    assert value == TEST_PRIVATE_KEY.rstrip("\n")
+
+
+def test_the_environment_wins_over_a_staged_credential(store, monkeypatch):
+    store.ephemeral = False
+    store.write_initial_credential("standby-1", "password", "staged-value")
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL_STANDBY_1",
+                       INITIAL_PASSWORD)
+
+    assert store.read_initial_credential("standby-1")[1] == INITIAL_PASSWORD
+
+
+def test_the_bootstrap_uses_the_environment_credential(store, monkeypatch):
+    """The operator does not have to paste it in the browser either."""
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL_STANDBY_1",
+                       INITIAL_PASSWORD)
+    node = make_node()
+    ssh = FakeSSH(shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+
+    result = bootstrap_mod.bootstrap_node(None, node, store)
+
+    assert result["onboarded"] is True
+    assert ssh.calls[0]["password"] == INITIAL_PASSWORD
+
+
+def test_the_environment_credential_is_not_written_to_disk(store, monkeypatch):
+    """It comes from the environment and stays there."""
+    monkeypatch.setenv("HA_CONTROL_INITIAL_CREDENTIAL_STANDBY_1",
+                       INITIAL_PASSWORD)
+    node = make_node()
+    ssh = FakeSSH(shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+
+    bootstrap_mod.bootstrap_node(None, node, store)
+
+    for path in store.dir.rglob("*"):
+        if path.is_file():
+            assert INITIAL_PASSWORD not in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. The host keys, the deadlines and the refusals
+# ---------------------------------------------------------------------------
+
+
+def test_ssh_records_the_host_keys_where_the_app_can_write(monkeypatch,
+                                                             tmp_path):
+    """Without a writable file, ssh accepts a host key and forgets it."""
+    known = tmp_path / "known_hosts"
+    monkeypatch.setenv("HA_CONTROL_KNOWN_HOSTS", str(known))
+    seen = {}
+
+    class Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        return Proc()
+
+    monkeypatch.setattr(t.subprocess, "run", fake_run)
+    t.ssh_exec("10.1.0.4", "true")
+
+    assert f"UserKnownHostsFile={known}" in seen["cmd"]
+
+
+def test_the_known_hosts_path_is_only_used_where_it_can_be_written(monkeypatch,
+                                                                   tmp_path):
+    """A directory that cannot be written to is not offered to ssh."""
+    monkeypatch.setenv("HA_CONTROL_KNOWN_HOSTS",
+                       str(tmp_path / "no-such-dir" / "known_hosts"))
+    assert t.known_hosts_path() is None
+
+
+def test_the_log_path_is_quoted(monkeypatch):
+    """The path comes from the server, so it is quoted for the shell."""
+    node = make_node()
+    ssh = ServerSSH()
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30:
+                        "/var/log/postgresql/a b.log")
+
+    serverstatus.server_status(node)
+
+    tails = [c for c in ssh.commands if c.startswith("tail -n")]
+    assert tails, ssh.commands
+    assert "'/var/log/postgresql/a b.log'" in tails[0]
+
+
+def test_the_server_status_has_a_deadline(monkeypatch):
+    """A node that does not answer in time says so."""
+    node = make_node()
+    monkeypatch.setattr(t, "ssh_exec", ServerSSH())
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    status = serverstatus.server_status(node,
+                                         deadline=time.monotonic() - 1)
+
+    assert status["timed_out"] is True
+    assert "ran out of time" in status["reason"]
+
+
+def test_the_collection_reports_the_nodes_it_did_not_reach(cluster_file,
+                                                            monkeypatch):
+    """The whole collection has a deadline, and it is reported."""
+    from ha_control import config as cfg
+
+    monkeypatch.setattr(t, "ssh_exec", ServerSSH())
+    monkeypatch.setattr(t, "ssh_reachable", reachable_for)
+    monkeypatch.setattr(t, "scalar", lambda dsn, sql, timeout=30: "/log")
+
+    cluster = cfg.load()
+    out = serverstatus.collect(cluster, deadline=time.monotonic() - 1)
+
+    assert len(out) == len(cluster.nodes)
+    assert all(s["timed_out"] for s in out)
+    assert all("ran out of time" in s["reason"] for s in out)
+
+
+def test_a_missing_key_blocks_the_switch(client, cluster_file, fake_cluster,
+                                         monkeypatch):
+    """A missing key is a blocked switch, not a server error."""
+
+    def boom(*a, **kw):
+        raise t.SSHError("the shared key is not in the credential store")
+
+    monkeypatch.setattr(t, "ssh_reachable", boom)
+    client.login()
+
+    status, body = client.post("/api/switch/plan", {"target": "standby-1"})
+
+    assert status == 409
+    assert body["code"] == "blocked"
+
+
+def test_the_shared_key_endpoint_honours_read_only(read_only_client,
+                                                    cluster_file, secret_dir):
+    """Replacing the key takes every node's access away. Not in read-only."""
+    read_only_client.login()
+
+    status, body = read_only_client.post("/api/credentials/shared-key",
+                                         {"action": "generate"})
+
+    assert status == 403
+    assert body["code"] == "read_only"
+
+
+def test_replacing_the_shared_key_needs_the_confirmation(client, cluster_file,
+                                                          secret_dir):
+    """A new key replaces the old one on every node, so it is confirmed."""
+    client.login()
+    client.post("/api/credentials/shared-key",
+                {"action": "import",
+                 "private_key": TEST_PRIVATE_KEY,
+                 "public_key": TEST_PUBLIC_KEY})
+
+    status, body = client.post("/api/credentials/shared-key",
+                               {"action": "generate"})
+
+    assert status == 400
+    assert "replace" in body["error"]
+
+
+@needs_ssh_keygen
+def test_the_shared_key_can_be_replaced_with_the_confirmation(client,
+                                                              cluster_file,
+                                                              secret_dir):
+    client.login()
+    client.post("/api/credentials/shared-key",
+                {"action": "import",
+                 "private_key": TEST_PRIVATE_KEY,
+                 "public_key": TEST_PUBLIC_KEY})
+    store = sshkeys.CredentialStore(secret_dir)
+    before = store.shared_fingerprint()
+
+    status, body = client.post("/api/credentials/shared-key",
+                               {"action": "generate", "confirm": "replace"})
+
+    assert status == 200
+    assert body["replaced"] is True
+    assert body["fingerprint"] != before
+    assert store.shared_fingerprint() == body["fingerprint"]
+
+
+def test_a_failed_bootstrap_is_in_the_activity_log(client, cluster_file,
+                                                   secret_dir, monkeypatch):
+    """A failed bootstrap is exactly what an operator has to see."""
+    client.login()
+    store = sshkeys.CredentialStore(secret_dir)
+    store.write_shared_keys(TEST_PRIVATE_KEY, TEST_PUBLIC_KEY)
+    ssh = FakeSSH(password="a-different-password",
+                  shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+
+    status, body = client.post("/api/nodes/bootstrap",
+                               {"node": "standby-1", "confirm": "standby-1",
+                                "password": INITIAL_PASSWORD})
+    assert status == 202
+
+    job = None
+    for _ in range(100):
+        _, job = client.get(f"/api/jobs/{body['id']}")
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["state"] == "failed", job
+
+    _, activity = client.get("/api/activity")
+    entries = [e for e in activity["entries"] if "bootstrap" in e["action"]]
+    assert entries
+    assert entries[0]["outcome"] == "failed"
+    assert INITIAL_PASSWORD not in json.dumps(activity)

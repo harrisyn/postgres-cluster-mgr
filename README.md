@@ -138,6 +138,9 @@ leaves the console closed rather than open.
 - **Credentials** — the shared key pair, and which nodes are still on
   an initial credential. The private key is never sent back to the
   browser: the console shows a fingerprint and the public key.
+  Replacing the key takes every node's access away until it is
+  re-bootstrapped, so the console asks you to type `replace` before it
+  does.
 - **Servers** — per node: disk usage, memory usage, whether PostgreSQL
   is running, whether it is in recovery or read-only, its version, the
   replication lag where it applies, and the last few lines of the
@@ -146,8 +149,10 @@ leaves the console closed rather than open.
   with the outcome.
 
 The console can be put in read-only mode with
-`HA_CONTROL_UI_READ_ONLY=1`: the cluster can be looked at, but the
-primary cannot be switched and no replica can be added.
+`HA_CONTROL_UI_READ_ONLY=1`: the cluster can be looked at, but nothing
+can be changed — the primary cannot be switched, no replica can be
+added, the topology cannot be edited, the shared key cannot be
+replaced and no node can be bootstrapped.
 
 To run it against a simulated cluster, without touching a real one:
 
@@ -205,11 +210,19 @@ installs the shared public key into the node's `authorized_keys`.
 | Rule | Why |
 |---|---|
 | The initial credential is used for one connection only | it is a credential that more people know than the shared key |
-| It is never written to disk (by default) | `HA_CONTROL_SSH_INITIAL_EPHEMERAL=1` — the console never persists it |
+| A password is never written to disk | `HA_CONTROL_SSH_INITIAL_EPHEMERAL=1` — the console never persists it, and `sshpass` gets it through the environment |
+| A bootstrap *key* is written to a temporary file | ssh can only read a key from a file, so it goes into a 0600 temporary file that is deleted straight after the connection |
 | It is never logged | the password reaches `sshpass` through the environment, never on a command line |
 | It is never sent back to the browser | the console shows "set" / "not set" and a fingerprint, nothing else |
-| A failed bootstrap leaves the node as it was | `authorized_keys` is backed up before it is touched, and restored when the verification fails |
+| A failed bootstrap says what state the node is in | `authorized_keys` is backed up before it is touched and restored when anything fails afterwards; if the restore itself fails, the error says the node may have been changed |
 | Success has to be proven | the app reconnects with the shared key before it reports success |
+
+**The password is visible to root while the connection is open.** It is
+handed to `sshpass` through the environment, so it never appears on a
+command line, in `ps`, or in a log line — but `/proc/<pid>/environ` is
+readable by root on the host for as long as the connection lasts. The
+same is true of the environment variable it was read from. Treat the
+host as trusted for root, or use a bootstrap key instead of a password.
 
 After the onboarding the node is reached with the shared key **and
 nothing else** — the key named in `cluster.yaml` is not used for it any
@@ -223,6 +236,7 @@ The credential store is a root-owned directory outside the repository:
   id_rsa                      the shared private key   0600
   id_rsa.pub                  the shared public key    0644
   initial_<node>.pass|.key    an initial credential    0600
+  known_hosts                 the host keys ssh records
   onboarded/<node>            a marker: the node is on the shared key
 ```
 
@@ -234,6 +248,49 @@ environment variable or a mounted secret file that the app reads and
 never copies. With `HA_CONTROL_SSH_INITIAL_EPHEMERAL=0` the console
 may keep one in the secret directory instead; the bootstrap deletes it
 as soon as the node is onboarded.
+
+The environment variable is read as `HA_CONTROL_INITIAL_CREDENTIAL`, or
+as `HA_CONTROL_INITIAL_CREDENTIAL_<NODE>` for one node only — the node
+name upper-cased, with anything that is not a letter or a digit turned
+into an underscore (`primary-1` becomes `PRIMARY_1`). A value that
+holds a private key is used as one; anything else is a password.
+
+### The host keys
+
+ssh records the key of every host it connects to. That file has to be
+somewhere the app can **write**, and the compose mounts `/root/.ssh`
+read-only — so ssh cannot keep its own file there. With
+`StrictHostKeyChecking=accept-new` and nowhere to write, the host key
+is accepted for that one connection and forgotten: the first
+connection (the one that carries the initial password) would go to a
+host nobody has checked, and a later change of the key would go
+unnoticed.
+
+The app therefore points ssh at a file it owns, inside the secrets
+volume:
+
+```
+HA_CONTROL_KNOWN_HOSTS=/etc/ha-control/secrets/known_hosts
+```
+
+The first connection records the key, and a later change is refused
+rather than accepted.
+
+**When a host key changes** — a rebuilt node, a restored image, a
+different machine at the same address — ssh refuses the connection and
+the console says the node cannot be reached. That is the intended
+behaviour, so do not delete the file to get past it. Check the new key
+out of band first (from the node's console, with
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`), then remove only
+that host's line from `known_hosts`:
+
+```bash
+ssh-keygen -R <host> -f /etc/ha-control/secrets/known_hosts
+```
+
+The next connection records the new key. If you cannot check the key
+out of band, treat the node as untrusted and do not reconnect to it
+with a password.
 
 ### The per-server status
 
@@ -247,6 +304,11 @@ and it is read-only — nothing in the collector can change the cluster.
 It is cached for `HA_CONTROL_SERVER_TTL` seconds (30 by default) and
 it has its own endpoint (`/api/servers`), so the main status stays
 cheap.
+
+The whole collection has a deadline, `HA_CONTROL_SERVER_TIMEOUT`
+(45 seconds by default). A node that does not answer in time is
+reported as timed out, and the rest of the cluster is still shown —
+one slow node cannot hold the whole answer up.
 
 A node that cannot be reached says so. It does not show zeroes.
 
@@ -564,6 +626,7 @@ management API answers `503` and only `/healthz` works.
 | `HA_CONTROL_API_PORT` | the port the API and the console listen on (default `8080`) |
 | `HA_CONTROL_STATUS_TTL` | how long a status snapshot is cached (default `5` seconds) |
 | `HA_CONTROL_SERVER_TTL` | how long the per-server status is cached (default `30` seconds) |
+| `HA_CONTROL_SERVER_TIMEOUT` | the deadline for the whole per-server status (default `45` seconds) |
 
 The environment wins over `cluster.yaml` for the backup directory and
 the lag limit.
@@ -575,6 +638,9 @@ the lag limit.
 | `HA_CONTROL_SSH_SECRET_DIR` | where the shared key and the onboarding markers live (default `/etc/ha-control/secrets`) |
 | `HA_CONTROL_SSH_INITIAL_EPHEMERAL` | `1` (the default) refuses to keep an initial credential on disk |
 | `HA_CONTROL_SSH_PROBE_TTL` | how long the fencing probe is cached (default `60` seconds) |
+| `HA_CONTROL_KNOWN_HOSTS` | the file ssh records the host keys in (default `/etc/ha-control/secrets/known_hosts`) |
+| `HA_CONTROL_INITIAL_CREDENTIAL` | an initial credential, from the environment, for a node's first connection |
+| `HA_CONTROL_INITIAL_CREDENTIAL_<NODE>` | the same, for one node only — the node name upper-cased (`primary-1` → `PRIMARY_1`) |
 
 The secret directory is outside the repository and is mounted as a
 volume. It holds the shared private key, the onboarding markers, and

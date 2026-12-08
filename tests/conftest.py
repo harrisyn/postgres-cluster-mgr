@@ -224,3 +224,30 @@ def server(monkeypatch):
 def client(server):
     base, _ = server
     return Client(base)
+
+
+@pytest.fixture()
+def read_only_client(monkeypatch):
+    """A client for a server that is in read-only mode.
+
+    The mode is read when the server starts, so it cannot be turned on
+    from a test that already has a server: this one builds its own.
+    """
+    from ha_control import auth as auth_mod
+    from ha_control.api import Handler, Server
+
+    monkeypatch.setenv("HA_CONTROL_UI_USERNAME", "admin")
+    monkeypatch.setenv("HA_CONTROL_UI_PASSWORD", "correct horse battery")
+    monkeypatch.setenv("HA_CONTROL_UI_SESSION_SECRET", "test-secret")
+    monkeypatch.setenv("HA_CONTROL_UI_READ_ONLY", "1")
+
+    authenticator = auth_mod.Authenticator(auth_mod.load_config())
+    httpd = Server(("127.0.0.1", 0), Handler, authenticator)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host, port = httpd.server_address[0], httpd.server_address[1]
+    try:
+        yield Client(f"http://{host}:{port}")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

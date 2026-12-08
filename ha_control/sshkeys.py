@@ -22,11 +22,14 @@ private key or a password back to the caller: it reports whether
 something is set and what its fingerprint is, and nothing else.
 
 An initial credential is for a node's *first* connection only. In the
-default, ephemeral mode it is never written to disk at all - the
-operator supplies it to the bootstrap request, or has it in an
-environment variable or a mounted secret file that the app reads and
-never copies. In stored mode the console may keep it in the secret
-directory, and the bootstrap deletes it as soon as the node is
+default, ephemeral mode it is never kept on disk: the operator
+supplies it to the bootstrap request, or has it in an environment
+variable or a mounted secret file that the app reads and never copies.
+A password is never written to disk at all; a bootstrap *key* has to
+be, because ssh can only read a key from a file - it is written to a
+temporary file with 0600 permissions, used, and deleted straight
+after. In stored mode the console may keep the credential in the
+secret directory, and the bootstrap deletes it as soon as the node is
 onboarded.
 """
 from __future__ import annotations
@@ -35,7 +38,9 @@ import base64
 import hashlib
 import os
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -120,6 +125,32 @@ def normalise_public_key(value: str) -> str:
 
 def looks_like_private_key(value: str) -> bool:
     return "PRIVATE KEY" in (value or "")
+
+
+def _env_credential(node: str) -> tuple[str, str] | None:
+    """The initial credential for a node, from the environment.
+
+    The operator can hand the credential to the app without it ever
+    touching the disk:
+
+        HA_CONTROL_INITIAL_CREDENTIAL_PRIMARY_1   one node
+        HA_CONTROL_INITIAL_CREDENTIAL             whichever node is
+                                                 being onboarded
+
+    The node name is turned into the variable name in upper case, with
+    anything that is not a letter or a digit turned into an
+    underscore. A value that holds a private key is used as one; any
+    other value is a password.
+    """
+    slug = "".join(c if c.isalnum() else "_" for c in node).upper()
+    for name in (f"HA_CONTROL_INITIAL_CREDENTIAL_{slug}",
+                 "HA_CONTROL_INITIAL_CREDENTIAL"):
+        raw = os.environ.get(name, "")
+        if raw:
+            value = raw.rstrip("\n")
+            kind = "key" if looks_like_private_key(value) else "password"
+            return kind, value
+    return None
 
 
 class CredentialStore:
@@ -230,8 +261,6 @@ class CredentialStore:
 
     def _derive_public_key(self, private_key: str) -> str | None:
         """The public key of a private key, via ssh-keygen."""
-        import tempfile
-
         fd, path = tempfile.mkstemp(prefix="ha-control-key-", suffix=".key")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -254,33 +283,57 @@ class CredentialStore:
                 pass
 
     def generate_shared_key(self) -> str:
-        """Generate a new shared key pair with ssh-keygen."""
+        """Generate a new shared key pair with ssh-keygen.
+
+        The pair is written to a temporary name and moved into place, so
+        an existing pair is replaced. Writing straight to the final
+        name would make ssh-keygen stop and ask whether to overwrite -
+        and with no terminal to answer, nothing would happen at all.
+        """
         d = self._writable()
-        key_path = d / SHARED_KEY_NAME
-        pub_path = d / f"{SHARED_KEY_NAME}.pub"
+        tmp_dir = tempfile.mkdtemp(dir=str(d), prefix=".newkey-")
+        tmp_key = Path(tmp_dir) / SHARED_KEY_NAME
+        tmp_pub = Path(tmp_dir) / f"{SHARED_KEY_NAME}.pub"
         try:
-            proc = subprocess.run(
-                ["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C",
-                 "ha-control shared key", "-f", str(key_path)],
-                capture_output=True, text=True, timeout=60,
-            )
-        except FileNotFoundError as exc:
-            raise CredentialError(
-                "ssh-keygen is not installed, so a key pair cannot be "
-                "generated. Paste an existing key pair instead."
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise CredentialError(
-                "ssh-keygen did not finish in time"
-            ) from exc
-        if proc.returncode != 0:
-            raise CredentialError(
-                "ssh-keygen could not create the key pair: "
-                f"{(proc.stderr or proc.stdout or '').strip()[:200]}"
-            )
-        os.chmod(key_path, 0o600)
-        if pub_path.exists():
-            os.chmod(pub_path, 0o644)
+            try:
+                proc = subprocess.run(
+                    ["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C",
+                     "ha-control shared key", "-f", str(tmp_key)],
+                    capture_output=True, text=True, timeout=60,
+                )
+            except FileNotFoundError as exc:
+                raise CredentialError(
+                    "ssh-keygen is not installed, so a key pair cannot be "
+                    "generated. Paste an existing key pair instead."
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
+                raise CredentialError(
+                    "ssh-keygen did not finish in time"
+                ) from exc
+            if proc.returncode != 0:
+                raise CredentialError(
+                    "ssh-keygen could not create the key pair: "
+                    f"{(proc.stderr or proc.stdout or '').strip()[:200]}"
+                )
+            os.chmod(tmp_key, 0o600)
+            os.replace(tmp_key, d / SHARED_KEY_NAME)
+            if tmp_pub.exists():
+                os.chmod(tmp_pub, 0o644)
+                os.replace(tmp_pub, d / f"{SHARED_KEY_NAME}.pub")
+            else:
+                # ssh-keygen always writes the public key next to the
+                # private one. If it did not, derive it.
+                derived = self._derive_public_key(str(d / SHARED_KEY_NAME))
+                if not derived:
+                    raise CredentialError(
+                        "the public key could not be derived from the new "
+                        "private key"
+                    )
+                (d / f"{SHARED_KEY_NAME}.pub").write_text(derived + "\n",
+                                                           encoding="utf-8")
+                os.chmod(d / f"{SHARED_KEY_NAME}.pub", 0o644)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         return self.shared_fingerprint() or ""
 
     def derive_public_key(self) -> str | None:
@@ -305,7 +358,15 @@ class CredentialStore:
         return self.dir / f"initial_{safe}"
 
     def read_initial_credential(self, node: str) -> tuple[str, str] | None:
-        """The initial credential for a node: `(kind, value)` or None."""
+        """The initial credential for a node: `(kind, value)` or None.
+
+        The environment comes first: the operator's own variable is
+        the more specific instruction, and it never touches the disk.
+        A staged file is the fallback.
+        """
+        from_env = _env_credential(node)
+        if from_env is not None:
+            return from_env
         base = self.initial_path(node)
         for suffix, kind in ((".pass", "password"), (".key", "key")):
             path = base.with_suffix(suffix)

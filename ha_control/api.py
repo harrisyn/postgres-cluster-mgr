@@ -39,6 +39,7 @@ from . import replicas
 from . import serverstatus
 from . import sshkeys
 from . import store as store_mod
+from . import transport as transport_mod
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
 from .config import Node
 
@@ -47,6 +48,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 64 * 1024
 SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
 SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
+# The whole per-server status has a deadline. Without one, a node that
+# never answers holds the request open for as long as its commands
+# take, and the operator gets nothing.
+SERVER_TIMEOUT = float(os.environ.get("HA_CONTROL_SERVER_TIMEOUT", "45"))
 SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
 
 # Anything that looks like a credential is scrubbed out of an error
@@ -64,8 +69,12 @@ _REDACT = (
     (re.compile(r"(?i)(://[^:/\s]+:)[^@\s]+(@)"), r"\1***\2"),
     (re.compile(r"(?i)\bmd5[0-9a-f]{32}\b"), "md5***"),
     (re.compile(r"(?i)\bsha256[0-9a-f]{40,}\b"), "sha256***"),
+    # A private key spans several lines, so the pattern has to as well.
+    # The second one catches a block whose END is missing.
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
                 r"-----END [A-Z ]*PRIVATE KEY-----"), "*** private key ***"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*"),
+     "*** private key ***"),
 )
 
 
@@ -544,7 +553,9 @@ class Server(ThreadingHTTPServer):
         """The per-server status, cached.
 
         Collecting it opens an SSH connection per node, so it is kept
-        for longer than the cluster snapshot.
+        for longer than the cluster snapshot. The whole collection
+        has a deadline: a node that does not answer is reported as
+        timed out, and the rest of the cluster is still shown.
         """
         now = time.time()
         with self._server_lock:
@@ -558,9 +569,13 @@ class Server(ThreadingHTTPServer):
                 sql_by_node[node["name"]] = node
         except Exception:  # noqa: BLE001
             sql_by_node = {}
-        servers = serverstatus.collect(cluster, sql_by_node)
-        with self._server_lock:
-            self._server_cache = (time.time(), servers)
+        deadline = time.monotonic() + SERVER_TIMEOUT
+        servers = serverstatus.collect(cluster, sql_by_node, deadline=deadline)
+        if not any(s.get("timed_out") for s in servers):
+            # A collection that ran out of time is not kept: the next
+            # request tries again rather than repeating the timeout.
+            with self._server_lock:
+                self._server_cache = (time.time(), servers)
         return servers
 
 
@@ -858,6 +873,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ops.SwitchBlocked, replicas.ReplicaError) as exc:
             self._error(409, str(exc), code="blocked")
             return
+        except transport_mod.SSHError as exc:
+            # A missing key, a refused connection, a timeout: the
+            # operation cannot go on, but nothing is broken either.
+            self._error(409, redact(str(exc)), code="blocked")
+            return
         except Exception as exc:  # noqa: BLE001
             self._error(500, redact(str(exc)))
             return
@@ -1030,7 +1050,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._error(500, redact(str(exc)))
             return
-        self._json(200, {"servers": servers})
+        timed_out = [s["name"] for s in servers if s.get("timed_out")]
+        self._json(200, {
+            "servers": servers,
+            "timed_out": timed_out,
+            "timeout_seconds": SERVER_TIMEOUT,
+        })
 
     def _api_shared_key(self) -> None:
         """Generate or import the shared key pair."""
@@ -1044,10 +1069,25 @@ class Handler(BaseHTTPRequestHandler):
             self._auth_error(exc)
             return
 
+        if self.server.read_only:
+            # Replacing the shared key takes every node's access away
+            # until it is re-bootstrapped, so read-only mode means
+            # read-only here too.
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+
         store = sshkeys.get_store()
         action = str(data.get("action") or "")
+        had_key = store.has_shared_key()
         try:
             if action == "generate":
+                if had_key and str(data.get("confirm") or "") != "replace":
+                    self._error(400,
+                                "there is already a shared key. A new one "
+                                "replaces it on every node, so type 'replace' "
+                                "to confirm.")
+                    return
                 fingerprint = store.generate_shared_key()
             elif action == "import":
                 private_key = str(data.get("private_key") or "")
@@ -1068,12 +1108,14 @@ class Handler(BaseHTTPRequestHandler):
         # The values are not in the log - only what was done.
         self.server.activity.add(
             sess.username or "operator", "shared SSH key", "ok",
-            "the shared key pair was replaced",
+            "the shared key pair was replaced" if had_key
+            else "a new shared key pair was generated",
         )
         self._json(200, {
             "fingerprint": fingerprint,
             "public_key": store.read_shared_public_key(),
             "set": True,
+            "replaced": had_key,
         })
 
     def _api_bootstrap(self) -> None:
@@ -1104,11 +1146,17 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400,
                         f"type the node name ({node_name}) exactly to confirm")
             return
+
+        store = sshkeys.get_store()
         if not password and not bootstrap_key:
-            self._error(400,
-                        "an initial credential is needed for the first "
-                        "connection - a password or a bootstrap key")
-            return
+            # The credential may already be in the store: staged as a
+            # secret file, or handed over in the environment. Then the
+            # operator does not have to paste it again.
+            if store.read_initial_credential(node_name) is None:
+                self._error(400,
+                            "an initial credential is needed for the first "
+                            "connection - a password or a bootstrap key")
+                return
 
         try:
             cluster = cfg.load()
@@ -1117,18 +1165,28 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, str(exc))
             return
 
-        store = sshkeys.get_store()
         actor = sess.username or "operator"
 
         def run(job):
             job.log.append(
                 f"bootstrapping {node_name} onto the shared key"
             )
-            result = bootstrap_mod.bootstrap_node(
-                cluster, node, store,
-                password=str(password) if password else None,
-                bootstrap_key=str(bootstrap_key) if bootstrap_key else None,
-            )
+            try:
+                result = bootstrap_mod.bootstrap_node(
+                    cluster, node, store,
+                    password=str(password) if password else None,
+                    bootstrap_key=str(bootstrap_key) if bootstrap_key else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # The attempt is recorded too - a bootstrap that failed
+                # is exactly the thing an operator has to see. The
+                # message carries no credential: the bootstrap scrubs
+                # it, and so does the redactor.
+                self.server.activity.add(
+                    actor, f"bootstrap -> {node_name}", "failed",
+                    redact(str(exc)),
+                )
+                raise
             for line in result.get("steps", []):
                 job.log.append(line)
             self.server.activity.add(

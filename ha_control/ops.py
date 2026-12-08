@@ -406,9 +406,22 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
     # node has been onboarded with it. Either way the guard is the
     # same: the app has to be able to fence the old primary, or it
     # stops.
-    if not t.ssh_reachable(
-        current.host, user=current.ssh_user, key=_key_for(current), timeout=8
-    ):
+    try:
+        reachable = t.ssh_reachable(
+            current.host, user=current.ssh_user, key=_key_for(current),
+            timeout=8,
+        )
+    except t.SSHError as exc:
+        # The key itself is missing - the node is marked as onboarded,
+        # but the shared key is not in the credential store any more.
+        # That is a blocked switch, not a server error.
+        raise SwitchBlocked(
+            f"cannot reach {current.name!r} over SSH: {exc}. The key for it "
+            "is missing from the credential store - the node is marked as "
+            "onboarded, but the shared key is not there any more. Put the "
+            "shared key back, or clear the onboarding marker."
+        ) from exc
+    if not reachable:
         raise SwitchBlocked(
             f"cannot reach {current.name!r} over SSH at {current.host}. The "
             f"switch has to fence the old primary before promoting the new "

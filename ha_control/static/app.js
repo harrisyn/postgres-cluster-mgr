@@ -934,11 +934,58 @@ function renderCredentials(state) {
     <div id="cred-form"></div>`;
 
   const gen = $('#btn-key-generate');
-  if (gen) gen.addEventListener('click', () => sharedKeyAction('generate'));
+  if (gen) gen.addEventListener('click', () => {
+    if (shared.set) renderReplaceForm();
+    else sharedKeyAction('generate');
+  });
   const imp = $('#btn-key-import');
   if (imp) imp.addEventListener('click', () => renderImportForm());
   body.querySelectorAll('[data-bootstrap]').forEach((btn) => {
     btn.addEventListener('click', () => renderBootstrapForm(btn.dataset.bootstrap));
+  });
+}
+
+function renderReplaceForm() {
+  const box = $('#cred-form');
+  box.innerHTML = `
+    <div class="subpanel subpanel--danger">
+      <p class="micro">Replace the shared key</p>
+      <p class="hint">
+        A new pair replaces the old one. Every node that was onboarded
+        still holds the old public key, so it has to be bootstrapped
+        again before the app can reach it.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Type <b>replace</b> to confirm</span>
+          <input class="field__input" type="text" id="key-replace-confirm" placeholder="replace">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-key-replace-go" disabled>Replace the key pair</button>
+          <button class="btn btn--ghost btn--sm" id="btn-key-replace-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+
+  const confirm = $('#key-replace-confirm');
+  const go = $('#btn-key-replace-go');
+  confirm.addEventListener('input', () => {
+    go.disabled = confirm.value.trim() !== 'replace';
+  });
+  $('#btn-key-replace-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+  go.addEventListener('click', async () => {
+    try {
+      await api('/api/credentials/shared-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'generate', confirm: 'replace' }),
+      });
+      box.innerHTML = '';
+      toast('the shared key pair was replaced', 'warn');
+      await loadCredentials();
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
   });
 }
 
