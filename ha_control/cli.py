@@ -341,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_remove_replica)
 
-    s = sub.add_parser("add-database", help="replicate another database")
+    s = sub.add_parser("add-database", help="check a database has reached every replica")
     s.add_argument("--name", required=True)
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_add_database)

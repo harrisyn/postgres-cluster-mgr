@@ -426,6 +426,7 @@ ha_control/            the application
   sshkeys.py           the credential store and the shared key
   bootstrap.py         onboarding a node onto the shared key
   serverstatus.py      disk, memory, the PostgreSQL state and the log
+  validate.py          the allow-lists for anything that reaches a shell, a DSN or SQL
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)
@@ -549,7 +550,7 @@ ha-control switch --to <node>   # promote a replica
 ha-control switch --to <node> --dry-run
 ha-control add-replica --name <n> --host <h> [--port p]
 ha-control remove-replica --name <n>
-ha-control add-database --name <db>
+ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration
 ```
 
@@ -599,6 +600,17 @@ pooler:
 ```
 
 ## Safety rails
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what is being built next.
+
+- **Validated input.** A node name, host, port, SSH user, role,
+  database or service name is checked against an allow-list wherever
+  it enters - `cluster.yaml`, the encrypted store, the console and the
+  CLI - because these values end up in remote shell commands run as
+  root, in libpq DSNs and in SQL. ssh is always given `--` before the
+  destination, so no value can be read as an ssh option. A stored
+  config that fails the check makes the app fail closed with the
+  field named, rather than run with it.
 
 - **Dry run by default** for anything destructive. `apply` and `switch`
   print the plan and require `--yes` to proceed.

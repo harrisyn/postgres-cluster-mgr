@@ -217,12 +217,8 @@ jobs:
             if [ -n "$csrf" ]; then
               # The body goes through stdin, so the passphrase is not on
               # the command line, and python does the JSON quoting.
-              code=$(python -c '
-import json, os, sys
-sys.stdout.write(json.dumps({
-    "username": os.environ["HA_CONTROL_UI_USERNAME"],
-    "password": os.environ["HA_CONTROL_UI_PASSWORD"],
-}))' | curl -sS -b "$jar" -c "$jar" --max-time 10 -o /tmp/login.out \
+              # One line: an unindented line would end the YAML block.
+              code=$(python3 -c 'import json, os, sys; sys.stdout.write(json.dumps({"username": os.environ["HA_CONTROL_UI_USERNAME"], "password": os.environ["HA_CONTROL_UI_PASSWORD"]}))' | curl -sS -b "$jar" -c "$jar" --max-time 10 -o /tmp/login.out \
                      -w '%{http_code}' -X POST "${DOKPLOY_STATUS_URL}/api/session" \
                      -H 'Content-Type: application/json' \
                      -H "X-CSRF-Token: ${csrf}" \
