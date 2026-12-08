@@ -80,15 +80,16 @@ def readiness(cluster: Cluster | None, editable: bool) -> list[Check]:
         f"{len(cluster.nodes)} node(s), primary {cluster.primary}"))
     checks.append(Check(
         "editable", "The topology can be saved", editable,
-        "the encrypted node store is configured" if editable else
+        "the setup's changes are saved to the topology" if editable else
         "set HA_CONTROL_STORE so the setup can record the version, the "
         "roles and the TLS policy it configures"))
     missing = [n.name for n in cluster.nodes if not sshkeys.resolve_key(n)]
     checks.append(Check(
-        "ssh", "The control plane can reach every node over SSH", not missing,
+        "ssh", "The control plane has an SSH key for every node", not missing,
         "every node has a key" if not missing else
-        f"no SSH key for {', '.join(missing)}: generate the shared key in "
-        "Credentials and add it to each node"))
+        f"no stored key for {', '.join(missing)}, so only the system's own SSH "
+        "setup would be tried: generate the shared key in Credentials and add "
+        "it to each node", blocking=False))
     checks.append(Check(
         "pgpass", "Generated passwords can be saved", pgpass.writable(),
         f"{pgpass.passfile_path()} is writable" if pgpass.writable() else

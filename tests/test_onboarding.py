@@ -314,6 +314,7 @@ def test_readiness_names_what_is_missing(env):
     checks = {c.key: c for c in ob.readiness(_cluster(), editable=False)}
     assert not checks["editable"].ok and checks["editable"].blocking
     assert not checks["ssh"].ok and "db-1" in checks["ssh"].detail
+    assert not checks["ssh"].blocking
     assert checks["pgpass"].ok
     assert not checks["ca"].ok and not checks["ca"].blocking
 

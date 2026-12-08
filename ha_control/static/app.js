@@ -117,7 +117,7 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers(), loadNodes()]);
+                       loadServers(), loadNodes(), loadSetup()]);
     startActivityPoll();
   } else {
     showLogin();
@@ -1249,6 +1249,372 @@ function startActivityPoll() {
   setInterval(loadActivity, 5000);
 }
 
+
+/* ---------------------------------------------------------------- setup -- */
+/*
+   The first-run setup. The answers live in state.setup.form; the server
+   re-checks every one of them and builds the plan itself, so nothing
+   here is trusted - the browser only collects and displays.
+*/
+
+state.setup = {
+  info: null, form: null, detected: null, plan: null, job: null,
+  poll: null, hidden: false, busy: false, error: null,
+};
+
+function setupDefaults(info) {
+  const others = (info.nodes || []).filter((n) => !n.primary).map((n) => n.name);
+  const rec = info.versions && info.versions.recommended;
+  return {
+    mode: '',
+    version: rec ? String(rec) : '',
+    action: 'maintain',
+    upgrade_to: '',
+    upgrade_method: 'upgrade',
+    replicas: others,
+    control_cidrs: '',
+    app_cidrs: '',
+    pooler_on: false,
+    pooler: { host: '', port: '6432', image: 'ghcr.io/pgdogdev/pgdog:', app_user: '', app_database: '' },
+  };
+}
+
+async function loadSetup() {
+  try {
+    const info = await api('/api/setup');
+    state.setup.info = info;
+    if (!state.setup.form) state.setup.form = setupDefaults(info);
+    if (state.setup.hidden === false && info.configured && !state.setup.touched) {
+      state.setup.hidden = true;
+    }
+    renderSetup();
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, 'bad');
+  }
+}
+
+function choice(name, value, current, title, desc) {
+  const on = String(current) === String(value);
+  return `
+    <label class="choice${on ? ' is-on' : ''}">
+      <input type="radio" name="${esc(name)}" value="${esc(value)}" ${on ? 'checked' : ''} data-setup="${esc(name)}">
+      <span class="choice__title">${esc(title)}</span>
+      <p class="choice__desc">${esc(desc)}</p>
+    </label>`;
+}
+
+function setupStep(num, question, body) {
+  return `
+    <div class="setup__step">
+      <span class="setup__num">Step ${esc(num)}</span>
+      <p class="setup__q">${esc(question)}</p>
+      ${body}
+    </div>`;
+}
+
+function renderSetupReadiness(info) {
+  const rows = (info.checks || []).map((c) => `
+    <li class="${c.ok ? '' : (c.blocking ? 'is-bad' : 'is-warn')}">
+      <span><b>${esc(c.label)}</b> — ${esc(c.detail)}</span>
+    </li>`).join('');
+  return `<ul class="ticks">${rows}</ul>`;
+}
+
+function renderDetected(d) {
+  if (!d) return '';
+  const a = d.assessment || {};
+  const tone = !a.supported ? 'bad' : ((a.majors_behind || a.minors_behind) ? 'warn' : 'ok');
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">${esc(d.node)} runs ${esc(d.version)}</span>
+        <span class="chip chip--${tone}"><i class="chip__dot"></i>${esc(a.supported ? (a.majors_behind ? `${a.majors_behind} major behind` : 'current major') : 'end of life')}</span>
+      </div>
+      <div class="plan__body">
+      <p class="plan__desc" style="margin:0 0 12px">${esc(a.summary)}</p>
+      <div class="kvrow">
+        <div class="kv"><span class="kv__k">Databases</span><span class="kv__v">${esc((d.databases || []).join(', ') || '—')}</span></div>
+        <div class="kv"><span class="kv__k">Size</span><span class="kv__v">${esc(d.size)}</span></div>
+        <div class="kv"><span class="kv__k">Extensions</span><span class="kv__v">${esc((d.extensions || []).join(', ') || '—')}</span></div>
+        <div class="kv"><span class="kv__k">TLS · checksums</span><span class="kv__v">${esc(d.ssl)} · ${esc(d.checksums)}</span></div>
+      </div>
+      <p class="hint" style="margin:0">Release data: ${esc(a.source)}</p>
+      </div>
+      ${(d.notes || []).length ? `<div class="plan__warn">${d.notes.map((n) => `<p><span>!</span><span>${esc(n)}</span></p>`).join('')}</div>` : ''}
+    </div>`;
+}
+
+function renderSetup() {
+  const panel = $('#panel-setup');
+  const body = $('#setup-body');
+  const st = state.setup;
+  const info = st.info;
+  if (!info) return;
+  panel.hidden = false;
+  $('#btn-setup-toggle').textContent = st.hidden ? 'Open' : 'Hide';
+  $('#setup-note').textContent = info.configured
+    ? `Configured: PostgreSQL ${info.pg_version}, verify-full TLS. Re-run it to add replicas or the pooler.`
+    : 'Build the cluster: install or adopt PostgreSQL, harden it, add replicas and the pooler';
+  if (st.hidden) { body.innerHTML = ''; return; }
+
+  if (st.job) { body.innerHTML = renderSetupJob(st.job); return; }
+  if (st.plan) { body.innerHTML = renderSetupPlan(st.plan); return; }
+
+  const f = st.form;
+  const primary = (info.nodes || []).find((n) => n.primary) || {};
+  const others = (info.nodes || []).filter((n) => !n.primary);
+  const versions = (info.versions && info.versions.versions) || [];
+  const verOptions = (sel, min) => versions.filter((v) => !min || v.major > min).map((v) =>
+    `<option value="${esc(v.major)}" ${String(sel) === String(v.major) ? 'selected' : ''}>PostgreSQL ${esc(v.major)} (latest ${esc(v.latest)}, supported until ${esc(v.eol || '?')})${v.major === info.versions.recommended ? ' — recommended' : ''}</option>`).join('');
+
+  let modeBody = '';
+  if (f.mode === 'new') {
+    modeBody = `
+      <label class="field">
+        <span class="field__label">Version to install on every node</span>
+        <select class="field__input" data-setup="version">${verOptions(f.version)}</select>
+      </label>`;
+  } else if (f.mode === 'existing') {
+    const d = st.detected;
+    const major = d ? d.major : null;
+    modeBody = `
+      <div class="actions" style="margin-top:0">
+        <button class="btn btn--primary btn--sm" type="button" id="btn-setup-detect">${d ? 'Detect again' : `Connect to ${esc(primary.name)} and detect`}</button>
+      </div>
+      ${st.detectError ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Could not connect</h3></div><p class="blocked__msg">${esc(st.detectError)}</p></div>` : ''}
+      ${renderDetected(d)}
+      ${d ? `
+      <div class="choices">
+        ${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major}`, 'Leave the database as it is; new nodes are installed with the same version.')}
+        ${choice('action', 'upgrade', f.action, 'Upgrade side by side', 'Install a newer version next to it on a spare port, copy everything with pg_upgrade, swap the ports and restart. The old cluster stays, stopped, for rollback.')}
+      </div>
+      ${f.action === 'upgrade' ? `
+      <div class="formrow formrow--2">
+        <label class="field">
+          <span class="field__label">Upgrade to</span>
+          <select class="field__input" data-setup="upgrade_to">${verOptions(f.upgrade_to || '', major)}</select>
+        </label>
+        <label class="field">
+          <span class="field__label">How</span>
+          <select class="field__input" data-setup="upgrade_method">
+            <option value="upgrade" ${f.upgrade_method === 'upgrade' ? 'selected' : ''}>Copy (safest; needs room for a second copy)</option>
+            <option value="clone" ${f.upgrade_method === 'clone' ? 'selected' : ''}>Clone (near-instant on XFS/Btrfs reflinks)</option>
+            <option value="dump" ${f.upgrade_method === 'dump' ? 'selected' : ''}>Dump and restore (slowest; pause writes)</option>
+          </select>
+        </label>
+      </div>` : ''}` : ''}`;
+  }
+
+  const replicaBody = others.length
+    ? `<div class="checkrow" style="flex-wrap:wrap">${others.map((n) => `
+        <label class="check"><input type="checkbox" data-setup-replica="${esc(n.name)}" ${f.replicas.includes(n.name) ? 'checked' : ''}> ${esc(n.name)} <span class="hint" style="margin:0">${esc(n.host)}:${esc(n.port)}</span></label>`).join('')}</div>
+       <p class="hint">Each one is installed with the same version and cloned from ${esc(primary.name)} over verify-full TLS. To add a host, define it in Nodes first.</p>`
+    : '<p class="hint">Only the primary is defined. Add replica hosts in the Nodes panel to clone them here, or carry on with a single node.</p>';
+
+  const p = f.pooler;
+  const poolerBody = `
+    <label class="check"><input type="checkbox" data-setup="pooler_on" ${f.pooler_on ? 'checked' : ''}> Put PgDog in front of the cluster</label>
+    ${f.pooler_on ? `
+    <div class="formgrid formgrid--two">
+      <label class="field"><span class="field__label">Pooler host</span>
+        <input class="field__input" data-setup-pooler="host" value="${esc(p.host)}" placeholder="10.0.0.9" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span class="field__label">Port</span>
+        <input class="field__input" data-setup-pooler="port" value="${esc(p.port)}" inputmode="numeric"></label>
+      <label class="field"><span class="field__label">Image (pinned tag or digest)</span>
+        <input class="field__input" data-setup-pooler="image" value="${esc(p.image)}" spellcheck="false"></label>
+      <label class="field"><span class="field__label">Application login</span>
+        <input class="field__input" data-setup-pooler="app_user" value="${esc(p.app_user)}" placeholder="app" spellcheck="false"></label>
+      <label class="field"><span class="field__label">Application database</span>
+        <input class="field__input" data-setup-pooler="app_database" value="${esc(p.app_database)}" placeholder="app" spellcheck="false"></label>
+    </div>
+    <p class="hint">The login gets a generated password (kept in the credential store). If the database does not exist it is created and owned by that login.</p>` : ''}`;
+
+  const ready = info.ready;
+  body.innerHTML = `
+    <div class="setup">
+      ${setupStep(1, 'Is everything in place?', renderSetupReadiness(info)
+        + (ready ? '' : '<p class="hint">Fix the items marked ✕ before running the setup. You can still answer the questions and review the plan.</p>'))}
+      ${setupStep(2, `Is there already a PostgreSQL database on ${primary.name || 'the primary'}?`, `
+        <div class="choices">
+          ${choice('mode', 'new', f.mode, 'No, build a new cluster', `Install PostgreSQL on ${primary.name || 'the primary'} and every replica from the official PGDG packages.`)}
+          ${choice('mode', 'existing', f.mode, 'Yes, start from it', `Connect to ${primary.name || 'the primary'} (${primary.host || ''}), see its version and how far behind it is, then keep or upgrade it.`)}
+        </div>
+        ${modeBody}`)}
+      ${f.mode ? setupStep(3, 'Which nodes become replicas?', replicaBody) : ''}
+      ${f.mode ? setupStep(4, 'Who may connect?', `
+        <div class="formrow formrow--2">
+          <label class="field"><span class="field__label">Control plane address (CIDR) — required</span>
+            <input class="field__input" data-setup="control_cidrs" value="${esc(f.control_cidrs)}" placeholder="10.0.0.10/32" spellcheck="false"></label>
+          <label class="field"><span class="field__label">Application networks (CIDR, optional)</span>
+            <input class="field__input" data-setup="app_cidrs" value="${esc(f.app_cidrs)}" placeholder="10.0.2.0/24" spellcheck="false"></label>
+        </div>
+        <p class="hint">pg_hba accepts only TLS and scram-sha-256, only from these networks and between the nodes. Everything else is refused.</p>`) : ''}
+      ${f.mode ? setupStep(5, 'Add a connection pooler?', poolerBody) : ''}
+      ${f.mode ? `<div class="actions"><button class="btn btn--primary" type="button" id="btn-setup-review">Review the plan</button></div>` : ''}
+      ${st.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Blocked</h3></div><p class="blocked__msg">${esc(st.error)}</p></div>` : ''}
+    </div>`;
+}
+
+function setupPayload() {
+  const f = state.setup.form;
+  const out = {
+    mode: f.mode,
+    control_cidrs: f.control_cidrs,
+    app_cidrs: f.app_cidrs,
+    replicas: f.replicas,
+  };
+  if (f.mode === 'new') out.version = Number(f.version);
+  else {
+    out.action = f.action;
+    if (f.action === 'upgrade') {
+      if (f.upgrade_to) out.upgrade_to = Number(f.upgrade_to);
+      out.upgrade_method = f.upgrade_method;
+    }
+  }
+  if (f.pooler_on) out.pooler = Object.assign({}, f.pooler, { port: Number(f.pooler.port) || 6432 });
+  return out;
+}
+
+function renderSetupPlan(plan) {
+  const ops = (plan.ops || []).map((o) => `
+    <li class="plan__step">
+      <div>
+        <div class="plan__name">${esc(o.title)}</div>
+        <p class="plan__desc">${esc(o.detail)}</p>
+        ${(o.steps || []).length ? `<ul class="ticks" style="margin-top:6px">${o.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>` : ''}
+      </div>
+    </li>`).join('');
+  const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
+  const canRun = !state.readOnly && state.setup.info && state.setup.info.ready;
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">The plan — PostgreSQL ${esc(plan.version)}</span>
+        <span class="chip chip--info"><i class="chip__dot"></i>nothing has run yet</span>
+      </div>
+      <ol class="plan__steps">${ops}</ol>
+      ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
+    </div>
+    ${canRun ? `
+    <div class="confirm">
+      <label class="confirm__label" for="setup-confirm">Type <b>${esc(plan.confirm)}</b> to run it</label>
+      <div class="confirm__row">
+        <input class="field__input" id="setup-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(plan.confirm)}">
+        <button class="btn btn--danger" id="btn-setup-run" disabled>Run the setup</button>
+      </div>
+      <p class="confirm__note">It stops at the first problem and says what completed. Every step checks before it changes, so it is safe to run again.</p>
+    </div>` : `<p class="hint">${state.readOnly ? 'The control plane is in read-only mode.' : 'Fix the readiness items first; the plan can then be run.'}</p>`}
+    <div class="actions"><button class="btn btn--ghost btn--sm" id="btn-setup-back">Change the answers</button></div>`;
+}
+
+function renderSetupJob(job) {
+  const rows = (job.log || []).map((line) => `<div class="log__row"><span class="log__text">${esc(line)}</span></div>`).join('');
+  const chip = job.state === 'ok'
+    ? '<span class="chip chip--ok"><i class="chip__dot"></i>completed</span>'
+    : (job.state === 'failed'
+      ? '<span class="chip chip--bad"><i class="chip__dot"></i>stopped</span>'
+      : '<span class="chip chip--warn"><i class="chip__dot"></i>running</span>');
+  return `
+    <div class="plan">
+      <div class="plan__head"><span class="plan__title">Setting up the cluster</span>${chip}</div>
+      <div class="log" style="max-height:480px">${rows || '<div class="log__empty">starting…</div>'}</div>
+    </div>
+    ${job.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Stopped</h3></div><p class="blocked__msg">${esc(job.error)}</p></div>` : ''}
+    ${job.state === 'running' ? '' : '<div class="actions"><button class="btn btn--ghost btn--sm" id="btn-setup-close">Close</button></div>'}`;
+}
+
+async function setupDetect(button) {
+  busy(button, true);
+  state.setup.detectError = null;
+  try {
+    state.setup.detected = await api('/api/setup/detect', { method: 'POST' });
+    const a = state.setup.detected.assessment || {};
+    state.setup.form.action = a.supported ? 'maintain' : 'upgrade';
+  } catch (err) {
+    state.setup.detected = null;
+    state.setup.detectError = err.message;
+  }
+  renderSetup();
+}
+
+async function setupReview(button) {
+  busy(button, true);
+  state.setup.error = null;
+  try {
+    state.setup.plan = await api('/api/setup/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(setupPayload()),
+    });
+  } catch (err) {
+    state.setup.plan = null;
+    state.setup.error = err.message;
+  }
+  renderSetup();
+}
+
+async function setupRun(button) {
+  const typed = (($('#setup-confirm') || {}).value || '').trim();
+  busy(button, true);
+  try {
+    const job = await api('/api/setup/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign(setupPayload(), { confirm: typed })),
+    });
+    state.setup.job = job;
+    state.setup.plan = null;
+    renderSetup();
+    pollSetup(job.id);
+  } catch (err) {
+    busy(button, false);
+    toast(err.message, 'bad');
+  }
+}
+
+function pollSetup(jobId) {
+  const st = state.setup;
+  if (st.poll) clearInterval(st.poll);
+  st.poll = setInterval(async () => {
+    let job;
+    try { job = await api(`/api/jobs/${jobId}`); } catch (_) {
+      clearInterval(st.poll); st.poll = null; return;
+    }
+    st.job = job;
+    renderSetup();
+    if (job.state !== 'running') {
+      clearInterval(st.poll); st.poll = null;
+      toast(job.state === 'ok' ? 'the cluster is set up' : (job.error || 'the setup stopped'),
+        job.state === 'ok' ? 'ok' : 'bad');
+      await Promise.all([loadStatus(true), loadActivity(), loadNodes(), loadServers(true)]);
+      const info = await api('/api/setup').catch(() => null);
+      if (info) st.info = info;
+    }
+  }, 1500);
+}
+
+function onSetupInput(ev) {
+  const t = ev.target;
+  const f = state.setup.form;
+  if (!f) return false;
+  const key = t.getAttribute('data-setup');
+  const rep = t.getAttribute('data-setup-replica');
+  const pool = t.getAttribute('data-setup-pooler');
+  if (!key && !rep && !pool) return false;
+  state.setup.touched = true;
+  if (rep) {
+    f.replicas = t.checked ? Array.from(new Set(f.replicas.concat([rep])))
+      : f.replicas.filter((r) => r !== rep);
+    return true;
+  }
+  if (pool) { f.pooler[pool] = t.value; return true; }
+  if (key === 'pooler_on') f.pooler_on = t.checked;
+  else f[key] = t.value;
+  // Choices that change which questions follow re-render; typing does not.
+  if (t.type === 'radio' || t.type === 'checkbox' || t.tagName === 'SELECT') renderSetup();
+  return true;
+}
+
 /* -------------------------------------------------------------- events -- */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -1272,7 +1638,7 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers(), loadNodes()]);
+                         loadServers(), loadNodes(), loadSetup()]);
       startActivityPoll();
     } catch (err) {
       error.textContent = err.message;
@@ -1302,8 +1668,17 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Confirm inputs unlock their button when the name matches exactly.
+  document.addEventListener('change', (ev) => { onSetupInput(ev); });
+
   document.addEventListener('input', (ev) => {
+    if (ev.target.type !== 'radio' && ev.target.type !== 'checkbox'
+        && ev.target.tagName !== 'SELECT') onSetupInput(ev);
     const id = ev.target.id;
+    if (id === 'setup-confirm') {
+      const want = state.setup.plan ? state.setup.plan.confirm : '';
+      const btn = $('#btn-setup-run');
+      if (btn) btn.disabled = ev.target.value.trim() !== want;
+    }
     if (id === 'confirm-input') {
       const target = state.plan ? state.plan.target : '';
       const btn = $('#btn-execute');
@@ -1318,6 +1693,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Clicks that need the current plan.
   document.addEventListener('click', (ev) => {
+    const sb = (sel) => ev.target.closest(sel);
+    if (sb('#btn-setup-toggle')) {
+      state.setup.hidden = !state.setup.hidden;
+      state.setup.touched = true;
+      renderSetup();
+      return;
+    }
+    if (sb('#btn-setup-detect')) { setupDetect(sb('#btn-setup-detect')); return; }
+    if (sb('#btn-setup-review')) { setupReview(sb('#btn-setup-review')); return; }
+    if (sb('#btn-setup-run')) { setupRun(sb('#btn-setup-run')); return; }
+    if (sb('#btn-setup-back')) { state.setup.plan = null; renderSetup(); return; }
+    if (sb('#btn-setup-close')) { state.setup.job = null; renderSetup(); return; }
+
     const exec = ev.target.closest('#btn-execute');
     if (exec && state.plan) {
       const target = state.plan.target;

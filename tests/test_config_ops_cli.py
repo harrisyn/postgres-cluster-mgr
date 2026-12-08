@@ -216,3 +216,46 @@ def test_apply_with_yes_is_not_a_dry_run():
     args = build_parser().parse_args(["apply", "--yes"])
     assert args.dry_run is False
     assert args.yes is True
+
+
+def test_init_with_answers_prints_the_plan_and_stops(tmp_path, monkeypatch,
+                                                     capsys):
+    from ha_control import cli
+    monkeypatch.setenv("HA_CONTROL_PKI_DIR", str(tmp_path / "pki"))
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    monkeypatch.delenv("HA_CONTROL_STORE", raising=False)
+    conf = tmp_path / "cluster.yaml"
+    conf.write_text("primary: db-1\nnodes:\n"
+                    "  - {name: db-1, host: 10.0.0.1, port: 5432,"
+                    " allowed_roles: [primary, replica]}\n"
+                    "  - {name: db-2, host: 10.0.0.2, port: 5432,"
+                    " allowed_roles: [replica]}\n")
+    answers = tmp_path / "a.json"
+    answers.write_text('{"mode": "new", "version": 18, '
+                       '"control_cidrs": "10.0.0.10/32"}')
+    monkeypatch.setattr("sys.stdin", open("/dev/null"))
+    rc = cli.main(["--config", str(conf), "init", "--answers", str(answers)])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "Provision db-1 as the primary" in out
+    assert "Clone db-2 from db-1" in out
+    assert "Dry run" in out
+    assert "postgres_version" not in conf.read_text()  # nothing persisted
+
+
+def test_init_refuses_bad_answers(tmp_path, monkeypatch, capsys):
+    from ha_control import cli
+    monkeypatch.setenv("HA_CONTROL_PKI_DIR", str(tmp_path / "pki"))
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.delenv("HA_CONTROL_STORE", raising=False)
+    conf = tmp_path / "cluster.yaml"
+    conf.write_text("primary: db-1\nnodes:\n"
+                    "  - {name: db-1, host: 10.0.0.1, port: 5432,"
+                    " allowed_roles: [primary, replica]}\n")
+    answers = tmp_path / "a.json"
+    answers.write_text('{"mode": "new", "version": 14, '
+                       '"control_cidrs": "10.0.0.10/32"}')
+    monkeypatch.setattr("sys.stdin", open("/dev/null"))
+    rc = cli.main(["--config", str(conf), "init", "--answers", str(answers)])
+    assert rc == 2 and "not supported" in capsys.readouterr().out

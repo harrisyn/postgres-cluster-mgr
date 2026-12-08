@@ -7,11 +7,13 @@ typed out, so a mistyped flag cannot promote the wrong node.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, pgdog, pki, provision, replicas, security, upgrade
+from . import onboarding, ops, pgdog, pki, provision, replicas, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -550,6 +552,125 @@ def cmd_upgrade_finalize(args) -> int:
     return 0
 
 
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        got = input(f"  {prompt}{suffix}: ").strip()
+    except EOFError:
+        got = ""
+    return got or default
+
+
+def _yes(prompt: str, default: bool = False) -> bool:
+    got = _ask(prompt + (" (Y/n)" if default else " (y/N)")).lower()
+    return default if not got else got in ("y", "yes")
+
+
+def _interview(cluster) -> dict:
+    primary = cluster.primary_node
+    others = [n.name for n in cluster.nodes if n.name != primary.name]
+    answers: dict = {}
+    print(BOLD("\n  Answer a few questions; nothing runs until you confirm.\n"))
+    if _yes(f"Is there already a PostgreSQL database on {primary.name} "
+            f"({primary.address})?"):
+        answers["mode"] = "existing"
+        d = upgrade.detect(primary)
+        a = d.assessment
+        print(BOLD(f"\n  {d.node} runs {d.version}"))
+        print(f"  {a.summary()}")
+        print(DIM(f"  databases: {', '.join(d.databases) or '-'}   size: {d.size}"))
+        for n in d.notes:
+            print(YELLOW(f"  ! {n}"))
+        print()
+        keep = _yes(f"Keep PostgreSQL {a.major} (new nodes match it)? "
+                    "Answer n to upgrade side by side", default=a.supported)
+        answers["action"] = "maintain" if keep else "upgrade"
+        if not keep:
+            options = [m for m in provision.SUPPORTED_VERSIONS if m > a.major]
+            answers["upgrade_to"] = _ask(
+                f"Upgrade to ({', '.join(map(str, options))})",
+                str(max(options)) if options else "")
+            answers["upgrade_method"] = _ask(
+                "Method: upgrade (copy), clone (reflinks) or dump", "upgrade")
+    else:
+        answers["mode"] = "new"
+        view = onboarding.versions_view()
+        answers["version"] = _ask(
+            "PostgreSQL version to install ("
+            + ", ".join(str(r["major"]) for r in view["versions"]) + ")",
+            str(view["recommended"] or ""))
+    if others:
+        got = _ask("Replicas to clone (comma-separated, '-' for none)",
+                   ",".join(others))
+        answers["replicas"] = [] if got == "-" else \
+            [x.strip() for x in got.split(",") if x.strip()]
+    answers["control_cidrs"] = _ask(
+        "The control plane's address (CIDR, e.g. 10.0.0.10/32)")
+    answers["app_cidrs"] = _ask("Application networks (CIDR, optional)")
+    if _yes("Put PgDog in front of the cluster?"):
+        answers["pooler"] = {
+            "host": _ask("Pooler host"),
+            "port": _ask("Pooler port", str(onboarding.DEFAULT_POOLER_PORT)),
+            "image": _ask("PgDog image (pinned tag or digest)",
+                          "ghcr.io/pgdogdev/pgdog:"),
+            "app_user": _ask("Application login"),
+            "app_database": _ask("Application database"),
+        }
+    return answers
+
+
+def cmd_init(args) -> int:
+    """The guided first-run setup (the console's Setup view, in a terminal)."""
+    path = args.config or cfg.DEFAULT_CONFIG_PATH
+    cluster = cfg.load(args.config)
+    from . import store as store_mod
+    editable = store_mod.get_store() is not None or os.access(
+        Path(path) if Path(path).exists() else Path(path).parent, os.W_OK)
+    print(BOLD("\n  Readiness"))
+    blocked = False
+    for c in onboarding.readiness(cluster, editable):
+        mark = GREEN("ok") if c.ok else (RED("no") if c.blocking else YELLOW("--"))
+        print(f"  {mark:>4}  {c.label}: {DIM(c.detail)}")
+        blocked |= c.blocking and not c.ok
+    if args.answers:
+        answers = json.loads(Path(args.answers).read_text())
+    elif sys.stdin.isatty():
+        answers = _interview(cluster)
+    else:
+        print(RED("\n  no terminal to ask in: pass --answers FILE (JSON)\n"))
+        return 2
+    try:
+        choices = onboarding.choices_from(answers)
+        setup = onboarding.build(cluster, choices,
+                                 persist=lambda c: cfg.dump(c, path))
+    except onboarding.SetupError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print()
+    for line in setup.render().splitlines():
+        print(f"  {line}")
+    if blocked:
+        print(RED("\n  Fix the readiness items marked 'no' first.\n"))
+        return 2
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+            return 0
+        typed = _ask(f"\n  Type the primary's name ({cluster.primary}) to run it")
+        if typed != cluster.primary:
+            print(BOLD("\n  Not confirmed; nothing was changed.\n"))
+            return 0
+    print()
+    try:
+        result = onboarding.run(setup, log=lambda m: print(DIM(f"  {m}")))
+    except onboarding.SetupError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(GREEN(f"\n  Done: PostgreSQL {result['version']}, "
+                f"{len(result['completed'])} operations.\n"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -601,6 +722,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("validate", help="check the configuration")
     s.set_defaults(func=cmd_validate)
+
+    s = sub.add_parser("init", help="guided first-run setup: install or adopt "
+                                    "PostgreSQL, harden it, add replicas and PgDog")
+    s.add_argument("--answers", help="a JSON file with the answers, instead of "
+                                     "asking (same fields as the console)")
+    s.add_argument("--yes", action="store_true",
+                   help="run without the typed confirmation")
+    s.set_defaults(func=cmd_init)
 
     s = sub.add_parser("provision",
                        help="install a PostgreSQL version on a node, hardened")

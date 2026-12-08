@@ -339,3 +339,113 @@ def test_healthz_reports_the_revision_for_the_deploy_check(client, monkeypatch):
     status, body = client.get("/healthz")
     assert status == 200
     assert body["revision"] == "0123456789abcdef0123456789abcdef01234567"
+
+
+# ---------------------------------------------------------------------------
+# The first-run setup
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def setup_env(tmp_path, monkeypatch, cluster_file):
+    monkeypatch.setenv("HA_CONTROL_PKI_DIR", str(tmp_path / "pki"))
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    return tmp_path
+
+
+def _store_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_CONTROL_STORE", str(tmp_path / "nodes.db.enc"))
+    monkeypatch.setenv("HA_CONTROL_STORE_KEY", "a-long-test-store-key-123")
+    from ha_control import store as store_mod
+    store_mod.get_store().seed_if_missing()
+
+
+def test_the_setup_endpoints_need_a_session(client):
+    assert client.get("/api/setup")[0] == 401
+    for path in ("/api/setup/detect", "/api/setup/plan", "/api/setup/run"):
+        assert client.post(path, {})[0] == 401, path
+
+
+def test_the_setup_endpoints_check_the_csrf_token(client, setup_env):
+    client.login()
+    for path in ("/api/setup/detect", "/api/setup/plan", "/api/setup/run"):
+        client.csrf = "wrong"
+        assert client.post(path, {"mode": "new"})[0] == 403, path
+
+
+def test_setup_reports_readiness_and_versions(client, setup_env):
+    client.login()
+    status, body = client.get("/api/setup")
+    assert status == 200
+    checks = {c["key"]: c for c in body["checks"]}
+    assert not checks["editable"]["ok"]  # cluster.yaml only
+    assert body["ready"] is False
+    assert body["versions"]["recommended"] in (15, 16, 17, 18, 19)
+    assert [n["name"] for n in body["nodes"]] == ["primary-1", "standby-1"]
+    assert body["configured"] is False
+
+
+def test_setup_plan_for_a_new_cluster(client, setup_env):
+    client.login()
+    status, body = client.post("/api/setup/plan", {
+        "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32"})
+    assert status == 200, body
+    assert [o["key"] for o in body["ops"]] == [
+        "ca", "pin", "primary", "least-privilege", "replica:standby-1"]
+    assert body["confirm"] == "primary-1"
+    assert "OPERATIONS" in body["plan"]
+
+
+def test_setup_plan_refusals_are_409(client, setup_env):
+    client.login()
+    status, body = client.post("/api/setup/plan", {
+        "mode": "new", "version": 14, "control_cidrs": "10.1.0.10/32"})
+    assert status == 409 and "not supported" in body["error"]
+    status, body = client.post("/api/setup/plan", {"mode": "new"})
+    assert status == 409 and "control plane" in body["error"]
+
+
+def test_setup_run_needs_an_editable_topology(client, setup_env):
+    client.login()
+    status, body = client.post("/api/setup/run", {
+        "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
+        "confirm": "primary-1"})
+    assert status == 409 and body["code"] == "not_editable"
+
+
+def test_setup_run_needs_the_typed_confirmation(client, setup_env, monkeypatch):
+    _store_env(setup_env, monkeypatch)
+    client.login()
+    status, body = client.post("/api/setup/run", {
+        "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
+        "confirm": "yes"})
+    assert status == 400 and "primary-1" in body["error"]
+
+
+def test_setup_run_starts_a_job(client, setup_env, monkeypatch):
+    _store_env(setup_env, monkeypatch)
+    from ha_control import onboarding
+    ran = []
+    monkeypatch.setattr(onboarding, "run",
+                        lambda setup, log: ran.append(setup.version)
+                        or {"status": "ok", "completed": ["x"]})
+    client.login()
+    status, body = client.post("/api/setup/run", {
+        "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
+        "confirm": "primary-1"})
+    assert status == 202 and body["action"] == "setup"
+    import time
+    for _ in range(50):
+        _, job = client.get(f"/api/jobs/{body['id']}")
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["state"] == "ok" and ran == [18]
+
+
+def test_setup_run_is_refused_in_read_only_mode(read_only_client, setup_env):
+    read_only_client.login()
+    status, body = read_only_client.post("/api/setup/run", {
+        "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
+        "confirm": "primary-1"})
+    assert status == 403 and body["code"] == "read_only"

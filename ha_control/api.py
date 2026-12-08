@@ -34,6 +34,7 @@ from pathlib import Path
 from . import auth as auth_mod
 from . import bootstrap as bootstrap_mod
 from . import config as cfg
+from . import onboarding
 from . import ops
 from . import pki as pki_mod
 from . import replicas
@@ -42,6 +43,7 @@ from . import serverstatus
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
+from . import upgrade as upgrade_mod
 from . import validate as _v
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
 from .config import Node
@@ -888,6 +890,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/servers":
             self._api_servers()
             return
+        if path == "/api/setup":
+            self._api_setup()
+            return
         if path.startswith("/api/jobs/"):
             self._api_job(path[len("/api/jobs/"):])
             return
@@ -920,6 +925,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/nodes":
                 self._api_node_add()
                 return
+            if path == "/api/setup/detect":
+                self._api_setup_detect()
+                return
+            if path == "/api/setup/plan":
+                self._api_setup_plan()
+                return
+            if path == "/api/setup/run":
+                self._api_setup_run()
+                return
             if path == "/api/nodes/bootstrap":
                 self._api_bootstrap()
                 return
@@ -935,7 +949,8 @@ class Handler(BaseHTTPRequestHandler):
         except AuthError as exc:
             self._auth_error(exc)
             return
-        except (ops.SwitchBlocked, replicas.ReplicaError) as exc:
+        except (ops.SwitchBlocked, replicas.ReplicaError,
+                onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1464,6 +1479,107 @@ class Handler(BaseHTTPRequestHandler):
         self.server.activity.add(actor, f"node removed -> {name}", "ok",
                                  f"{name} was taken out of the topology")
         self._json(200, {"removed": name, "primary": cluster.primary})
+
+    # -- first-run setup -------------------------------------------------
+
+    def _api_setup(self) -> None:
+        """What the setup needs, what it can install, and the topology."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            cluster = None
+            load_error = redact(str(exc))
+        else:
+            load_error = None
+        editable = store_mod.get_store() is not None
+        checks = onboarding.readiness(cluster, editable)
+        nodes = []
+        if cluster is not None:
+            nodes = [{"name": n.name, "host": n.host, "port": n.port,
+                      "primary": n.name == cluster.primary,
+                      "service": n.service or None} for n in cluster.nodes]
+        self._json(200, {
+            "checks": [c.view() for c in checks],
+            "ready": all(c.ok for c in checks if c.blocking),
+            "versions": onboarding.versions_view(),
+            "nodes": nodes,
+            "primary": cluster.primary if cluster else None,
+            "pg_version": cluster.pg_version if cluster else None,
+            "sslmode": cluster.sslmode if cluster else None,
+            "pooler": ({"host": cluster.pooler.host, "port": cluster.pooler.port}
+                       if cluster and cluster.pooler else None),
+            "configured": bool(cluster and cluster.pg_version
+                               and cluster.sslmode == "verify-full"),
+            "read_only": self.server.read_only,
+            "error": load_error,
+        })
+
+    def _api_setup_detect(self) -> None:
+        """Connect to the existing primary and say where it stands."""
+        self._require_session_and_csrf()
+        cluster = cfg.load()
+        d = upgrade_mod.detect(cluster.primary_node)
+        self._json(200, d.view())
+
+    def _setup_from(self, data: dict):
+        choices = onboarding.choices_from(data.get("choices") or data)
+        cluster = cfg.load()
+        return cluster, onboarding.build(cluster, choices,
+                                         persist=store_mod.save_cluster)
+
+    def _api_setup_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        try:
+            _cluster, setup = self._setup_from(data)
+        except onboarding.SetupError as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     "setup preview", "blocked", str(exc))
+            raise
+        out = setup.view()
+        out["plan"] = setup.render()
+        out["confirm"] = _cluster.primary
+        self._json(200, out)
+
+    def _api_setup_run(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        if self._editable_store() is None:
+            return
+        cluster, setup = self._setup_from(data)
+        confirm = str(data.get("confirm") or "").strip()
+        if confirm != cluster.primary:
+            self._error(400, f"type the primary's name ({cluster.primary}) "
+                             "exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            try:
+                result = onboarding.run(setup,
+                                        log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, "setup", "failed", str(exc))
+                raise
+            self.server.activity.add(
+                actor, "setup", "ok",
+                f"PostgreSQL {setup.version}: " + ", ".join(result["completed"]))
+            self.server.cached_snapshot(force=True)
+            return result
+
+        self.server.activity.add(actor, "setup", "started",
+                                 f"{len(setup.ops)} operations")
+        job = self.server.jobs.submit("setup", cluster.primary, run)
+        self._json(202, job.view())
 
     def _editable_store(self):
         """The node store, or an error when the topology cannot be edited.

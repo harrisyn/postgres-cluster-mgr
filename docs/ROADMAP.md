@@ -67,7 +67,7 @@ primary without ever producing two of them.
      dropped is: stop the new one, swap the ports back, start the old
      one. Logical replication as the low-downtime alternative for large
      databases.
-6. **Guided onboarding.** A first-run wizard in the console (and
+6. 🚧 **Guided onboarding.** (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
    `ha-control init` in the terminal): hosts, SSH bootstrap, version,
    pooler, then a plan with every step, a typed confirmation, and a
    live job log. Its first question is whether a primary already

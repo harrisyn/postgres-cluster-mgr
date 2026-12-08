@@ -356,6 +356,62 @@ one truncated key, and it is the safe way round: a key that is not
 shown is better than a key that is.
 
 
+## Setting up a cluster: the Setup view and `ha-control init`
+
+The fastest path from a few hosts to a hardened, replicated cluster is
+the **Setup** panel at the top of the console (or `ha-control init` in
+a terminal, which asks the same questions). Define the hosts in the
+Nodes panel and give the control plane SSH access first; then:
+
+1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE`), the
+   pgpass file is writable, every node has an SSH key, and whether a
+   CA exists yet (the setup creates one if not).
+2. **Is there already a database on the primary?**
+   - *No* - choose the version to install (the newest supported one is
+     recommended; the list comes from postgresql.org's release data).
+   - *Yes* - the console connects to it and shows its version, how many
+     minor and major releases it is behind, its end-of-life date, its
+     databases, size and extensions. Then either **keep** it (new nodes
+     are installed with the same major) or **upgrade side by side**:
+     the new version is installed next to it, `pg_upgradecluster`
+     copies everything onto the original port, and the old cluster is
+     kept, stopped, on a spare port for rollback (see below).
+3. **Which nodes become replicas** - each is installed with the same
+   version and cloned from the primary.
+4. **Who may connect** - the control plane's address and, optionally,
+   the application networks. `pg_hba.conf` accepts only `hostssl` +
+   `scram-sha-256` from these and between the nodes.
+5. **A pooler (optional)** - the PgDog host, a pinned image, and an
+   application login and database. The database is created (and owned
+   by that login) if it does not exist.
+
+Then **Review the plan**: every operation and the steps inside it,
+with the warnings, before anything runs. Typing the primary's name
+runs it as a background job with a live log. The operations, in order:
+
+| Operation | What happens |
+|---|---|
+| CA | create the cluster CA, if there is none |
+| pin / upgrade | record the version every node is installed with, or upgrade the existing primary first |
+| primary | provision (new) or harden (existing) it: TLS, scram, pg_hba, the three least-privilege roles |
+| least privilege | the control plane switches to `ha_monitor` / `ha_admin` and `sslmode=verify-full` against the CA |
+| replicas | clone each one over verify-full TLS and wait for it to stream |
+| application login | create the database if needed and the login, password kept in the credential store |
+| PgDog | deploy it with TLS required from clients and verify-full to the nodes |
+
+Every answer is checked again on the server, and the whole plan is
+built before anything runs, so a refusal (an unsupported or end-of-life
+version, a container primary, a replica that is not in the topology)
+shows on the review screen rather than half way through. A run stops at
+the first failure and names what completed; every step checks before
+it changes, so it is safe to run again after fixing the cause. Run it
+again later to add replicas or the pooler.
+
+`ha-control init --answers answers.json` takes the same fields as the
+console (`mode`, `version`, `action`, `upgrade_to`, `upgrade_method`,
+`replicas`, `control_cidrs`, `app_cidrs`, `pooler`) for scripted
+setups; without `--yes` it prints the plan and stops.
+
 ## Installing PostgreSQL on a node
 
 ```bash
@@ -372,12 +428,24 @@ Debian and Ubuntu are supported; PostgreSQL 15 to 19 (14 is past end of life).
 |---|---|
 | preflight | the OS, the architecture, what is installed already |
 | repository | the PGDG apt repository; its signing key is fetched over HTTPS and refused unless its fingerprint is the pinned `B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8` |
-| packages | `postgresql-<version>`; a primary's cluster is created with data checksums, a replica gets no cluster (add-replica clones one) |
+| packages | `postgresql-<version>`; a primary's cluster is created with data checksums, a replica's is cloned (below) |
 | tls | the node's certificate from the cluster CA, sent over SSH stdin into `/etc/postgresql-tls` (key 0600, owned by postgres) |
 | configuration | a `conf.d` drop-in (TLS 1.2+, `scram-sha-256`, `wal_log_hints`, replication, connection logging, `listen_addresses` limited to the node) and a `hostssl`-only `pg_hba.conf`; the old one is kept as a timestamped backup |
 | restart | the cluster's unit, enabled |
 | roles | `ha_monitor`, `ha_admin`, `replicator` with least privilege; passwords generated here, sent only as SCRAM verifiers, saved to the pgpass file (0600) |
 | verify | a connection with the cluster's TLS policy, checking TLS, `wal_log_hints`, `password_encryption` and the version |
+
+A **replica** (`--role replica`, the default for a non-primary node)
+gets the same packages, certificate, configuration and `pg_hba.conf`,
+but its data comes from the primary:
+
+| Step | What happens |
+|---|---|
+| primary access | the same `pg_hba.conf` is installed on the primary (backed up) and reloaded, so it accepts replication from the new node |
+| slot | a physical replication slot for the node on the primary |
+| clone | `pg_createcluster`, then `pg_basebackup -R` over verify-full TLS as `replicator`; the password is in a 0600 passfile on the replica, never in `primary_conninfo` or on a command line. An existing cluster that is not a replica is refused, never overwritten; a failed clone drops its slot |
+| configuration, restart | as on the primary |
+| verify | the node is `streaming` in the primary's `pg_stat_replication`, in recovery, and reachable over TLS |
 
 It stops at the first failed step and says which steps completed;
 every step checks before it changes, so it is safe to run again.
@@ -730,6 +798,7 @@ ha-control add-replica --name <n> --host <h> [--port p]
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration
+ha-control init                 # guided first-run setup (see Setting up a cluster)
 ```
 
 `switch`, `apply`, `add-replica`, `remove-replica` and `add-database`
