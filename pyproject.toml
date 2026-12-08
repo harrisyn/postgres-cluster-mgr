@@ -5,6 +5,8 @@ description = "PostgreSQL HA control plane for a PostgreSQL cluster"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0",
+    # The node store is encrypted at rest.
+    "cryptography>=42.0",
 ]
 
 [project.optional-dependencies]

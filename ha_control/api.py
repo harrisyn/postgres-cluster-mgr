@@ -38,7 +38,9 @@ from . import ops
 from . import replicas
 from . import serverstatus
 from . import sshkeys
+from . import store as store_mod
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
+from .config import Node
 
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
 STATIC_DIR = Path(__file__).parent / "static"
@@ -73,6 +75,107 @@ def redact(text: str) -> str:
     out = str(text)
     for pattern, replacement in _REDACT:
         out = pattern.sub(replacement, out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The node definitions
+# ---------------------------------------------------------------------------
+
+# A node name ends up in a file name, a log line and a shell command,
+# so it is kept to characters that cannot mean anything else.
+NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+NODE_ROLES = ("primary", "replica")
+
+
+def node_view(node) -> dict:
+    """A node as the console shows it."""
+    return {
+        "name": node.name,
+        "host": node.host,
+        "port": node.port,
+        "public_host": node.public_host,
+        "ssh_user": node.ssh_user,
+        "ssh_key": node.ssh_key,
+        "superuser": node.superuser,
+        "admin_user": node.admin_user,
+        "service": node.service,
+        "process_name": node.process_name,
+        "databases": list(node.databases),
+        "allowed_roles": list(node.allowed_roles),
+    }
+
+
+def node_fields(data: dict, current: dict) -> dict:
+    """The editable fields of a node, from a request body.
+
+    Only the fields that were sent are returned, so an update only
+    touches what the operator named.
+    """
+    out: dict = {}
+
+    if "host" in data:
+        host = str(data["host"] or "").strip()
+        if not host:
+            raise ValueError("the host is required")
+        out["host"] = host
+
+    if "port" in data:
+        try:
+            port = int(data["port"])
+        except (TypeError, ValueError):
+            raise ValueError("the port has to be a number") from None
+        if not 1 <= port <= 65535:
+            raise ValueError("the port has to be between 1 and 65535")
+        out["port"] = port
+
+    for key in ("public_host", "ssh_key", "admin_user", "service"):
+        if key in data:
+            out[key] = str(data[key] or "").strip() or None
+
+    if "ssh_user" in data:
+        user = str(data["ssh_user"] or "").strip()
+        if not user:
+            raise ValueError("the SSH user is required")
+        out["ssh_user"] = user
+
+    if "superuser" in data:
+        superuser = str(data["superuser"] or "").strip()
+        if not superuser:
+            raise ValueError("the superuser is required")
+        out["superuser"] = superuser
+
+    if "process_name" in data:
+        out["process_name"] = (str(data["process_name"] or "").strip()
+                               or "postgres")
+
+    if "databases" in data:
+        dbs = data["databases"]
+        if isinstance(dbs, str):
+            dbs = [d.strip() for d in dbs.split(",") if d.strip()]
+        if not isinstance(dbs, list) or any(not isinstance(d, str)
+                                            for d in dbs):
+            raise ValueError("the databases have to be a list of names")
+        out["databases"] = dbs
+
+    if "allowed_roles" in data:
+        roles = data["allowed_roles"]
+        if isinstance(roles, str):
+            roles = [r.strip() for r in roles.split(",") if r.strip()]
+        if not isinstance(roles, list) or not roles:
+            raise ValueError("the node needs at least one role")
+        bad = set(roles) - set(NODE_ROLES)
+        if bad:
+            raise ValueError(
+                f"unknown roles {sorted(bad)}; valid roles are "
+                f"{NODE_ROLES[0]!r} and {NODE_ROLES[1]!r}"
+            )
+        out["allowed_roles"] = roles
+
+    if not out and current:
+        # An update with no fields is a no-op, not an error.
+        return {k: v for k, v in current.items() if k != "name"}
     return out
 
 
@@ -699,6 +802,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/credentials":
             self._api_credentials()
             return
+        if path == "/api/nodes":
+            self._api_nodes()
+            return
         if path == "/api/servers":
             self._api_servers()
             return
@@ -731,6 +837,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
                 return
+            if path == "/api/nodes":
+                self._api_node_add()
+                return
+            if path == "/api/nodes/bootstrap":
+                self._api_bootstrap()
+                return
+            if path.startswith("/api/nodes/"):
+                self._api_node_update(path[len("/api/nodes/"):])
+                return
             if path == "/api/nodes/bootstrap":
                 self._api_bootstrap()
                 return
@@ -753,6 +868,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/session":
                 self._api_logout()
+                return
+            if path.startswith("/api/nodes/"):
+                self._api_node_remove(path[len("/api/nodes/"):])
                 return
         except AuthError as exc:
             self._auth_error(exc)
@@ -1030,6 +1148,215 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"entries": self.server.activity.entries()})
 
+    # -- the node definitions --------------------------------------------
+
+    def _api_nodes(self) -> None:
+        """The node definitions, as the topology holds them."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            cluster = cfg.load()
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        self._json(200, {
+            "nodes": [node_view(n) for n in cluster.nodes],
+            "primary": cluster.primary,
+            "editable": store_mod.store_path() is not None,
+        })
+
+    def _api_node_add(self) -> None:
+        """Add a node to the topology."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        name = str(data.get("name") or "").strip()
+        if not NODE_NAME_RE.match(name):
+            self._error(400, "the node name has to start with a letter or a "
+                            "digit and may hold letters, digits, dots, dashes "
+                            "and underscores")
+            return
+        try:
+            fields = node_fields(data, {})
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        if "host" not in fields:
+            self._error(400, "the host is required")
+            return
+        fields.setdefault("port", 5432)
+
+        actor = sess.username or "operator"
+
+        def change(cluster):
+            if cluster.has_node(name):
+                raise ValueError(f"there is already a node named {name!r}")
+            cluster.nodes.append(Node(name=name, **fields))
+
+        try:
+            cluster = store.mutate(change)
+        except ValueError as exc:
+            self._error(409, str(exc), code="conflict")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        self.server.activity.add(actor, f"node added -> {name}", "ok",
+                                 f"{name} was added to the topology")
+        self._json(200, {
+            "node": node_view(cluster.node(name)),
+            "primary": cluster.primary,
+        })
+
+    def _api_node_update(self, name: str) -> None:
+        """Change a node's details."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        try:
+            fields = node_fields(data, {})
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+
+        actor = sess.username or "operator"
+        changed: list[str] = []
+
+        def change(cluster):
+            node = cluster.node(name)          # KeyError -> 404
+            before = node_view(node)
+            for key, value in fields.items():
+                if getattr(node, key) != value:
+                    changed.append(key)
+                    setattr(node, key, value)
+
+        try:
+            cluster = store.mutate(change)
+        except KeyError:
+            self._error(404, f"there is no node named {name!r}")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        # The log records *what* changed, never the values.
+        self.server.activity.add(
+            actor, f"node updated -> {name}", "ok",
+            f"{name}: {', '.join(changed) if changed else 'no change'}"
+        )
+        self._json(200, {
+            "node": node_view(cluster.node(name)),
+            "changed": changed,
+        })
+
+    def _api_node_remove(self, name: str) -> None:
+        """Take a node out of the topology."""
+        try:
+            sess = self._require_session_and_csrf()
+            data = self._read_json()
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+
+        confirm = str(data.get("confirm") or "").strip()
+        if confirm != name:
+            self._error(400,
+                        f"type the node name ({name}) exactly to confirm")
+            return
+
+        actor = sess.username or "operator"
+
+        def change(cluster):
+            if name == cluster.primary:
+                raise ValueError(
+                    f"{name!r} is the primary. Promote another node before "
+                    "taking it out of the topology."
+                )
+            cluster.nodes = [n for n in cluster.nodes if n.name != name]
+
+        try:
+            cluster = store.mutate(change)
+        except ValueError as exc:
+            self._error(409, str(exc), code="conflict")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+
+        self.server.activity.add(actor, f"node removed -> {name}", "ok",
+                                 f"{name} was taken out of the topology")
+        self._json(200, {"removed": name, "primary": cluster.primary})
+
+    def _editable_store(self):
+        """The node store, or an error when the topology cannot be edited.
+
+        The topology is only editable when it lives in the encrypted
+        store. While it is still in `cluster.yaml` - which the compose
+        mounts read-only - the console says so instead of pretending.
+        """
+        store = store_mod.get_store()
+        if store is None:
+            self._error(
+                409,
+                "the node definitions are still in cluster.yaml, which is "
+                "mounted read-only. Configure HA_CONTROL_STORE to make "
+                "them editable from the console.",
+                code="not_editable",
+            )
+            return None
+        return store
+
     def _api_job(self, job_id: str) -> None:
         try:
             self._require_session()
@@ -1236,6 +1563,17 @@ def serve() -> None:
             "configured. /healthz still answers.",
             flush=True,
         )
+    # The node store is seeded from the configuration file the first
+    # time the app starts with one configured. The seed file stays
+    # read-only; the store is what the console edits.
+    try:
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            print(f"ha-control: seeded the node store {store.path} from "
+                  f"{cfg.DEFAULT_CONFIG_PATH}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: the node store could not be seeded: "
+              f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
     print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()

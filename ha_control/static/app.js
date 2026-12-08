@@ -117,7 +117,7 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers()]);
+                       loadServers(), loadNodes()]);
     startActivityPoll();
   } else {
     showLogin();
@@ -651,8 +651,231 @@ function pollJob(jobId, kind) {
   }, 1200);
 }
 
-/* ------------------------------------------------------------ credentials -- */
+/* ---------------------------------------------------------------- nodes -- */
 
+function renderNodes(data) {
+  const body = $('#nodes-body');
+  const nodes = (data && data.nodes) || [];
+  const editable = !!(data && data.editable);
+  $('#nodes-note').textContent = editable
+    ? 'The encrypted node store — the console owns these'
+    : 'cluster.yaml is mounted read-only — the console cannot change these';
+
+  if (!nodes.length) {
+    body.innerHTML = '<p class="hint">No nodes are configured.</p>';
+    return;
+  }
+
+  const rows = nodes.map((n) => `
+    <div class="noderow">
+      <div class="noderow__name">${esc(n.name)}</div>
+      <div class="noderow__addr">${esc(n.host)}:${esc(n.port)}</div>
+      <div class="noderow__meta">${esc(n.ssh_user)} · ${esc(n.ssh_key || 'no key set')}</div>
+      <div class="noderow__roles">${(n.allowed_roles || []).map((r) =>
+        `<span class="chip chip--info"><i class="chip__dot"></i>${esc(r)}</span>`).join('')}</div>
+      <div class="noderow__actions">
+        <button class="btn btn--ghost btn--sm" data-node-edit="${esc(n.name)}" ${editable ? '' : 'disabled'}>Edit</button>
+        <button class="btn btn--ghost btn--sm" data-node-remove="${esc(n.name)}" ${editable ? '' : 'disabled'}>Remove</button>
+      </div>
+    </div>`).join('');
+
+  body.innerHTML = `<div class="noderows">${rows}</div>
+    ${editable ? '' : '<p class="hint">The topology still lives in cluster.yaml, which is mounted read-only. Configure HA_CONTROL_STORE to edit it from here.</p>'}`;
+
+  body.querySelectorAll('[data-node-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const node = nodes.find((n) => n.name === btn.dataset.nodeEdit);
+      renderNodeForm(node);
+    });
+  });
+  body.querySelectorAll('[data-node-remove]').forEach((btn) => {
+    btn.addEventListener('click', () => renderNodeRemove(btn.dataset.nodeRemove));
+  });
+}
+
+function renderNodeForm(node) {
+  const box = $('#node-form');
+  const adding = !node;
+  const n = node || {
+    name: '', host: '', port: 5432, public_host: '', ssh_user: 'root',
+    ssh_key: '', superuser: 'postgres', admin_user: '', service: '',
+    process_name: 'postgres', databases: [], allowed_roles: ['replica'],
+  };
+  const roles = n.allowed_roles || [];
+
+  box.innerHTML = `
+    <div class="subpanel">
+      <p class="micro">${adding ? 'Add a node' : `Edit ${esc(n.name)}`}</p>
+      <p class="hint">
+        The address and the credentials the app uses for this node. A node
+        that has been onboarded onto the shared key is reached with that key,
+        whatever the key field below says.
+      </p>
+      <div class="formgrid formgrid--two">
+        ${adding ? `
+        <label class="field">
+          <span class="field__label">Name</span>
+          <input class="field__input" type="text" id="node-name" spellcheck="false"
+                 placeholder="standby-2">
+        </label>` : ''}
+        <label class="field">
+          <span class="field__label">Host</span>
+          <input class="field__input" type="text" id="node-host" spellcheck="false"
+                 value="${esc(n.host)}" placeholder="10.1.0.5">
+        </label>
+        <label class="field">
+          <span class="field__label">Port</span>
+          <input class="field__input" type="number" id="node-port" value="${esc(n.port)}">
+        </label>
+        <label class="field">
+          <span class="field__label">Public host</span>
+          <input class="field__input" type="text" id="node-public-host" spellcheck="false"
+                 value="${esc(n.public_host || '')}" placeholder="203.0.113.12">
+        </label>
+        <label class="field">
+          <span class="field__label">SSH user</span>
+          <input class="field__input" type="text" id="node-ssh-user" spellcheck="false"
+                 value="${esc(n.ssh_user)}">
+        </label>
+        <label class="field">
+          <span class="field__label">SSH key</span>
+          <input class="field__input" type="text" id="node-ssh-key" spellcheck="false"
+                 value="${esc(n.ssh_key || '')}" placeholder="/root/.ssh/id_rsa">
+        </label>
+        <label class="field">
+          <span class="field__label">Superuser</span>
+          <input class="field__input" type="text" id="node-superuser" spellcheck="false"
+                 value="${esc(n.superuser)}">
+        </label>
+        <label class="field">
+          <span class="field__label">Admin user</span>
+          <input class="field__input" type="text" id="node-admin-user" spellcheck="false"
+                 value="${esc(n.admin_user || '')}">
+        </label>
+        <label class="field">
+          <span class="field__label">Swarm service</span>
+          <input class="field__input" type="text" id="node-service" spellcheck="false"
+                 value="${esc(n.service || '')}" placeholder="my-postgres-replica">
+        </label>
+        <label class="field">
+          <span class="field__label">Databases</span>
+          <input class="field__input" type="text" id="node-databases" spellcheck="false"
+                 value="${esc((n.databases || []).join(', '))}" placeholder="appdb, postgres">
+        </label>
+        <div class="field">
+          <span class="field__label">Allowed roles</span>
+          <div class="checkrow">
+            <label class="check">
+              <input type="checkbox" id="node-role-primary" ${roles.includes('primary') ? 'checked' : ''}> primary
+            </label>
+            <label class="check">
+              <input type="checkbox" id="node-role-replica" ${roles.includes('replica') ? 'checked' : ''}> replica
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary btn--sm" id="btn-node-save">${adding ? 'Add the node' : 'Save the changes'}</button>
+        <button class="btn btn--ghost btn--sm" id="btn-node-cancel">Cancel</button>
+      </div>
+    </div>`;
+
+  $('#btn-node-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+
+  $('#btn-node-save').addEventListener('click', async () => {
+    const roles = [];
+    if ($('#node-role-primary').checked) roles.push('primary');
+    if ($('#node-role-replica').checked) roles.push('replica');
+    const payload = {
+      host: $('#node-host').value.trim(),
+      port: parseInt($('#node-port').value, 10),
+      public_host: $('#node-public-host').value.trim(),
+      ssh_user: $('#node-ssh-user').value.trim(),
+      ssh_key: $('#node-ssh-key').value.trim(),
+      superuser: $('#node-superuser').value.trim(),
+      admin_user: $('#node-admin-user').value.trim(),
+      service: $('#node-service').value.trim(),
+      databases: $('#node-databases').value.split(',').map((d) => d.trim()).filter(Boolean),
+      allowed_roles: roles,
+    };
+    if (adding) payload.name = $('#node-name').value.trim();
+    try {
+      if (adding) {
+        await api('/api/nodes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`${payload.name} was added`, 'ok');
+      } else {
+        await api(`/api/nodes/${encodeURIComponent(node.name)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(`${node.name} was updated`, 'ok');
+      }
+      box.innerHTML = '';
+      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+}
+
+function renderNodeRemove(name) {
+  const box = $('#node-form');
+  box.innerHTML = `
+    <div class="subpanel subpanel--danger">
+      <p class="micro">Remove ${esc(name)}</p>
+      <p class="hint">
+        The node is taken out of the topology. It is not touched on the
+        server: PostgreSQL keeps running, and the app stops managing it.
+      </p>
+      <div class="formgrid">
+        <label class="field">
+          <span class="field__label">Type <b>${esc(name)}</b> to confirm</span>
+          <input class="field__input" type="text" id="node-remove-confirm" placeholder="${esc(name)}">
+        </label>
+        <div class="actions">
+          <button class="btn btn--danger btn--sm" id="btn-node-remove-go" disabled>Remove the node</button>
+          <button class="btn btn--ghost btn--sm" id="btn-node-remove-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+
+  const confirm = $('#node-remove-confirm');
+  const go = $('#btn-node-remove-go');
+  confirm.addEventListener('input', () => {
+    go.disabled = confirm.value.trim() !== name;
+  });
+  $('#btn-node-remove-cancel').addEventListener('click', () => { box.innerHTML = ''; });
+  go.addEventListener('click', async () => {
+    try {
+      await api(`/api/nodes/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: confirm.value.trim() }),
+      });
+      box.innerHTML = '';
+      toast(`${name} was removed from the topology`, 'ok');
+      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
+    } catch (err) {
+      toast(err.message, 'bad');
+    }
+  });
+}
+
+async function loadNodes() {
+  try {
+    const data = await api('/api/nodes');
+    renderNodes(data);
+  } catch (err) {
+    $('#nodes-body').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+/* ------------------------------------------------------------ credentials -- */
 function renderCredentials(state) {
   const body = $('#credentials-body');
   if (!state) { body.innerHTML = '<div class="skeleton" style="height:160px"></div>'; return; }
@@ -677,12 +900,17 @@ function renderCredentials(state) {
     const label = onboarded ? 'on the shared key'
       : (n.initial_credential === 'set' ? `on an initial ${n.initial_kind}` : 'not onboarded');
     const cls = onboarded ? 'is-ok' : (n.initial_credential === 'set' ? 'is-warn' : 'is-bad');
+    // A node that is already onboarded can still be re-bootstrapped: the
+    // machine may have been rebuilt, or the shared key rotated, and the
+    // key has to be installed again.
+    const action = onboarded ? 'Re-install the key' : 'Bootstrap';
     return `
       <div class="nodecred">
         <div class="nodecred__name">${esc(n.name)}</div>
         <div class="nodecred__state kv__v ${cls}">${esc(label)}</div>
         <div class="nodecred__actions">
-          <button class="btn btn--ghost btn--sm" data-bootstrap="${esc(n.name)}" ${onboarded ? 'disabled' : ''}>Bootstrap</button>
+          <button class="btn btn--ghost btn--sm" data-bootstrap="${esc(n.name)}"
+                  title="${onboarded ? 'install the shared key on this node again' : 'install the shared key on this node'}">${esc(action)}</button>
         </div>
       </div>`;
   }).join('');
@@ -965,7 +1193,7 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers()]);
+                         loadServers(), loadNodes()]);
       startActivityPoll();
     } catch (err) {
       error.textContent = err.message;
@@ -978,9 +1206,12 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#btn-refresh').addEventListener('click', () => {
     loadStatus(true);
     loadServers(true);
+    loadNodes();
   });
 
   $('#btn-servers-refresh').addEventListener('click', () => loadServers(true));
+
+  $('#btn-node-add').addEventListener('click', () => renderNodeForm(null));
 
   $('#btn-logout').addEventListener('click', async () => {
     try {

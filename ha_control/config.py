@@ -1,8 +1,13 @@
 """Cluster topology model.
 
-The YAML file is the source of truth. Everything else in the app works
-from these objects, and `validate()` refuses to hand back a config that
-could produce split brain or an unreachable cluster.
+The topology lives in the encrypted node store (`ha_control/store.py`)
+once it is configured. `cluster.yaml` is the seed the store is built
+from, and it stays the source of truth for anything that does not
+configure a store - the CLI, the tests and the mock.
+
+Everything else in the app works from these objects, and `validate()`
+refuses to hand back a config that could produce split brain or an
+unreachable cluster.
 """
 from __future__ import annotations
 
@@ -215,7 +220,22 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
     )
 
 
-def load(path: str | Path | None = None) -> Cluster:
+def _apply_env(cluster: Cluster) -> Cluster:
+    """The environment wins over the stored values.
+
+    The deployment sets these, and the console must not be able to
+    change them behind the operator's back.
+    """
+    cluster.max_lag_bytes = _env_int("HA_CONTROL_MAX_LAG_BYTES",
+                                     cluster.max_lag_bytes)
+    cluster.backup_dir = (os.environ.get("HA_CONTROL_BACKUP_DIR")
+                          or cluster.backup_dir)
+    cluster.ssh_key_override = os.environ.get("HA_CONTROL_SSH_KEY")
+    return cluster
+
+
+def load_yaml(path: str | Path | None = None) -> Cluster:
+    """The topology as it is written in a YAML file."""
     p = Path(path) if path else DEFAULT_CONFIG_PATH
     if not p.exists():
         raise ConfigError(f"configuration file not found: {p}")
@@ -243,18 +263,48 @@ def load(path: str | Path | None = None) -> Cluster:
         primary=raw["primary"],
         nodes=nodes,
         pooler=pooler,
-        max_lag_bytes=_env_int("HA_CONTROL_MAX_LAG_BYTES",
-                               raw.get("max_lag_bytes", 16 * 1024 * 1024)),
-        backup_dir=os.environ.get("HA_CONTROL_BACKUP_DIR")
-        or raw.get("backup_dir", "/var/backups/ha-control"),
-        ssh_key_override=os.environ.get("HA_CONTROL_SSH_KEY"),
+        max_lag_bytes=int(raw.get("max_lag_bytes", 16 * 1024 * 1024)),
+        backup_dir=raw.get("backup_dir", "/var/backups/ha-control"),
     )
+    return _apply_env(cluster)
+
+
+def load(path: str | Path | None = None) -> Cluster:
+    """The topology.
+
+    The encrypted store, when one is configured; the YAML file
+    otherwise. The store is read from disk every time, so a change made
+    by the CLI is picked up by the running app.
+    """
+    from . import store as store_mod
+
+    store = store_mod.get_store()
+    if store is not None:
+        try:
+            cluster = store.load()
+        except store_mod.StoreError as exc:
+            raise ConfigError(str(exc)) from exc
+        _apply_env(cluster)
+        cluster.validate()
+        return cluster
+
+    cluster = load_yaml(path)
     cluster.validate()
     return cluster
 
 
 def dump(cluster: Cluster, path: str | Path) -> Path:
-    """Write the config back out in the canonical form."""
+    """Write the topology back out.
+
+    Into the encrypted store when one is configured - that is where the
+    topology lives then - and into the YAML file otherwise.
+    """
+    from . import store as store_mod
+
+    if store_mod.get_store() is not None:
+        store_mod.save_cluster(cluster)
+        return store_mod.store_path()
+
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     doc: dict[str, Any] = {

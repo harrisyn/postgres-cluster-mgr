@@ -18,8 +18,8 @@ COPY pyproject.toml ./
 COPY ha_control ./ha_control
 RUN pip install --no-cache-dir .
 
-RUN mkdir -p /etc/ha-control /etc/ha-control/secrets /backups
-VOLUME ["/backups", "/etc/ha-control/secrets"]
+RUN mkdir -p /etc/ha-control /etc/ha-control/secrets /var/lib/ha-control /backups
+VOLUME ["/backups", "/etc/ha-control/secrets", "/var/lib/ha-control"]
 
 ENV HA_CONTROL_CONFIG=/etc/ha-control/cluster.yaml
 

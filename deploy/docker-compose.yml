@@ -60,6 +60,17 @@ services:
       # How long the status snapshot and the fencing probe are cached.
       HA_CONTROL_STATUS_TTL: "${HA_CONTROL_STATUS_TTL:-5}"
       HA_CONTROL_SSH_PROBE_TTL: "${HA_CONTROL_SSH_PROBE_TTL:-60}"
+      # The node store. The topology lives here, encrypted, and the
+      # console owns it: an address that changed is edited in the
+      # console, not in the read-only cluster.yaml.
+      #
+      # cluster.yaml stays the seed: the first time the app starts with
+      # a key set, the store is seeded from it and becomes the live
+      # topology. Without a key the seed file remains the source of
+      # truth, so setting this alone changes nothing.
+      HA_CONTROL_STORE: "${HA_CONTROL_STORE:-/var/lib/ha-control/cluster.db.enc}"
+      HA_CONTROL_STORE_KEY: "${HA_CONTROL_STORE_KEY:-}"
+      HA_CONTROL_STORE_KEY_FILE: "${HA_CONTROL_STORE_KEY_FILE:-}"
     volumes:
       # Absolute source paths. A relative source (`./cluster.yaml`) makes
       # Docker create an empty DIRECTORY when the file is not in the
@@ -70,6 +81,8 @@ services:
       - /root/.ssh:/root/.ssh:ro
       - backups:/backups
       - ha-control-secrets:/etc/ha-control/secrets
+      # The encrypted node store: the topology the console edits.
+      - ha-control-state:/var/lib/ha-control
     labels:
       - traefik.enable=true
       - traefik.docker.network=dokploy-network
@@ -97,3 +110,6 @@ volumes:
   # markers. It is a root-owned volume, outside the repository.
   ha-control-secrets:
     name: ha-control-secrets
+  # The encrypted node store: the topology the console edits.
+  ha-control-state:
+    name: ha-control-state

@@ -421,6 +421,32 @@ def test_a_node_that_is_not_onboarded_uses_its_configured_key(store):
     assert store.resolve_key(node) == "/root/.ssh/id_rsa"
 
 
+def test_an_onboarded_node_can_be_bootstrapped_again(store, monkeypatch):
+    """A rebuilt machine, or a rotated shared key, needs the key again.
+
+    The onboarding marker says the node was onboarded; it does not say
+    the key is still on it. The console offers the bootstrap again for
+    exactly that case.
+    """
+    node = make_node()
+    ssh = FakeSSH(shared_key_path=str(store.shared_key_path))
+    monkeypatch.setattr(t, "ssh_exec", ssh)
+
+    bootstrap_mod.bootstrap_node(None, node, store, password=INITIAL_PASSWORD)
+    assert store.is_onboarded("standby-1")
+
+    result = bootstrap_mod.bootstrap_node(None, node, store,
+                                          password=INITIAL_PASSWORD)
+
+    assert result["onboarded"] is True
+    assert len(ssh.installs) == 2
+    # The install is guarded, so the key is not added twice.
+    assert "grep -qxF" in ssh.installs[-1]
+    # And the shared key, not the initial credential, is what verifies it.
+    assert ssh.calls[-1]["key"] == str(store.shared_key_path)
+    assert ssh.calls[-1]["password"] is None
+
+
 def test_an_onboarded_node_without_a_shared_key_is_an_error(store):
     """The node cannot be reached, and the app says so."""
     node = make_node()

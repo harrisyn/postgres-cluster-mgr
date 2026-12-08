@@ -55,6 +55,11 @@ SSH_OK = os.environ.get("MOCK_SSH_OK", "").strip().lower() in (
 BOOTSTRAP = os.environ.get("MOCK_BOOTSTRAP", "").strip().lower() in (
     "1", "true", "yes", "on")
 
+# Set MOCK_STORE=1 to run with the encrypted node store, so the console
+# edits the topology instead of reading it from the seed file.
+STORE = os.environ.get("MOCK_STORE", "").strip().lower() in (
+    "1", "true", "yes", "on")
+
 # The initial credential the simulated primary accepts.
 INITIAL_PASSWORD = os.environ.get("MOCK_INITIAL_PASSWORD",
                                    "demo-initial-password")
@@ -325,6 +330,19 @@ def main() -> None:
 
     from ha_control import api
     api.t = t  # the module the API reached for the transport
+
+    if STORE:
+        # The console edits the topology in the encrypted store.
+        store_dir = os.environ.get("MOCK_STORE_DIR", "/tmp/ha-control-store")
+        os.makedirs(store_dir, exist_ok=True)
+        os.environ["HA_CONTROL_STORE"] = f"{store_dir}/cluster.db.enc"
+        os.environ.setdefault("HA_CONTROL_STORE_KEY", "mock-store-key")
+
+        from ha_control import store as store_mod
+
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            print(f"mock cluster: seeded the node store {store.path}", flush=True)
 
     if BOOTSTRAP:
         print("mock cluster: primary-1 at 10.1.0.3 needs an initial "

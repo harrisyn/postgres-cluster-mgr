@@ -106,7 +106,7 @@ def plan_add_replica(
         f"start PostgreSQL on {host}",
         f"create the replication slot for {name} on the primary",
         f"wait for the new replica to start streaming",
-        f"add {name!r} to cluster.yaml with allowed_roles: [replica]",
+        f"add {name!r} to the topology with allowed_roles: [replica]",
     ]
     return plan
 

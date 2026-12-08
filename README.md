@@ -132,6 +132,9 @@ leaves the console closed rather than open.
   the destructive ones marked), then type the node name to confirm.
 - **Add replica** — the same shape: a preview, then the typed
   confirmation.
+- **Nodes** — the definitions themselves: the address, the port, the
+  SSH user and key, the roles a node may hold. A node can be added,
+  changed and removed here.
 - **Credentials** — the shared key pair, and which nodes are still on
   an initial credential. The private key is never sent back to the
   browser: the console shows a fingerprint and the public key.
@@ -160,6 +163,37 @@ are exercised. `MOCK_BOOTSTRAP=1` makes the mock accept only an
 initial credential on the primary, and only the shared key once the
 key has been installed — that is how the credential bootstrap is
 exercised.
+
+### The node store
+
+The node definitions - the addresses, the ports, the SSH users and
+keys, the roles a node may hold - used to live in `cluster.yaml`,
+which the compose mounts **read-only** into the container. That made
+them impossible to change from the console: an IP that moved, a port
+that changed, a node that had to be taken out of the cluster. The
+operator had to edit a file on the host.
+
+They live in an **encrypted SQLite store** now, and the console owns
+them: a node can be added, changed and removed there.
+
+| Property | How it is handled |
+|---|---|
+| Storage | SQLite, in `/var/lib/ha-control/cluster.db.enc` (a volume) |
+| Encryption | AES-256-GCM over the whole database; the plaintext only exists in memory |
+| Key | `HA_CONTROL_STORE_KEY` (or `HA_CONTROL_STORE_KEY_FILE`) — PBKDF2, 600 000 rounds, with the salt in the file header |
+| Seed | `cluster.yaml` stays the seed: the store is seeded from it the first time the app starts with a key, and stays read-only |
+| Without a key | the seed file remains the source of truth and the console says the topology cannot be edited — so setting the path alone changes nothing |
+| Secrets | none. The SSH private keys and the initial credentials stay in the credential store, which is a root-owned directory with 0600 files |
+| A broken change | refused: the topology is validated before it is written, so a change that would leave the cluster without a primary is never saved |
+| Activity log | the change is recorded with the *names* of the fields that changed, never their values |
+
+The store is read from disk on every request, so a change made by the
+CLI is picked up by the running app.
+
+The **Nodes** panel in the console edits the definitions. Removing a
+node takes it out of the topology — it does not touch the server:
+PostgreSQL keeps running and the app stops managing it. The primary
+cannot be removed; promote another node first.
 
 ### The credential bootstrap
 
@@ -291,6 +325,7 @@ database behind it - that is not built yet.
 ```
 ha_control/            the application
   config.py            the cluster topology model (cluster.yaml)
+  store.py             the encrypted node store the console edits
   transport.py         SQL and SSH transports
   ops.py               inspection and the switch
   replicas.py          adding and removing replicas
@@ -546,6 +581,19 @@ volume. It holds the shared private key, the onboarding markers, and
 — only when `HA_CONTROL_SSH_INITIAL_EPHEMERAL=0` — a staged initial
 credential, which the bootstrap deletes as soon as the node is
 onboarded.
+
+### The node store
+
+| Variable | Purpose |
+|---|---|
+| `HA_CONTROL_STORE` | where the encrypted node store lives (default `/var/lib/ha-control/cluster.db.enc`) |
+| `HA_CONTROL_STORE_KEY` | the passphrase the store is encrypted with |
+| `HA_CONTROL_STORE_KEY_FILE` | a mounted file holding that passphrase |
+
+Without `HA_CONTROL_STORE_KEY` (or the file) the store is not used:
+`cluster.yaml` remains the source of truth and the console reports
+that the topology cannot be edited. With a key, the store is seeded
+from `cluster.yaml` on the next start and becomes the live topology.
 
 ## Tests
 
