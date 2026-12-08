@@ -366,7 +366,7 @@ ha-control provision ... --yes                       # do it
 ```
 
 The node has to be in the topology and reachable over SSH as root.
-Debian and Ubuntu are supported; PostgreSQL 14 to 18.
+Debian and Ubuntu are supported; PostgreSQL 15 to 19 (14 is past end of life).
 
 | Step | What happens |
 |---|---|

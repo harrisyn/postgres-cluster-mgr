@@ -95,7 +95,7 @@ def test_a_replica_is_installed_without_a_cluster(env):
     assert "create_main_cluster = false" in pkgs.script
 
 
-@pytest.mark.parametrize("version", [12, 13, 19, "x"])
+@pytest.mark.parametrize("version", [12, 13, 14, 20, "x"])
 def test_unsupported_versions_are_refused(env, version):
     with pytest.raises(pv.ProvisionError):
         pv.plan(_cluster(), "db-1", version, ["10.0.0.10/32"])

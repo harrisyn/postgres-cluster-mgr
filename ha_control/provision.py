@@ -55,7 +55,9 @@ from . import transport as t
 from . import validate as v
 from .config import Cluster, Node
 
-SUPPORTED_VERSIONS = (14, 15, 16, 17, 18)
+# Supported majors (14 reached end of life on 2026-11-12; 19 was released
+# on 2026-11-19).
+SUPPORTED_VERSIONS = (15, 16, 17, 18, 19)
 
 # The PGDG apt repository signing key (key id ACCC4CF8). Downloaded
 # over HTTPS, then refused unless its fingerprint is exactly this. Set
