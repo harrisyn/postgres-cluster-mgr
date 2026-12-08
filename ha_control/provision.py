@@ -336,6 +336,12 @@ def plan(cluster: Cluster, node_name: str, version: int,
         version = int(version)
     except (TypeError, ValueError):
         raise ProvisionError(f"version {version!r} is not a number") from None
+    if cluster.pg_version and version != cluster.pg_version:
+        raise ProvisionError(
+            f"the cluster runs PostgreSQL {cluster.pg_version}; a node on "
+            f"{version} could not replicate with it. Provision "
+            f"{cluster.pg_version}, or upgrade the primary first "
+            "('ha-control upgrade')")
     if version not in SUPPORTED_VERSIONS:
         raise ProvisionError(
             f"PostgreSQL {version} is not supported; choose one of "

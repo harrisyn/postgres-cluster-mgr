@@ -146,6 +146,10 @@ class Cluster:
     # and the console flags that. New clusters should use verify-full.
     sslmode: str = DEFAULT_SSLMODE
     ssl_root_cert: str | None = None
+    # The PostgreSQL major the cluster runs, once it is known (adopted,
+    # provisioned or upgraded). Streaming replicas must run the same
+    # major as their primary, so provisioning uses it.
+    pg_version: int | None = None
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -236,6 +240,10 @@ class Cluster:
                 "tls.root_cert (or HA_CONTROL_PG_SSLROOTCERT) has to name "
                 "the CA certificate to check it against"
             )
+
+        if self.pg_version is not None and not 10 <= int(self.pg_version) <= 99:
+            raise ConfigError(f"postgres_version {self.pg_version!r} is not a "
+                              "PostgreSQL major version")
 
         if self.max_lag_bytes <= 0:
             raise ConfigError("max_lag_bytes must be positive")
@@ -369,6 +377,8 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
         max_lag_bytes=int(raw.get("max_lag_bytes", 16 * 1024 * 1024)),
         backup_dir=raw.get("backup_dir", "/var/backups/ha-control"),
     )
+    if raw.get("postgres_version") is not None:
+        cluster.pg_version = int(raw["postgres_version"])
     tls = raw.get("tls") or {}
     if not isinstance(tls, dict):
         raise ConfigError(f"{p}: 'tls' has to be a mapping")
@@ -438,6 +448,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             if v:
                 entry[k] = v
         doc["nodes"].append(entry)
+    if cluster.pg_version:
+        doc["postgres_version"] = cluster.pg_version
     if cluster.sslmode != DEFAULT_SSLMODE or cluster.ssl_root_cert:
         doc["tls"] = {"sslmode": cluster.sslmode}
         if cluster.ssl_root_cert:

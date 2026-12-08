@@ -184,3 +184,15 @@ def test_our_scram_verifier_matches_what_postgres_computes(server):
     t.execute(dsn, f"ALTER ROLE scram_probe PASSWORD '{mine}'")
     assert t.scalar(dsn, "SELECT rolpassword FROM pg_authid "
                          "WHERE rolname = 'scram_probe'") == mine
+
+
+def test_adopt_detects_the_real_server(server):
+    from ha_control import upgrade
+    d = upgrade.detect(_node(server), refresh=False)
+    out = subprocess.run([f"{BIN}/postgres", "--version"], capture_output=True,
+                         text=True).stdout
+    assert str(d.version_num // 10000) in out
+    assert d.ssl == "on" and not d.in_recovery
+    assert "postgres" in d.databases
+    assert d.assessment.major == d.version_num // 10000
+    assert d.assessment.summary().startswith(f"PostgreSQL {d.assessment.major}.")

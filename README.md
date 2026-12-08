@@ -387,6 +387,52 @@ file has to be writable for a primary: the compose mounts
 at a file in the secrets volume before provisioning from the
 container.
 
+## Adopting an existing database, or upgrading it
+
+```bash
+ha-control adopt --node db-1                    # version, how far behind, databases, extensions
+ha-control adopt --node db-1 --maintain --yes   # keep it: new nodes get the same major
+ha-control upgrade --node db-1 --to 19          # or upgrade: the plan
+ha-control upgrade --node db-1 --to 19 --yes
+ha-control upgrade-rollback --node db-1 --from 16 --yes
+ha-control upgrade-finalize --node db-1 --from 16 --confirm db-1
+```
+
+`adopt` compares the running version with PostgreSQL's release data
+(fetched from postgresql.org, with a built-in snapshot when the control
+plane cannot reach it): minor releases behind, major versions behind,
+and whether it is still supported. *Maintaining* pins the cluster to
+that major, and provisioning then refuses any other major for a new
+node - streaming replicas have to match their primary.
+
+`upgrade` is side by side, with `pg_upgradecluster` from the PGDG
+packages:
+
+1. install the new major next to the old one (the old one keeps running);
+2. record the databases, roles and extensions;
+3. `pg_upgradecluster -m upgrade`: a new cluster on a spare port,
+   `pg_upgrade` in **copy** mode (it checks compatibility before it
+   changes anything, and never modifies the old data directory), then
+   the new cluster takes the original port and the old one is kept,
+   stopped and set to manual start, on the spare port;
+4. make sure the hardened configuration and `pg_hba.conf` came across;
+5. verify the new version answers on the original port, over TLS, with
+   every database, role and extension that was there before;
+6. `vacuumdb --analyze-in-stages`.
+
+| Option | |
+|---|---|
+| `--method upgrade` | copy mode (default): writes stop while it copies |
+| `--method clone` | reflinks on XFS/Btrfs: as safe as copy, nearly instant |
+| `--method dump` | pg_dumpall/restore: slowest, most tolerant; pause the pooler, writes during the dump are lost |
+| link mode | **refused** - the old cluster is unusable once the new one starts, so there would be no rollback |
+| `--detach-replicas` | required when the node has replicas: they cannot follow a newer primary and are rebuilt afterwards |
+
+**Rollback** stops the new cluster, swaps the ports back, starts the
+old one and restores its autostart. Writes made on the new version are
+not carried back. **Finalize** drops the old cluster - it refuses while
+the new one is not online, and asks for the node name to be typed.
+
 ## PgDog
 
 ```bash
@@ -557,6 +603,8 @@ ha_control/            the application
   security.py          the security audit, and the hardened roles and pg_hba
   provision.py         installing a PostgreSQL version on a node
   pgdog.py             PgDog's config, service and application logins
+  versions.py          PostgreSQL release data: latest minors, end of life
+  upgrade.py           adopting an existing server; the side-by-side upgrade
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)

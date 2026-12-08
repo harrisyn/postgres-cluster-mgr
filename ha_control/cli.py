@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, pgdog, pki, provision, replicas, security
+from . import ops, pgdog, pki, provision, replicas, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -459,6 +459,97 @@ def cmd_pgdog_user_list(args) -> int:
     return 0
 
 
+def cmd_adopt(args) -> int:
+    cluster = cfg.load(args.config)
+    d = upgrade.detect(cluster.node(args.node))
+    a = d.assessment
+    print(BOLD(f"\n  {d.node}: {d.version}"))
+    colour = RED if not a.supported else (YELLOW if a.majors_behind or
+                                           a.minors_behind else GREEN)
+    print(colour(f"  {a.summary()}"))
+    print(DIM(f"  (release data: {a.source})"))
+    print(f"  databases: {', '.join(d.databases) or '-'}   size: {d.size}")
+    print(f"  extensions: {', '.join(d.extensions) or '-'}")
+    print(f"  checksums: {d.checksums}   wal_log_hints: {d.wal_log_hints}   "
+          f"ssl: {d.ssl}")
+    for n in d.notes:
+        print(YELLOW(f"  ! {n}"))
+    print()
+    print("  Choose one:")
+    print(f"    keep {a.major}:  ha-control adopt --node {d.node} --maintain --yes")
+    if a.majors_behind:
+        print(f"    upgrade:  ha-control upgrade --node {d.node} --to "
+              f"{a.latest_major}")
+    print()
+    if args.maintain:
+        if not args.yes:
+            print(BOLD(f"  Would pin the cluster to PostgreSQL {a.major}. "
+                       "Re-run with --yes.\n"))
+            return 0
+        upgrade.maintain(cluster, d)
+        cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+        print(GREEN(f"  The cluster is pinned to PostgreSQL {a.major}; new "
+                    "nodes will be provisioned with it.\n"))
+    return 0
+
+
+def cmd_upgrade(args) -> int:
+    cluster = cfg.load(args.config)
+    p = upgrade.plan(cluster, args.node, args.to, method=args.method,
+                     detach_replicas=args.detach_replicas)
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not args.yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    result = upgrade.execute(cluster, p, log=lambda m: print(DIM(f"  {m}")))
+    cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+    print(GREEN(f"\n  {result['node']} runs PostgreSQL {result['to']}."))
+    print(f"  Next: {result['next']}\n")
+    return 0
+
+
+def cmd_upgrade_rollback(args) -> int:
+    cluster = cfg.load(args.config)
+    new = cluster.pg_version
+    if not new or new <= args.old:
+        print(RED(f"\n  the cluster is not recorded as upgraded from "
+                  f"{args.old}\n"))
+        return 2
+    print(BOLD(f"\n  Roll {args.node} back from {new} to {args.old}: stop {new}, "
+               f"swap the ports, start {args.old}. Writes made on {new} since "
+               "the upgrade are NOT carried back."))
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    upgrade.run_simple(cluster, args.node, upgrade.rollback_script(args.old, new),
+                       log=lambda m: print(DIM(m)))
+    cluster.pg_version = args.old
+    cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+    print(GREEN(f"\n  {args.node} is back on PostgreSQL {args.old}.\n"))
+    return 0
+
+
+def cmd_upgrade_finalize(args) -> int:
+    cluster = cfg.load(args.config)
+    new = cluster.pg_version
+    if not new or new <= args.old:
+        print(RED(f"\n  the cluster is not recorded as upgraded from "
+                  f"{args.old}\n"))
+        return 2
+    if args.confirm != args.node:
+        print(RED(f"\n  This drops the old {args.old} cluster on {args.node}, and "
+                  f"with it the rollback. Type the node name: --confirm "
+                  f"{args.node}\n"))
+        return 2
+    upgrade.run_simple(cluster, args.node, upgrade.finalize_script(args.old, new),
+                       log=lambda m: print(DIM(m)))
+    print(GREEN(f"\n  The old {args.old} cluster on {args.node} is gone.\n"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -524,6 +615,38 @@ def build_parser() -> argparse.ArgumentParser:
                    help="default: primary for the topology's primary")
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_provision)
+
+    s = sub.add_parser("adopt", help="inspect an existing primary; keep its "
+                                     "version or plan an upgrade")
+    s.add_argument("--node", required=True)
+    s.add_argument("--maintain", action="store_true",
+                   help="pin the cluster to the running major version")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_adopt)
+
+    s = sub.add_parser("upgrade", help="upgrade a node's major version side by side")
+    s.add_argument("--node", required=True)
+    s.add_argument("--to", required=True, type=int, help="the target major")
+    s.add_argument("--method", choices=upgrade.METHODS, default="upgrade",
+                   help="upgrade (copy, default), clone (reflinks) or dump")
+    s.add_argument("--detach-replicas", action="store_true",
+                   help="accept that replicas must be rebuilt afterwards")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_upgrade)
+
+    s = sub.add_parser("upgrade-rollback",
+                       help="go back to the old cluster after an upgrade")
+    s.add_argument("--node", required=True)
+    s.add_argument("--from", dest="old", required=True, type=int)
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_upgrade_rollback)
+
+    s = sub.add_parser("upgrade-finalize",
+                       help="drop the old cluster (ends the rollback)")
+    s.add_argument("--node", required=True)
+    s.add_argument("--from", dest="old", required=True, type=int)
+    s.add_argument("--confirm", help="the node name, typed out")
+    s.set_defaults(func=cmd_upgrade_finalize)
 
     pg = sub.add_parser("pgdog", help="the PgDog pooler")
     pgsub = pg.add_subparsers(dest="pgdog_command", required=True)
@@ -594,7 +717,8 @@ def main(argv: list[str] | None = None) -> int:
         print(RED(f"\n  Switch blocked: {exc}\n"))
         return 2
     except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
-            provision.ProvisionError, pgdog.PgDogError) as exc:
+            provision.ProvisionError, pgdog.PgDogError,
+            upgrade.UpgradeError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

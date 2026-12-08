@@ -53,7 +53,7 @@ primary without ever producing two of them.
    "verify_full"`, `tls_client_required = true`), install as a systemd
    unit running as its own user, secrets in 0600 files, reload on
    topology change, verify routing through the admin database.
-5. **Adopt an existing database, or upgrade it.** (Requested
+5. 🚧 **Adopt an existing database, or upgrade it.** (`ha-control adopt`, `ha-control upgrade`) (Requested
    2026-12-08.) Connect to an existing primary, detect its version and
    how far it is behind the latest release, then either:
    - **maintain** it: every new node is provisioned with that same
