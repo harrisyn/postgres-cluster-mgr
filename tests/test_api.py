@@ -429,13 +429,16 @@ def test_setup_run_starts_a_job(client, setup_env, monkeypatch):
     monkeypatch.setattr(onboarding, "run",
                         lambda setup, log: ran.append(setup.version)
                         or {"status": "ok", "completed": ["x"]})
+    # The refresh after a run queries the cluster; there is none here.
+    monkeypatch.setattr("ha_control.api.Server.cached_snapshot",
+                        lambda self, force=False: {})
     client.login()
     status, body = client.post("/api/setup/run", {
         "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
         "confirm": "primary-1"})
     assert status == 202 and body["action"] == "setup"
     import time
-    for _ in range(50):
+    for _ in range(200):
         _, job = client.get(f"/api/jobs/{body['id']}")
         if job["state"] != "running":
             break
