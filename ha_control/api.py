@@ -35,7 +35,9 @@ from . import auth as auth_mod
 from . import bootstrap as bootstrap_mod
 from . import config as cfg
 from . import ops
+from . import pki as pki_mod
 from . import replicas
+from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
 from . import store as store_mod
@@ -101,6 +103,12 @@ def redact(text: str) -> str:
 NODE_NAME_RE = _v.NODE_NAME_RE
 
 NODE_ROLES = ("primary", "replica")
+
+# The commit the image was built from (set by the Dockerfile).
+REVISION = (os.environ.get("HA_CONTROL_REVISION", "").strip()
+            if re.fullmatch(r"[0-9a-f]{7,40}",
+                            os.environ.get("HA_CONTROL_REVISION", "").strip())
+            else "unknown")
 
 
 def node_view(node) -> dict:
@@ -432,6 +440,43 @@ def assessments(cluster, snap: dict) -> list[dict]:
             "node": None,
         })
 
+    out += security_assessments(cluster, snap)
+    return out
+
+
+def security_assessments(cluster, snap: dict) -> list[dict]:
+    """The security audit and the certificates that are about to expire.
+
+    Read-only, cached for a few minutes, and never allowed to break the
+    status: a failure here is reported as a finding, not raised.
+    """
+    reachable = {n["name"] for n in snap.get("nodes", []) if n.get("reachable")}
+    try:
+        out = security_mod.audit(cluster, reachable)
+    except Exception as exc:  # noqa: BLE001
+        out = [{"id": "security-audit-failed", "severity": "warning",
+                "category": "security", "level": "low", "node": None,
+                "title": "The security audit could not run",
+                "detail": str(exc)[:300]}]
+    try:
+        ca = pki_mod.CA()
+        if ca.exists():
+            st = ca.status([n.name for n in cluster.nodes])
+            certs = [("the cluster CA", st["ca"])] + list(st["nodes"].items())
+            for label, info in certs:
+                if info and info["days_left"] <= pki_mod.RENEW_WITHIN_DAYS:
+                    out.append({
+                        "id": f"security-cert-expiry-{label}",
+                        "severity": "warning", "category": "security",
+                        "level": "high", "node": None,
+                        "title": f"The certificate for {label} expires in "
+                                 f"{info['days_left']} days",
+                        "detail": f"{info['path']} is valid until "
+                                  f"{info['not_after']}. Re-issue it with "
+                                  "'ha-control tls issue'.",
+                    })
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -807,7 +852,9 @@ class Handler(BaseHTTPRequestHandler):
         query = self.path.split("?")[1] if "?" in self.path else ""
 
         if path == "/healthz":
-            self._json(200, {"status": "ok"})
+            # The revision lets the deploy check tell the new container
+            # from the old one; it is the public commit id, nothing more.
+            self._json(200, {"status": "ok", "revision": REVISION})
             return
         if path == "/readyz":
             self._api_ready()

@@ -68,6 +68,8 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           cache-to: type=gha,mode=max
 
       - name: Build only (pull requests)
@@ -80,6 +82,8 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:pr
           cache-from: type=gha
+          build-args: |
+            GIT_SHA=${{ github.sha }}
 
   test:
     name: Test
@@ -173,21 +177,24 @@ jobs:
           # calls - so it is enough to prove the new container is up.
           # /readyz goes one step further: it proves the app can read
           # its cluster configuration, which is what a bad mount breaks.
+          # Wait for the container built from THIS commit: until it has
+          # replaced the old one, /healthz is still answered by the old
+          # image, which proves nothing about this deploy.
           healthy=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 36); do
             if body=$(curl -sS --max-time 10 "${DOKPLOY_STATUS_URL}/healthz" 2>/dev/null); then
               echo "health: ${body}" | head -c 200; echo
-              if echo "$body" | grep -q '"status"'; then
-                echo "the app is up"
+              if echo "$body" | grep -q "\"revision\": \"${GITHUB_SHA}\""; then
+                echo "the new container is up (${GITHUB_SHA})"
                 healthy=1
                 break
               fi
             fi
-            echo "waiting for the app to come up ($i)..."
+            echo "waiting for the container built from ${GITHUB_SHA} ($i)..."
             sleep 10
           done
           if [ "$healthy" != "1" ]; then
-            echo "the app did not come up in time" >&2
+            echo "the container built from ${GITHUB_SHA} did not come up in 6 minutes - is Dokploy pulling :latest?" >&2
             exit 1
           fi
 

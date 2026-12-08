@@ -79,6 +79,12 @@ services:
       HA_CONTROL_INITIAL_CREDENTIAL: "${HA_CONTROL_INITIAL_CREDENTIAL:-}"
       # How long the status snapshot and the fencing probe are cached.
       HA_CONTROL_STATUS_TTL: "${HA_CONTROL_STATUS_TTL:-5}"
+      # TLS for the connections to PostgreSQL and the pooler. Unset
+      # keeps what the topology says (prefer when it says nothing);
+      # verify-full needs the CA certificate, e.g. the one
+      # 'ha-control tls init-ca' writes into the secrets volume.
+      HA_CONTROL_PG_SSLMODE: "${HA_CONTROL_PG_SSLMODE:-}"
+      HA_CONTROL_PG_SSLROOTCERT: "${HA_CONTROL_PG_SSLROOTCERT:-}"
       HA_CONTROL_SSH_PROBE_TTL: "${HA_CONTROL_SSH_PROBE_TTL:-60}"
       # The node store. The topology lives here, encrypted, and the
       # console owns it: an address that changed is edited in the

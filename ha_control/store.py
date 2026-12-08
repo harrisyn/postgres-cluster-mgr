@@ -299,6 +299,8 @@ class Store:
             pooler=pooler,
             max_lag_bytes=int(meta.get("max_lag_bytes", 16 * 1024 * 1024)),
             backup_dir=meta.get("backup_dir", "/var/backups/ha-control"),
+            sslmode=meta.get("tls_sslmode") or "prefer",
+            ssl_root_cert=meta.get("tls_root_cert") or None,
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -313,6 +315,8 @@ class Store:
                 ("primary", cluster.primary),
                 ("max_lag_bytes", str(cluster.max_lag_bytes)),
                 ("backup_dir", cluster.backup_dir),
+                ("tls_sslmode", cluster.sslmode),
+                ("tls_root_cert", cluster.ssl_root_cert or ""),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],
