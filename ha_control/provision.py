@@ -77,6 +77,21 @@ PGDG_KEYRING = "/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc"
 
 TLS_DIR = "/etc/postgresql-tls"
 
+
+def tls_dir(node: Node) -> str:
+    """Where a node's server certificate lives on its host.
+
+    The main cluster keeps the original path; a second cluster on the
+    same server (a same-server replica) gets its own directory, so the
+    two never overwrite each other's key. The CA is the same for both.
+    """
+    name = v.pg_cluster(node.pg_cluster)
+    return TLS_DIR if name == "main" else f"{TLS_DIR}/{name}"
+
+
+def cluster_label(version: int, node: Node) -> str:
+    return f"{int(version)}/{v.pg_cluster(node.pg_cluster)}"
+
 ROLE_NAMES = {"monitor": "ha_monitor", "admin": "ha_admin",
               "replicator": "replicator"}
 
@@ -120,6 +135,7 @@ def new_password() -> str:
 def render_conf(node: Node, version: int) -> str:
     listen = "localhost" if node.host in ("localhost", "127.0.0.1") \
         else f"localhost,{node.host}"
+    tls = tls_dir(node)
     return f"""# Managed by ha-control. Changes here are overwritten by
 # 'ha-control provision'; put local overrides in a later file.
 listen_addresses = '{listen}'
@@ -127,9 +143,9 @@ port = {node.port}
 
 # TLS on every connection; nothing older than TLS 1.2.
 ssl = on
-ssl_cert_file = '{TLS_DIR}/server.crt'
-ssl_key_file = '{TLS_DIR}/server.key'
-ssl_ca_file = '{TLS_DIR}/ca.crt'
+ssl_cert_file = '{tls}/server.crt'
+ssl_key_file = '{tls}/server.key'
+ssl_ca_file = '{tls}/ca.crt'
 ssl_min_protocol_version = 'TLSv1.2'
 ssl_prefer_server_ciphers = on
 
@@ -254,14 +270,16 @@ def _packages_script(version: int, create_cluster: bool) -> str:
     )
 
 
-def _write_files_script(files: dict[str, tuple[str, str]]) -> tuple[str, str]:
+def _write_files_script(files: dict[str, tuple[str, str]],
+                        directory: str = TLS_DIR) -> tuple[str, str]:
     """A script that reads a tar-free bundle from stdin and installs it.
 
     `files` maps a remote path to (mode, content). The bundle is one
     base64 line per file, read in order, so nothing is on the command
     line and nothing is written with looser permissions first.
     """
-    lines = ["umask 077", f"install -d -m 0750 -o postgres -g postgres {TLS_DIR}"]
+    lines = ["umask 077",
+             f"install -d -m 0750 -o postgres -g postgres {shlex.quote(directory)}"]
     stdin = []
     for path, (mode, content) in files.items():
         q = shlex.quote(path)
@@ -276,8 +294,9 @@ def _write_files_script(files: dict[str, tuple[str, str]]) -> tuple[str, str]:
     return _script(*lines), "\n".join(stdin) + "\n"
 
 
-def _conf_script(version: int, conf: str, hba: str) -> tuple[str, str]:
-    etc = f"/etc/postgresql/{version}/main"
+def _conf_script(version: int, conf: str, hba: str,
+                 name: str = "main") -> tuple[str, str]:
+    etc = f"/etc/postgresql/{version}/{v.pg_cluster(name)}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     script = _script(
         f"test -d {etc} || {{ echo 'no cluster at {etc}' >&2; exit 5; }}",
@@ -299,22 +318,26 @@ def _conf_script(version: int, conf: str, hba: str) -> tuple[str, str]:
     return script, stdin
 
 
-def _restart_script(version: int) -> str:
-    unit = f"postgresql@{version}-main"
+def _restart_script(version: int, name: str = "main") -> str:
+    name = v.pg_cluster(name)
+    unit = f"postgresql@{version}-{name}"
     return _script(
+        # A fenced old primary is set to manual start; anything this
+        # script starts is meant to run, and to come back after a reboot.
+        f"echo auto > /etc/postgresql/{version}/{name}/start.conf",
         "if [ -d /run/systemd/system ]; then",
         f"  systemctl enable --quiet {unit}",
         f"  systemctl restart {unit}",
         "else",
-        f"  pg_ctlcluster {version} main restart || pg_ctlcluster {version} main start",
+        f"  pg_ctlcluster {version} {name} restart || pg_ctlcluster {version} {name} start",
         "fi",
-        f"runuser -u postgres -- pg_isready -q -t 60 -p \"$(pg_conftool -s {version} main show port)\"",
+        f"runuser -u postgres -- pg_isready -q -t 60 -p \"$(pg_conftool -s {version} {name} show port)\"",
     )
 
 
-def _roles_script(version: int, sql: str) -> tuple[str, str]:
+def _roles_script(version: int, sql: str, name: str = "main") -> tuple[str, str]:
     return (_script(
-        f'port=$(pg_conftool -s {version} main show port)',
+        f'port=$(pg_conftool -s {version} {v.pg_cluster(name)} show port)',
         'runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$port" '
         '-d postgres -f -',
     ), sql)
@@ -335,7 +358,8 @@ def _password_sql(verifiers: dict[str, str]) -> str:
 # ---------------------------------------------------------------------------
 
 def plan(cluster: Cluster, node_name: str, version: int,
-         control_cidrs: list[str], app_cidrs: list[str] | None = None,
+         control_cidrs: list[str] | None = None,
+         app_cidrs: list[str] | None = None,
          role: str | None = None) -> Plan:
     try:
         node = cluster.node(v.node_name(node_name))
@@ -365,6 +389,13 @@ def plan(cluster: Cluster, node_name: str, version: int,
             f"{node.name} runs PostgreSQL in a container ({node.service}); "
             "provisioning installs it on the host, so it does not apply")
 
+    # The networks the setup saved, unless the caller names others.
+    control_cidrs = list(control_cidrs or cluster.control_cidrs)
+    app_cidrs = list(app_cidrs if app_cidrs is not None else cluster.app_cidrs)
+    if not control_cidrs:
+        raise ProvisionError(
+            "the control plane's network is not known yet - run the setup "
+            "(it saves it), or name it (control_cidrs)")
     try:
         hba = security.hba_conf(cluster, control_cidrs, app_cidrs or [],
                                 replicator=ROLE_NAMES["replicator"],
@@ -413,17 +444,20 @@ def plan(cluster: Cluster, node_name: str, version: int,
                         _packages_script(version, role == "primary"),
                         timeout=900))
     p.steps.append(Step("tls", f"issue {node.name}'s certificate and install "
-                               f"it in {TLS_DIR} (key 0600, owned by postgres)",
+                               f"it in {tls_dir(node)} (key 0600, owned by postgres)",
                         local=lambda: _tls_bundle(ca, node)))
     if role == "primary":
-        script, stdin = _conf_script(version, render_conf(node, version), hba)
+        script, stdin = _conf_script(version, render_conf(node, version), hba,
+                                     node.pg_cluster)
         p.steps.append(Step("configuration",
                             "write conf.d/10-ha-control.conf (TLS 1.2+, "
                             "scram-sha-256, wal_log_hints, replication) and a "
                             "hostssl-only pg_hba.conf (old one backed up)",
                             script, stdin))
-        p.steps.append(Step("restart", f"restart postgresql@{version}-main",
-                            _restart_script(version), timeout=180))
+        p.steps.append(Step("restart",
+                            f"restart postgresql@{version}-{node.pg_cluster}",
+                            _restart_script(version, node.pg_cluster),
+                            timeout=180))
         p.steps.append(Step("roles",
                             "create ha_monitor, ha_admin and replicator, set "
                             "their passwords as SCRAM verifiers and save them "
@@ -520,6 +554,15 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
     conninfo = replication_conninfo(primary, node.name)
     if primary.name == node.name:
         raise ProvisionError(f"{node.name} is the primary; it cannot be a replica")
+    neighbours = [n.name for n in cluster.nodes
+                  if n.host == node.host and n.name != node.name]
+    if neighbours:
+        p.warnings.append(
+            f"{node.name} shares {node.host} with {', '.join(neighbours)}: it "
+            f"runs as its own cluster ({cluster_label(version, node)}, port "
+            f"{node.port}) but on the same disk and the same machine, so it "
+            "protects against a broken cluster, not a lost server. Keep a "
+            "replica on another server as the failover target")
     if not pgpass.read_entry(primary.host, primary.port, ROLE_NAMES["replicator"]):
         p.warnings.append(
             "the replicator's password is not in the pgpass file yet; "
@@ -534,7 +577,8 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
 
     def clone() -> tuple[str, str]:
         body = _repl_passfile(cluster)
-        return (_clone_script(version, node.port, slot, conninfo),
+        return (_clone_script(version, node.port, slot, conninfo,
+                              node.pg_cluster),
                 base64.b64encode(body.encode()).decode() + "\n")
 
     def drop_slot() -> None:
@@ -550,29 +594,33 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
         "primary access",
         f"install the same hostssl-only pg_hba.conf on {primary.name}, so it "
         f"accepts replication from {node.host}, and reload (old file backed up)",
-        *_hba_reload_script(version, hba), target=primary))
+        *_hba_reload_script(version, hba, primary.pg_cluster), target=primary))
     p.steps.append(Step("slot", f"create the replication slot {slot} on "
                                 f"{primary.name}", local=make_slot))
     p.steps.append(Step(
         "clone",
-        f"create {version}/main and fill it with a base backup of "
+        f"create {cluster_label(version, node)} and fill it with a base backup of "
         f"{primary.name} over verify-full TLS as {ROLE_NAMES['replicator']} "
         "(password in a 0600 passfile, not in primary_conninfo)",
         local=clone, timeout=6 * 3600, on_fail=drop_slot))
     p.steps.append(Step("configuration",
                         "write the same conf.d drop-in and pg_hba.conf as the "
                         "primary, with this node's address and port",
-                        *_conf_script(version, render_conf(node, version), hba)))
-    p.steps.append(Step("restart", f"start postgresql@{version}-main as a standby",
-                        _restart_script(version), timeout=180))
+                        *_conf_script(version, render_conf(node, version), hba,
+                                      node.pg_cluster)))
+    p.steps.append(Step("restart",
+                        f"start postgresql@{version}-{node.pg_cluster} as a standby",
+                        _restart_script(version, node.pg_cluster), timeout=180))
     p.steps.append(Step("verify", f"wait for {node.name} to stream from "
                                   f"{primary.name}, then check it over TLS",
                         changes=False,
                         local=lambda: _verify_replica(primary, node, version)))
 
 
-def _hba_reload_script(version: int, hba: str) -> tuple[str, str]:
-    etc = f"/etc/postgresql/{version}/main"
+def _hba_reload_script(version: int, hba: str,
+                       name: str = "main") -> tuple[str, str]:
+    name = v.pg_cluster(name)
+    etc = f"/etc/postgresql/{version}/{name}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     script = _script(
         f"test -d {etc} || {{ echo 'no cluster at {etc}' >&2; exit 5; }}",
@@ -582,7 +630,7 @@ def _hba_reload_script(version: int, hba: str) -> tuple[str, str]:
         f"chown postgres:postgres {etc}/pg_hba.conf.tmp",
         f"chmod 0640 {etc}/pg_hba.conf.tmp",
         f"mv -f {etc}/pg_hba.conf.tmp {etc}/pg_hba.conf",
-        f'port=$(pg_conftool -s {version} main show port)',
+        f'port=$(pg_conftool -s {version} {name} show port)',
         'runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$port" '
         "-d postgres -c 'SELECT pg_reload_conf()'",
     )
@@ -602,7 +650,8 @@ def _verify_replica(primary: Node, node: Node, version: int,
         if time.time() > deadline:
             raise ProvisionError(
                 f"{node.name} is not streaming from {primary.name} after "
-                f"{wait}s; read /var/log/postgresql/postgresql-{version}-main.log "
+                f"{wait}s; read /var/log/postgresql/postgresql-{version}-"
+                f"{node.pg_cluster}.log "
                 f"on {node.host}")
         time.sleep(3)
     probe = Node(name=node.name, host=node.host, port=node.port,
@@ -628,18 +677,27 @@ def _verify_replica(primary: Node, node: Node, version: int,
 def _tls_bundle(ca: pki.CA, node: Node) -> tuple[str, str]:
     ca.issue_server(node.name, pki.node_hosts(node))
     crt, key = ca.node_paths(node.name)
-    return _write_files_script({
-        f"{TLS_DIR}/server.crt": ("0644", crt.read_text()),
-        f"{TLS_DIR}/server.key": ("0600", key.read_text()),
-        f"{TLS_DIR}/ca.crt": ("0644", ca.cert_path.read_text()),
-    })
+    d = tls_dir(node)
+    files = {
+        f"{d}/server.crt": ("0644", crt.read_text()),
+        f"{d}/server.key": ("0600", key.read_text()),
+        f"{d}/ca.crt": ("0644", ca.cert_path.read_text()),
+    }
+    if d != TLS_DIR:
+        # Replication connections check the primary against
+        # TLS_DIR/ca.crt, whichever cluster makes them.
+        files[f"{TLS_DIR}/ca.crt"] = ("0644", ca.cert_path.read_text())
+        script, stdin = _write_files_script(files, d)
+        return (script.replace("umask 077\n", "umask 077\ninstall -d -m 0750 -o "
+                               f"postgres -g postgres {TLS_DIR}\n", 1), stdin)
+    return _write_files_script(files, d)
 
 
 def _roles_bundle(version: int, cluster: Cluster, node: Node) -> tuple[str, str]:
     passwords = {name: new_password() for name in ROLE_NAMES.values()}
     sql = security.roles_sql(**{k: n for k, n in ROLE_NAMES.items()})
     sql += _password_sql({r: scram_verifier(pw) for r, pw in passwords.items()})
-    script, stdin = _roles_script(version, sql)
+    script, stdin = _roles_script(version, sql, node.pg_cluster)
 
     def after() -> None:
         # Every node gets the same roles through replication, so every

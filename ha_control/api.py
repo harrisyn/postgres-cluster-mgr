@@ -40,6 +40,7 @@ from . import onboarding
 from . import ops
 from . import pki as pki_mod
 from . import replicas
+from . import replication
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -130,6 +131,7 @@ def node_view(node) -> dict:
         "process_name": node.process_name,
         "databases": list(node.databases),
         "allowed_roles": list(node.allowed_roles),
+        "pg_cluster": node.pg_cluster,
     }
 
 
@@ -174,6 +176,10 @@ def node_fields(data: dict, current: dict) -> dict:
         if not superuser:
             raise ValueError("the superuser is required")
         out["superuser"] = _v.pg_ident(superuser, "the superuser")
+
+    if "pg_cluster" in data:
+        out["pg_cluster"] = _v.pg_cluster(str(data["pg_cluster"] or "").strip()
+                                          or "main")
 
     if "process_name" in data:
         out["process_name"] = (str(data["process_name"] or "").strip()
@@ -899,6 +905,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/monitor":
             self._api_monitor(query)
             return
+        if path == "/api/replication/sync":
+            self._api_sync()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -927,6 +936,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/replicas":
                 self._api_replica()
+                return
+            if path == "/api/rejoin/plan":
+                self._api_rejoin_plan()
+                return
+            if path == "/api/rejoin":
+                self._api_rejoin()
                 return
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
@@ -962,6 +977,7 @@ class Handler(BaseHTTPRequestHandler):
             self._auth_error(exc)
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
+                replication.ReplicationError,
                 onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
@@ -1765,6 +1781,14 @@ class Handler(BaseHTTPRequestHandler):
                 cluster, target, dry_run=False,
                 log=lambda m: job.log.append(str(m)),
             )
+            # The topology follows reality: from here on the app treats
+            # the promoted node as the primary.
+            if store_mod.get_store() is not None:
+                def set_primary(c):
+                    c.primary = target
+                store_mod.get_store().mutate(set_primary)
+                job.log.append(f"saved {target} as the primary")
+            self.server.cached_snapshot(force=True)
             self.server.activity.add(
                 actor, f"switch -> {target}", "ok",
                 f"the primary is now {result.get('new_primary', target)}",
@@ -1774,101 +1798,151 @@ class Handler(BaseHTTPRequestHandler):
         job = self.server.jobs.submit("switch", target, run)
         self._json(202, job.view())
 
-    def _api_replica_plan(self) -> None:
-        try:
-            sess = self._require_session_and_csrf()
-            data = self._read_json()
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        except AuthError as exc:
-            self._auth_error(exc)
-            return
+    # -- replicas: add, rejoin, in sync ----------------------------------
 
-        name = str(data.get("name") or "").strip()
-        host = str(data.get("host") or "").strip()
-        try:
-            port = int(data.get("port") or 5432)
-        except (TypeError, ValueError):
-            self._error(400, "the port must be a number")
-            return
-        if not name or not host:
-            self._error(400, "a node name and a host are required")
-            return
-        try:
-            cluster = cfg.load()
-            plan = replicas.plan_add_replica(cluster, name, host, port)
-        except (replicas.ReplicaError, cfg.ConfigError) as exc:
-            self.server.activity.add(sess.username or "operator",
-                                     f"add replica preview -> {name}",
-                                     "blocked", str(exc))
-            self._error(409, str(exc), code="blocked", name=name)
-            return
-        self._json(200, {
-            "name": plan.name,
-            "host": plan.host,
-            "port": plan.port,
-            "steps": plan.steps,
-            "warnings": plan.warnings,
-            "plan": plan.render(),
-        })
-
-    def _api_replica(self) -> None:
-        try:
-            sess = self._require_session_and_csrf()
-            data = self._read_json()
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        except AuthError as exc:
-            self._auth_error(exc)
-            return
-
+    def _mutating(self):
+        """Session + CSRF, refused in read-only mode. The session, or None."""
+        sess = self._require_session_and_csrf()
         if self.server.read_only:
             self._error(403, "the control plane is in read-only mode",
                         code="read_only")
-            return
+            return None
+        return sess
 
-        name = str(data.get("name") or "").strip()
-        host = str(data.get("host") or "").strip()
-        try:
-            port = int(data.get("port") or 5432)
-        except (TypeError, ValueError):
-            self._error(400, "the port must be a number")
-            return
-        confirm = str(data.get("confirm") or "").strip()
-        if not name or not host:
-            self._error(400, "a node name and a host are required")
-            return
-        if confirm != name:
-            self._error(400, f"type the node name ({name}) exactly to confirm")
-            return
-
+    def _api_replica_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
         try:
             cluster = cfg.load()
-            replicas.plan_add_replica(cluster, name, host, port)
-        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            trial, node, plan = replication.plan_add(cluster, data)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
             self.server.activity.add(sess.username or "operator",
-                                     f"add replica -> {name}", "blocked",
-                                     str(exc))
-            self._error(409, str(exc), code="blocked", name=name)
+                                     f"add replica preview -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
             return
+        self._json(200, {
+            "name": node.name, "host": node.host, "port": node.port,
+            "pg_cluster": node.pg_cluster, "version": trial.pg_version,
+            "allowed_roles": node.allowed_roles,
+            "same_server": any(n.host == node.host for n in cluster.nodes),
+            "steps": [st.view() for st in plan.steps],
+            "warnings": plan.warnings, "plan": plan.render(),
+            "confirm": node.name,
+        })
 
+    def _api_replica(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        try:
+            cluster = cfg.load()
+            trial, node, plan = replication.plan_add(cluster, data)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != node.name:
+            self._error(400, f"type the node name ({node.name}) exactly to confirm")
+            return
         actor = sess.username or "operator"
 
         def run(job):
-            job.log.append(f"adding the replica {name} at {host}:{port}")
-            result = replicas.execute_add_replica(
-                cluster, name, host, port, dry_run=False,
-                log=lambda m: job.log.append(str(m)),
-            )
-            self.server.activity.add(actor, f"add replica -> {name}", "ok",
-                                     f"{name} is streaming")
+            job.log.append(f"adding {node.name} at {node.host}:{node.port} as "
+                           f"cluster {trial.pg_version}/{node.pg_cluster}")
+            try:
+                def save(_trial):
+                    store_mod.get_store().mutate(
+                        lambda c: c.nodes.append(node)
+                        if not c.has_node(node.name) else None)
+                result = replication.execute_add(
+                    trial, node, plan, save,
+                    log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"add replica -> {node.name}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"add replica -> {node.name}", "ok",
+                                     f"{node.name} is streaming")
+            self.server.cached_snapshot(force=True)
             return result
 
-        job = self.server.jobs.submit("add-replica", name, run)
+        job = self.server.jobs.submit("add-replica", node.name, run)
         self._json(202, job.view())
 
+    def _rejoin_args(self, data: dict) -> tuple[str, str]:
+        name = str(data.get("name") or "").strip()
+        method = str(data.get("method") or "rewind").strip()
+        if not name:
+            raise ValueError("name the node to rejoin")
+        return name, method
+
+    def _api_rejoin_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        name, method = self._rejoin_args(self._read_json())
+        try:
+            plan = replication.plan_rejoin(cfg.load(), name, method)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"rejoin preview -> {name}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, plan.view())
+
+    def _api_rejoin(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name, method = self._rejoin_args(data)
+        try:
+            cluster = cfg.load()
+            plan = replication.plan_rejoin(cluster, name, method)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"rejoin -> {name}", "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != plan.node:
+            self._error(400, f"type the node name ({plan.node}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"rejoining {plan.node} to {plan.primary} ({method})")
+            try:
+                result = replication.execute_rejoin(
+                    cluster, plan, log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"rejoin -> {plan.node}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"rejoin -> {plan.node}", "ok",
+                                     f"streaming from {plan.primary} ({method})")
+            self.server.cached_snapshot(force=True)
+            return result
+
+        job = self.server.jobs.submit("rejoin", plan.node, run)
+        self._json(202, job.view())
+
+    def _api_sync(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            result = replication.sync_check(cfg.load(), wait=5.0)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, result)
 
 def serve() -> None:
     authenticator = auth_mod.Authenticator()

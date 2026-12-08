@@ -65,6 +65,10 @@ class Node:
     # this one. If it is not set, the app refuses to perform any
     # mutating operation on this node.
     admin_user: str | None = None
+    # The Debian cluster name (/etc/postgresql/<major>/<pg_cluster>).
+    # Two nodes can share a server as long as each has its own port and
+    # its own cluster name - a same-server replica is one of these.
+    pg_cluster: str = "main"
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -150,6 +154,12 @@ class Cluster:
     # provisioned or upgraded). Streaming replicas must run the same
     # major as their primary, so provisioning uses it.
     pg_version: int | None = None
+    # Who may connect: the control plane's networks, and the
+    # applications' (and the pooler's). The setup saves them, so every
+    # later pg_hba.conf - a new replica, a rejoin - is rendered from the
+    # same answer instead of asking again.
+    control_cidrs: list[str] = field(default_factory=list)
+    app_cidrs: list[str] = field(default_factory=list)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -212,6 +222,30 @@ class Cluster:
                 # not claim to be a replica it cannot be.
                 pass
 
+        seen: dict[tuple[str, int], str] = {}
+        clusters: dict[tuple[str, str], str] = {}
+        for n in self.nodes:
+            other = seen.get((n.host, n.port))
+            if other:
+                raise ConfigError(
+                    f"{n.name!r} and {other!r} both use {n.host}:{n.port}; two "
+                    "nodes on one server need different ports")
+            seen[(n.host, n.port)] = n.name
+            other = clusters.get((n.host, n.pg_cluster))
+            if other and not n.service:
+                raise ConfigError(
+                    f"{n.name!r} and {other!r} are both cluster "
+                    f"{n.pg_cluster!r} on {n.host}; give the second one its "
+                    "own cluster name (pg_cluster)")
+            if not n.service:
+                clusters[(n.host, n.pg_cluster)] = n.name
+
+        for c in self.control_cidrs + self.app_cidrs:
+            try:
+                v.cidr(c)
+            except v.ValidationError as exc:
+                raise ConfigError(f"network: {exc}") from None
+
         if self.pooler is not None and self.pooler.enabled:
             if not self.pooler.host:
                 raise ConfigError("the pooler is enabled but has no host")
@@ -273,6 +307,7 @@ def _check_node_fields(n: "Node") -> None:
         v.service(n.process_name)
         for db in n.databases:
             v.pg_ident(db, "database")
+        v.pg_cluster(n.pg_cluster)
     except v.ValidationError as exc:
         raise ConfigError(f"node {n.name!r}: {exc}") from None
 
@@ -312,6 +347,7 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         service=d.get("service"),
         process_name=d.get("process_name", "postgres"),
         admin_user=d.get("admin_user"),
+        pg_cluster=str(d.get("pg_cluster") or "main"),
     )
 
 
@@ -385,6 +421,11 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     cluster.sslmode = str(tls.get("sslmode") or DEFAULT_SSLMODE).strip()
     cluster.ssl_root_cert = (str(tls["root_cert"]).strip()
                              if tls.get("root_cert") else None)
+    net = raw.get("network") or {}
+    if not isinstance(net, dict):
+        raise ConfigError(f"{p}: 'network' has to be a mapping")
+    cluster.control_cidrs = [str(c) for c in net.get("control_cidrs") or []]
+    cluster.app_cidrs = [str(c) for c in net.get("app_cidrs") or []]
     return _apply_env(cluster)
 
 
@@ -447,6 +488,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             v = getattr(n, k)
             if v:
                 entry[k] = v
+        if n.pg_cluster != "main":
+            entry["pg_cluster"] = n.pg_cluster
         doc["nodes"].append(entry)
     if cluster.pg_version:
         doc["postgres_version"] = cluster.pg_version
@@ -454,6 +497,9 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["tls"] = {"sslmode": cluster.sslmode}
         if cluster.ssl_root_cert:
             doc["tls"]["root_cert"] = cluster.ssl_root_cert
+    if cluster.control_cidrs or cluster.app_cidrs:
+        doc["network"] = {"control_cidrs": list(cluster.control_cidrs),
+                          "app_cidrs": list(cluster.app_cidrs)}
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

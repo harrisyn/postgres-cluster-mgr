@@ -102,7 +102,7 @@ def test_cidrs_can_be_typed_as_one_string():
 
 def test_a_new_cluster_plan_in_order(env):
     s = ob.build(_cluster(), _new(), persist=lambda c: None)
-    assert [o.key for o in s.ops] == ["ca", "pin", "primary", "least-privilege",
+    assert [o.key for o in s.ops] == ["network", "ca", "pin", "primary", "least-privilege",
                                       "replica:db-2"]
     assert s.version == 19
 
@@ -110,7 +110,7 @@ def test_a_new_cluster_plan_in_order(env):
 def test_with_a_ca_already_there_it_is_not_recreated(env):
     pki.CA().init()
     s = ob.build(_cluster(), _new(), persist=lambda c: None)
-    assert s.ops[0].key == "pin"
+    assert s.ops[1].key == "pin"
     # The dry-run plans fill in the steps the review screen shows.
     prim = next(o for o in s.ops if o.key == "primary")
     assert any("pg_hba" in st for st in prim.steps)
@@ -161,9 +161,9 @@ def test_keeping_an_existing_version(env):
     s = ob.build(_cluster(), _existing(action="maintain"), persist=lambda c: None,
                  detected=_detected(160004))
     assert s.version == 16
-    assert [o.key for o in s.ops] == ["ca", "pin", "primary", "least-privilege",
+    assert [o.key for o in s.ops] == ["network", "ca", "pin", "primary", "least-privilege",
                                       "replica:db-2"]
-    assert s.ops[2].title.startswith("Harden")
+    assert s.ops[3].title.startswith("Harden")
     assert any("keeping 16" in w for w in s.warnings)
     assert s.detected["major"] == 16
 
@@ -179,8 +179,8 @@ def test_upgrading_an_existing_primary(env):
                  persist=lambda c: None, detected=_detected(160004))
     assert s.version == 18
     keys = [o.key for o in s.ops]
-    assert keys == ["ca", "upgrade", "primary", "least-privilege", "replica:db-2"]
-    assert "pg_upgradecluster" in s.ops[1].steps[4]
+    assert keys == ["network", "ca", "upgrade", "primary", "least-privilege", "replica:db-2"]
+    assert "pg_upgradecluster" in s.ops[2].steps[4]
 
 
 def test_upgrade_defaults_to_the_newest_installable(env):
@@ -198,7 +198,7 @@ def test_a_replica_cannot_be_the_existing_primary(env):
 def test_a_container_primary_is_adopted_but_not_hardened(env):
     s = ob.build(_cluster(service="pg", replicas=()), _existing(),
                  persist=lambda c: None, detected=_detected())
-    assert [o.key for o in s.ops] == ["ca", "pin"]
+    assert [o.key for o in s.ops] == ["network", "ca", "pin"]
     assert any("container" in w for w in s.warnings)
     with pytest.raises(ob.SetupError, match="container"):
         ob.build(_cluster(service="pg"), _existing(), persist=lambda c: None,

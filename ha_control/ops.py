@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import transport as t
+from . import replication
+from . import validate as v
 from .config import Cluster, Node
 from .transport import _key_for
 
@@ -529,10 +531,16 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
     plan.steps = [
         Step(
             "backup",
-            "take a pg_dump of every database on the current primary",
+            "take a pg_dump of every database on the current primary"
+            + ("" if current.is_service else
+               f", on {current.name} itself as the local postgres user, into "
+               f"{NODE_BACKUP_DIR}/<time>-{current.name}/ (0700)"),
             commands=[
-                f"pg_dump -h {current.host} -p {current.port} -U {current.superuser} "
-                f"-Fc {db} > {cluster.backup_dir}/{db}-{current.name}.dump"
+                (f"runuser -u postgres -- pg_dump -p {current.port} -Fc -d {db} "
+                 f"-f {NODE_BACKUP_DIR}/<time>-{current.name}/{db}.dump"
+                 if not current.is_service else
+                 f"pg_dump -h {current.host} -p {current.port} -U {current.superuser} "
+                 f"-Fc {db} > {cluster.backup_dir}/{db}-{current.name}.dump")
                 for db in (current.databases or ["postgres"])
             ],
         ),
@@ -550,11 +558,14 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
         ),
         Step(
             "fence",
-            f"stop PostgreSQL on {current.name} so it cannot accept writes",
+            f"stop the PostgreSQL cluster on {current.name}'s port (only that "
+            "one, so a same-server replica keeps running) and set it to manual "
+            "start, so a reboot cannot bring it back as a second primary",
             commands=[
                 _ssh_cmd(
                     current,
-                    "systemctl stop postgresql"
+                    f"pg_ctlcluster <version> <cluster on port {current.port}> "
+                    "stop -m fast; echo manual > start.conf"
                     if not current.is_service
                     else "docker service update --replicas 0 " + (current.service or ""),
                 )
@@ -577,11 +588,15 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
         ),
         Step(
             "repoint",
-            "point every other replica at the new primary",
+            "give every other replica a slot on the new primary and point it "
+            "there as the replicator over verify-full TLS (password in a 0600 "
+            "passfile, never in primary_conninfo), then reload",
             commands=[
-                f"write primary_conninfo = 'host={target.host} "
-                f"port={target.port} ...' into postgresql.auto.conf on "
-                f"each replica",
+                f"SELECT pg_create_physical_replication_slot('<replica>_slot')"
+                f"  -- on {target.name}",
+                f"primary_conninfo = 'host={target.host} port={target.port} "
+                "user=replicator sslmode=verify-full ... passfile=...'  "
+                "-- each replica",
             ],
             destructive=True,
         ),
@@ -624,8 +639,11 @@ def execute_switch(
     # only needs SQL access, not shell access to the database host.
     # pg_dump writes the file itself (-f): capturing a 48 GB dump
     # through a pipe would fill the app host's memory.
-    Path(cluster.backup_dir).mkdir(parents=True, exist_ok=True)
-    for db in (current.databases or ["postgres"]):
+    if not current.is_service:
+        steps_run.extend(_backup_on_node(current))
+    else:
+        Path(cluster.backup_dir).mkdir(parents=True, exist_ok=True)
+    for db in ([] if not current.is_service else (current.databases or ["postgres"])):
         out = f"{cluster.backup_dir}/{db}-{current.name}.dump"
         cmd = ["pg_dump", current.admin_dsn(db), "-Fc", "-f", out]
         try:
@@ -663,7 +681,7 @@ def execute_switch(
     # The read-only flag is written straight into postgresql.auto.conf
     # over SSH, because ALTER SYSTEM is superuser-only on PostgreSQL 17.
     try:
-        t.set_recovery_settings(current, {"default_transaction_read_only": "on"})
+        _write_settings(current, {"default_transaction_read_only": "on"})
         t.execute(current.admin_dsn(), "SELECT pg_reload_conf()")
         steps_run.append("quiesced the old primary (read-only)")
     except (t.SSHError, t.SQLError) as exc:
@@ -680,11 +698,9 @@ def execute_switch(
                 user=current.ssh_user, key=_key_for(current), timeout=120,
             )
         else:
-            t.ssh_exec(
-                current.host,
-                "systemctl stop postgresql",
-                user=current.ssh_user, key=_key_for(current), timeout=120,
-            )
+            out = replication.run_on(current, replication.fence_script(current))
+            for line in out.splitlines()[-2:]:
+                steps_run.append(f"  {line}")
         steps_run.append(f"fenced {current.name}")
     except t.SSHError as exc:
         raise SwitchBlocked(
@@ -748,19 +764,32 @@ def execute_switch(
     steps_run.append(f"{target.name} is out of recovery")
 
     # 6. repoint the other replicas -------------------------------------
+    # Each gets its own slot on the new primary first, so the primary
+    # keeps the WAL it needs from the moment it is pointed there.
     for other in cluster.nodes:
         if other.name in (target.name, current.name):
             continue
         try:
-            conninfo = (
-                f"host={target.host} port={target.port} "
-                f"user={other.admin_user or other.superuser} "
-                f"application_name={other.name}"
-            )
-            t.set_recovery_settings(other, {"primary_conninfo": conninfo})
-            t.execute(other.admin_dsn(), "SELECT pg_reload_conf()")
-            steps_run.append(f"repointed {other.name} at {target.name}")
-        except (t.SSHError, t.SQLError) as exc:
+            slot = replication.ensure_slot(target, other.name)
+            if other.is_service:
+                # A containerised replica keeps the old way of being
+                # pointed: it has no Debian layout to place a passfile in.
+                conninfo = (
+                    f"host={target.host} port={target.port} "
+                    f"user={other.admin_user or other.superuser} "
+                    f"sslmode=require application_name={other.name}"
+                )
+                t.set_recovery_settings(other, {"primary_conninfo": conninfo,
+                                                "primary_slot_name": slot})
+                t.execute(other.admin_dsn(), "SELECT pg_reload_conf()")
+                result["warnings"].append(
+                    f"{other.name} runs in a container, so it was repointed "
+                    "with sslmode=require rather than verify-full")
+            else:
+                replication.run_on(other, *replication.repoint_script(
+                    cluster, other, target))
+            steps_run.append(f"repointed {other.name} at {target.name} on {slot}")
+        except (t.SSHError, t.SQLError, replication.ReplicationError) as exc:
             result["warnings"].append(
                 f"could not repoint {other.name} at {target.name}: {exc}"
             )
@@ -772,7 +801,8 @@ def execute_switch(
     # it must stay read-only: a stopped primary that is started again
     # with writes enabled would be a second primary - split brain.
     try:
-        t.set_recovery_settings(current, {"default_transaction_read_only": "on"})
+        _write_settings(current, {"default_transaction_read_only": "on"},
+                        reload=False)
         steps_run.append("kept the old primary read-only")
     except (t.SSHError, t.SQLError) as exc:
         result["warnings"].append(
@@ -785,13 +815,59 @@ def execute_switch(
     result["new_primary"] = target.name
     result["old_primary"] = current.name
     result["note"] = (
-        f"cluster.yaml still lists {current.name!r} as the primary - run "
-        "`ha-control apply` to rewrite it. The old primary is stopped and "
-        "read-only: rebuild it from a base backup (a rewind is not possible "
-        "without wal_log_hints or data checksums) before it is allowed to "
-        "serve writes again."
+        f"{current.name} is stopped, set to manual start and read-only. "
+        f"Rejoin it as a replica of {target.name} (Replication > Rejoin, or "
+        f"'ha-control rejoin {current.name}'): pg_rewind when it can, a fresh "
+        "clone when it cannot."
     )
     return result
+
+
+NODE_BACKUP_DIR = "/var/backups/ha-control"
+
+
+def _backup_on_node(node: Node) -> list[str]:
+    """pg_dump every database on the node itself, as the local postgres user.
+
+    The control plane's roles are least-privilege and cannot read
+    application tables, so the dump runs where the data is, over peer
+    authentication. No new privilege, and the data never crosses the
+    network. Each switch gets its own timestamped directory (0700).
+    """
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = f"{NODE_BACKUP_DIR}/{stamp}-{v.node_name(node.name)}"
+    dbs = [v.pg_ident(d, "database") for d in (node.databases or ["postgres"])]
+    lines = ["set -eu", "umask 077",
+             f"install -d -m 0700 -o postgres -g postgres {NODE_BACKUP_DIR} {out_dir}"]
+    for db in dbs:
+        f = f"{out_dir}/{db}.dump"
+        lines += [
+            f"runuser -u postgres -- pg_dump -p {int(node.port)} -Fc -d {db} -f {f}",
+            f"test -s {f}",
+            f'echo "{db} $(stat -c %s {f}) bytes"',
+        ]
+    try:
+        res = t.ssh_exec(node.host, "\n".join(lines), user=node.ssh_user,
+                         key=_key_for(node), timeout=1800)
+    except t.SSHError as exc:
+        raise SwitchBlocked(
+            f"the backup on {node.name} failed ({str(exc)[:300]}), so the "
+            "switch was aborted. Nothing was changed.") from exc
+    return [f"backup {line} -> {node.name}:{out_dir}"
+            for line in res.stdout.strip().splitlines()]
+
+
+def _write_settings(node: Node, settings: dict[str, str],
+                    reload: bool = True) -> None:
+    """Write auto.conf settings on the cluster that owns the node's port."""
+    if node.is_service:
+        t.set_recovery_settings(node, settings)
+        return
+    try:
+        replication.run_on(node, *replication.settings_script(
+            node, settings, reload=reload))
+    except replication.ReplicationError as exc:
+        raise t.SSHError(str(exc)) from exc
 
 
 def now_iso() -> str:

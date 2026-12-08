@@ -127,3 +127,29 @@ def slot_name(node: str) -> str:
     """
     base = re.sub(r"[^a-z0-9_]", "_", node_name(node).lower())
     return f"{base}_slot"[:63]
+
+
+# A Debian cluster name: part of /etc/postgresql/<major>/<name>, of the
+# data directory and of the systemd unit postgresql@<major>-<name>.
+PG_CLUSTER_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
+
+
+def pg_cluster(value: str) -> str:
+    v = str(value or "").strip()
+    if not PG_CLUSTER_RE.fullmatch(v):
+        raise ValidationError(
+            f"cluster name {value!r} must be lower-case letters, digits and "
+            "'_' (at most 32), starting with a letter or digit")
+    return v
+
+
+def cidr(value: str) -> str:
+    """A network in CIDR form, never one that matches every address."""
+    try:
+        net = ipaddress.ip_network(str(value or "").strip(), strict=False)
+    except ValueError:
+        raise ValidationError(f"{value!r} is not a CIDR") from None
+    if net.prefixlen == 0:
+        raise ValidationError(f"{value} matches every address; name the "
+                              "networks instead")
+    return str(net)

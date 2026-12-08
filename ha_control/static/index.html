@@ -171,11 +171,26 @@
       <section class="panel" id="panel-replica">
         <div class="panel__head">
           <h2 class="panel__title">Add replica</h2>
-          <p class="panel__note">Clone the primary onto a new host</p>
+          <p class="panel__note">Another server, or a second cluster on the same one</p>
         </div>
         <div class="panel__body" id="replica-body"></div>
       </section>
       </div>
+      <section class="panel" id="panel-sync">
+        <div class="panel__head">
+          <h2 class="panel__title">In sync</h2>
+          <p class="panel__note" id="sync-note">Same cluster, same timeline, and replayed up to the primary's position</p>
+          <button class="btn btn--secondary btn--sm" id="btn-sync-check" type="button">Check now</button>
+        </div>
+        <div class="panel__body" id="sync-body"></div>
+      </section>
+      <section class="panel" id="panel-rejoin">
+        <div class="panel__head">
+          <h2 class="panel__title">Rejoin</h2>
+          <p class="panel__note">Turn an old primary, or a replica that stopped streaming, back into a replica</p>
+        </div>
+        <div class="panel__body" id="rejoin-body"></div>
+      </section>
     </div>
 
     <div class="page" data-page="monitoring" hidden>

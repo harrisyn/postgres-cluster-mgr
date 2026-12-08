@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import onboarding, ops, pgdog, pki, provision, replicas, security, upgrade
+from . import onboarding, ops, pgdog, pki, provision, replicas, replication, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -189,30 +189,95 @@ def cmd_switch(args) -> int:
     return 0
 
 
+def _save_new_node(node):
+    """Add a node to wherever the topology lives."""
+    from . import store as store_mod
+    store = store_mod.get_store()
+    if store is None:
+        raise replication.ReplicationError(
+            "the topology is in cluster.yaml; add the node there (or configure "
+            "HA_CONTROL_STORE) and run 'ha-control provision' for it")
+    store.mutate(lambda c: c.nodes.append(node)
+                 if not c.has_node(node.name) else None)
+
+
 def cmd_add_replica(args) -> int:
     cluster = cfg.load(args.config)
+    data = {"name": args.name, "host": args.host, "port": args.port}
+    if args.cluster_name:
+        data["pg_cluster"] = args.cluster_name
+    if args.ssh_user:
+        data["ssh_user"] = args.ssh_user
     try:
-        result = replicas.execute_add_replica(
-            cluster, args.name, args.host, args.port,
-            databases=args.database or None,
-            dry_run=not args.yes,
-            log=lambda m: print(DIM(f"    {m}")),
-        )
-    except (replicas.ReplicaError, ops.SwitchBlocked) as exc:
+        trial, node, plan = replication.plan_add(cluster, data)
+    except replication.ReplicationError as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
-
-    if result["status"] == "dry-run":
-        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+    print()
+    print(plan.render())
+    print()
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
         return 0
-    for s in result["steps"]:
-        print(GREEN(f"    ok  {s}"))
-    print()
-    print(GREEN(f"  {args.name} is now streaming as a replica."))
-    if result.get("note"):
-        print(DIM(f"  {result['note']}"))
-    print()
+    try:
+        result = replication.execute_add(
+            trial, node, plan, lambda _c: _save_new_node(node),
+            log=lambda m: print(DIM(f"    {m}")))
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    for w in result.get("warnings", []):
+        print(YELLOW(f"  ! {w}"))
+    print(GREEN(f"\n  {node.name} is streaming as a replica "
+                f"({trial.pg_version}/{node.pg_cluster}).\n"))
     return 0
+
+
+def cmd_rejoin(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        plan = replication.plan_rejoin(cluster, args.name, args.method)
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(BOLD(f"\n  Rejoin {plan.node} as a replica of {plan.primary} "
+               f"({plan.method})\n"))
+    for w in plan.warnings:
+        print(YELLOW(f"  ! {w}"))
+    for i, st in enumerate(plan.steps, 1):
+        print(f"  {i}. {st.name} - {st.description}")
+    print()
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    try:
+        replication.execute_rejoin(cluster, plan,
+                                   log=lambda m: print(DIM(f"    {m}")))
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(GREEN(f"\n  {plan.node} is streaming from {plan.primary}.\n"))
+    return 0
+
+
+def cmd_sync_check(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        r = replication.sync_check(cluster, wait=args.wait)
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0 if r["all_in_sync"] else 1
+    print(BOLD(f"\n  {r['primary']} at {r['lsn']} (timeline {r['timeline']})\n"))
+    for row in r["replicas"]:
+        if row["in_sync"]:
+            print(GREEN(f"    in sync   {row['name']}  ({row.get('sync_state') or 'async'})"))
+        else:
+            print(RED(f"    behind    {row['name']}: " + "; ".join(row["problems"])))
+    print()
+    return 0 if r["all_in_sync"] else 1
 
 
 def cmd_remove_replica(args) -> int:
@@ -699,10 +764,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name", required=True)
     s.add_argument("--host", required=True)
     s.add_argument("--port", type=int, default=5432)
-    s.add_argument("--database", action="append",
-                   help="limit to these databases (repeatable)")
+    s.add_argument("--cluster-name", help="Debian cluster name; defaults to "
+                   "main, or r_<name> on a server that already runs one")
+    s.add_argument("--ssh-user", help="defaults to the primary's SSH user")
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_add_replica)
+
+    s = sub.add_parser("rejoin", help="turn an old primary (or a broken "
+                       "replica) back into a replica of the primary")
+    s.add_argument("name")
+    s.add_argument("--method", choices=replication.REJOIN_METHODS,
+                   default="rewind", help="pg_rewind (default), or set the "
+                   "data aside and clone afresh")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_rejoin)
+
+    s = sub.add_parser("sync-check", help="prove every replica is a complete, "
+                       "current copy of the primary")
+    s.add_argument("--wait", type=float, default=10.0,
+                   help="seconds each replica gets to catch up (default 10)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_sync_check)
 
     s = sub.add_parser("remove-replica", help="stop managing a replica")
     s.add_argument("--name", required=True)

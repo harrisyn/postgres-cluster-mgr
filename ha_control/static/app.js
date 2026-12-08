@@ -118,7 +118,7 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers(), loadNodes(), loadSetup(), loadMonitor()]);
+                       loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync()]);
     startActivityPoll();
     startMonitorPoll();
   } else {
@@ -219,6 +219,7 @@ async function loadStatus(force) {
     renderNotices(data);
     renderSwitchPanel(data);
     renderReplicaPanel(data);
+    renderRejoinPanel(data);
     const t = new Date(data.generated_at);
     stamp.textContent = `updated ${isNaN(t.getTime()) ? '' : clock(data.generated_at)}`;
   } catch (err) {
@@ -539,35 +540,41 @@ function renderReplicaPanel(d) {
     body.innerHTML = renderReplicaPlan(state.replicaPlan);
     return;
   }
+  const primary = d && d.nodes ? (d.nodes.find((n) => n.name === d.actual_primary) || {}) : {};
   body.innerHTML = `
     <form class="formgrid" id="replica-form">
-      <div class="formrow formrow--2">
+      <div class="formgrid formgrid--two">
         <label class="field">
           <span class="field__label">Node name</span>
           <input class="field__input" id="replica-name" type="text"
                  placeholder="replica-2" autocomplete="off" spellcheck="false">
         </label>
         <label class="field">
-          <span class="field__label">Host</span>
+          <span class="field__label">Server</span>
           <input class="field__input" id="replica-host" type="text"
-                 placeholder="10.1.0.5" autocomplete="off" spellcheck="false">
+                 placeholder="${esc(primary.host || '10.1.0.5')}" autocomplete="off" spellcheck="false">
         </label>
-      </div>
-      <div class="formrow formrow--port">
         <label class="field">
           <span class="field__label">Port</span>
           <input class="field__input" id="replica-port" type="text"
                  value="5432" inputmode="numeric" autocomplete="off">
         </label>
-        <div style="align-self:end">
-          <button class="btn btn--primary" type="submit" id="btn-replica-preview">Preview</button>
-        </div>
+        <label class="field">
+          <span class="field__label">Cluster name <span class="hint">(optional)</span></span>
+          <input class="field__input" id="replica-cluster" type="text"
+                 placeholder="automatic" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary" type="submit" id="btn-replica-preview">Preview</button>
       </div>
     </form>
     <p class="hint">
-      The replica is cloned from the current primary with a base backup and
-      pointed at it. The app needs SSH to the new host and a replication
-      slot on the primary.
+      PostgreSQL ${esc((state.setup.info && state.setup.info.pg_version) || '')} is installed from the
+      official packages and cloned from the primary over verify-full TLS as the
+      replicator, on its own slot. To keep a copy on the primary's own server, give
+      its address and a free port: it becomes a separate cluster with its own
+      certificate. PgDog starts sending it reads once it streams.
     </p>`;
 
   const form = $('#replica-form');
@@ -579,13 +586,18 @@ function renderReplicaPanel(d) {
   }
 }
 
-function renderReplicaPlan(plan) {
-  const steps = (plan.steps || []).map((s) => `
-    <li class="plan__step">
+function stepList(steps) {
+  return (steps || []).map((s) => `
+    <li class="plan__step${s.changes === false ? '' : ''}">
       <div>
-        <div class="plan__name">${esc(s)}</div>
+        <div class="plan__name">${esc(s.name || s)}</div>
+        ${s.description ? `<p class="plan__desc">${esc(s.description)}</p>` : ''}
       </div>
     </li>`).join('');
+}
+
+function renderReplicaPlan(plan) {
+  const steps = stepList(plan.steps);
   const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
 
   return `
@@ -594,6 +606,8 @@ function renderReplicaPlan(plan) {
         <span class="plan__title">Preview — ${esc(plan.name)}</span>
         <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
         <span class="chip">${esc(plan.host)}:${esc(plan.port)}</span>
+        <span class="chip">${esc(plan.version)}/${esc(plan.pg_cluster)}</span>
+        ${plan.same_server ? '<span class="chip chip--warn"><i class="chip__dot"></i>shares a server</span>' : ''}
       </div>
       <ol class="plan__steps">${steps}</ol>
       ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
@@ -614,6 +628,7 @@ async function previewReplica() {
   const name = ($('#replica-name') || {}).value || '';
   const host = ($('#replica-host') || {}).value || '';
   const port = ($('#replica-port') || {}).value || '5432';
+  const pgCluster = (($('#replica-cluster') || {}).value || '').trim();
   if (!name.trim() || !host.trim()) {
     toast('a node name and a host are required', 'warn');
     return;
@@ -624,7 +639,8 @@ async function previewReplica() {
     const plan = await api('/api/replicas/plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: name.trim(), host: host.trim(), port: Number(port) || 5432 }),
+      body: JSON.stringify({ name: name.trim(), host: host.trim(), port: Number(port) || 5432,
+        ...(pgCluster ? { pg_cluster: pgCluster } : {}) }),
     });
     state.replicaPlan = plan;
     renderReplicaPanel(state.status);
@@ -656,7 +672,7 @@ function renderJob(kind, job) {
   return `
     <div class="plan">
       <div class="plan__head">
-        <span class="plan__title">${esc(kind === 'switch' ? 'Switching' : 'Adding replica')} — ${esc(job.target)}</span>
+        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
         ${stateChip}
       </div>
       <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
@@ -685,6 +701,7 @@ async function runJob(path, payload, kind, target) {
 function renderPanelFor(kind) {
   if (kind === 'switch') renderSwitchPanel(state.status);
   else if (kind === 'add-replica') renderReplicaPanel(state.status);
+  else if (kind === 'rejoin') renderRejoinPanel(state.status);
   else if (kind === 'bootstrap') loadCredentials();
 }
 
@@ -709,6 +726,7 @@ function pollJob(jobId, kind) {
           : (job.action === 'bootstrap'
             ? `${job.target} is now on the shared key`
             : `${job.target} is streaming`), 'ok');
+        if (job.action === 'add-replica' || job.action === 'rejoin') loadSync();
       } else {
         toast(job.error || 'the operation failed', 'bad');
       }
@@ -766,6 +784,7 @@ function renderNodeForm(node) {
     name: '', host: '', port: 5432, public_host: '', ssh_user: 'root',
     ssh_key: '', superuser: 'postgres', admin_user: '', service: '',
     process_name: 'postgres', databases: [], allowed_roles: ['replica'],
+    pg_cluster: 'main',
   };
   const roles = n.allowed_roles || [];
 
@@ -792,6 +811,11 @@ function renderNodeForm(node) {
         <label class="field">
           <span class="field__label">Port</span>
           <input class="field__input" type="number" id="node-port" value="${esc(n.port)}">
+        </label>
+        <label class="field">
+          <span class="field__label">Cluster name</span>
+          <input class="field__input" type="text" id="node-pg-cluster" spellcheck="false"
+                 value="${esc(n.pg_cluster || 'main')}" placeholder="main">
         </label>
         <label class="field">
           <span class="field__label">Public host</span>
@@ -855,6 +879,7 @@ function renderNodeForm(node) {
     const payload = {
       host: $('#node-host').value.trim(),
       port: parseInt($('#node-port').value, 10),
+      pg_cluster: $('#node-pg-cluster').value.trim() || 'main',
       public_host: $('#node-public-host').value.trim(),
       ssh_user: $('#node-ssh-user').value.trim(),
       ssh_key: $('#node-ssh-key').value.trim(),
@@ -1774,6 +1799,141 @@ function startMonitorPoll() {
   state.monitor.poll = setInterval(loadMonitor, 15000);
 }
 
+/* ------------------------------------------------------- in sync, rejoin -- */
+
+state.sync = { data: null, busy: false, error: null };
+state.rejoin = { plan: null, method: 'rewind' };
+
+async function loadSync() {
+  const btn = $('#btn-sync-check');
+  state.sync.busy = true;
+  if (btn) busy(btn, true);
+  renderSync();
+  try {
+    state.sync.data = await api('/api/replication/sync');
+    state.sync.error = null;
+  } catch (err) {
+    if (err.status === 401) return;
+    state.sync.error = err.message;
+  } finally {
+    state.sync.busy = false;
+    if (btn) busy(btn, false);
+  }
+  renderSync();
+  renderRejoinPanel(state.status);
+  const d = state.sync.data;
+  setBadge('replication', d && !state.sync.error
+    ? d.replicas.filter((r) => !r.in_sync).length : 0);
+}
+
+function renderSync() {
+  const body = $('#sync-body');
+  if (!body) return;
+  const d = state.sync.data;
+  if (state.sync.error) {
+    body.innerHTML = `<p class="hint" style="color:var(--red-600)">${esc(state.sync.error)}</p>`;
+    return;
+  }
+  if (!d) {
+    body.innerHTML = state.sync.busy ? '<div class="skeleton" style="height:60px"></div>'
+      : '<p class="hint" style="margin:0">Not checked yet.</p>';
+    return;
+  }
+  $('#sync-note').textContent = `Checked ${ago(Date.parse(d.checked_at) / 1000)} against ${d.primary} at ${d.lsn}, timeline ${d.timeline}`;
+  if (!d.replicas.length) { body.innerHTML = '<p class="hint" style="margin:0">There are no replicas.</p>'; return; }
+  body.innerHTML = `<div class="noderows">${d.replicas.map((r) => `
+    <div class="noderow">
+      <span class="noderow__name">${esc(r.name)}</span>
+      <span class="noderow__addr">${r.in_sync
+        ? '<span class="chip chip--ok"><i class="chip__dot"></i>in sync</span>'
+        : '<span class="chip chip--bad"><i class="chip__dot"></i>not in sync</span>'}
+        <span class="chip">${esc(r.sync_state || 'async')}</span></span>
+      <span class="noderow__meta">${r.in_sync
+        ? `replayed everything the primary had written${r.behind_bytes === 0 ? '' : ''}`
+        : esc((r.problems || []).join('; '))}</span>
+    </div>`).join('')}</div>`;
+}
+
+function renderRejoinPanel(d) {
+  const body = $('#rejoin-body');
+  if (!body) return;
+  if (state.job && state.job.action === 'rejoin') { body.innerHTML = renderJob('rejoin', state.job); return; }
+  const plan = state.rejoin.plan;
+  if (plan) {
+    body.innerHTML = `
+      <div class="plan">
+        <div class="plan__head">
+          <span class="plan__title">Preview — ${esc(plan.node)}</span>
+          <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+          <span class="chip">${esc(plan.method === 'rewind' ? 'pg_rewind' : 'fresh clone')}</span>
+          <span class="chip">from ${esc(plan.primary)}</span>
+        </div>
+        <ol class="plan__steps">${stepList(plan.steps)}</ol>
+        ${(plan.warnings || []).length ? `<div class="plan__warn">${plan.warnings.map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('')}</div>` : ''}
+      </div>
+      ${state.readOnly ? '' : `
+      <div class="confirm">
+        <label class="confirm__label" for="rejoin-confirm">Type <b>${esc(plan.node)}</b> to confirm</label>
+        <div class="confirm__row">
+          <input class="field__input" id="rejoin-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(plan.node)}">
+          <button class="btn btn--danger" id="btn-rejoin-execute" disabled>Rejoin</button>
+        </div>
+      </div>`}
+      <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-rejoin="1">Cancel</button></div>`;
+    return;
+  }
+  const nodes = (d && d.nodes) || [];
+  const primary = d && d.actual_primary;
+  // Streaming comes from the in-sync check, which asks the primary.
+  const sync = state.sync.data && state.sync.data.primary === primary ? state.sync.data : null;
+  const streams = (name) => {
+    if (!sync) return true;  // unknown yet: only list what is clearly down
+    const r = sync.replicas.find((x) => x.name === name);
+    return !!r && r.state === 'streaming';
+  };
+  const candidates = nodes.filter((n) => n.name !== primary
+    && (!n.reachable || n.in_recovery === false || !streams(n.name)));
+  if (!candidates.length) {
+    body.innerHTML = '<p class="hint" style="margin:0">Every replica is running as one. After a switch, the old primary shows up here.</p>';
+    return;
+  }
+  body.innerHTML = `
+    <div class="noderows">${candidates.map((n) => `
+      <div class="noderow">
+        <span class="noderow__name">${esc(n.name)}</span>
+        <span class="noderow__addr">${esc(n.host)}:${esc(n.port)}</span>
+        <span class="noderow__meta">${esc(!n.reachable ? 'stopped or unreachable' : (n.in_recovery === false ? 'accepting writes' : 'not streaming'))}</span>
+        <span class="noderow__actions">
+          <select class="field__input" data-rejoin-method="${esc(n.name)}" style="width:auto;height:30px;padding:0 8px">
+            <option value="rewind">pg_rewind</option>
+            <option value="reclone">fresh clone</option>
+          </select>
+          <button class="btn btn--secondary btn--sm" data-rejoin="${esc(n.name)}">Preview</button>
+        </span>
+      </div>`).join('')}</div>
+    <p class="hint">pg_rewind copies only what changed since the switch. A fresh clone sets the old data aside (it is kept, not deleted) and copies everything.</p>`;
+}
+
+async function previewRejoin(name, method) {
+  const body = $('#rejoin-body');
+  body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
+  try {
+    state.rejoin.plan = await api('/api/rejoin/plan', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, method }),
+    });
+    renderRejoinPanel(state.status);
+  } catch (err) {
+    state.rejoin.plan = null;
+    body.innerHTML = `
+      <div class="blocked">
+        <div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Blocked</h3></div>
+        <p class="blocked__msg">${esc(err.message)}</p>
+      </div>
+      <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-rejoin="1">Back</button></div>`;
+  }
+}
+
 /* -------------------------------------------------------------- events -- */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -1797,7 +1957,7 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers(), loadNodes(), loadSetup(), loadMonitor()]);
+                         loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync()]);
       startActivityPoll();
       startMonitorPoll();
     } catch (err) {
@@ -1844,6 +2004,11 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== target;
     }
+    if (id === 'rejoin-confirm') {
+      const want = state.rejoin.plan ? state.rejoin.plan.node : '';
+      const btn = $('#btn-rejoin-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== want;
+    }
     if (id === 'replica-confirm') {
       const target = state.replicaPlan ? state.replicaPlan.name : '';
       const btn = $('#btn-replica-execute');
@@ -1854,6 +2019,23 @@ document.addEventListener('DOMContentLoaded', () => {
   // Clicks that need the current plan.
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
+    if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('[data-rejoin]')) {
+      const name = sb('[data-rejoin]').getAttribute('data-rejoin');
+      const sel = document.querySelector(`[data-rejoin-method="${CSS.escape(name)}"]`);
+      previewRejoin(name, sel ? sel.value : 'rewind');
+      return;
+    }
+    if (sb('[data-cancel-rejoin]')) { state.rejoin.plan = null; renderRejoinPanel(state.status); return; }
+    if (sb('#btn-rejoin-execute') && state.rejoin.plan) {
+      const plan = state.rejoin.plan;
+      const typed = (($('#rejoin-confirm') || {}).value || '').trim();
+      if (typed !== plan.node) { toast('the name does not match', 'bad'); return; }
+      busy(sb('#btn-rejoin-execute'), true);
+      state.rejoin.plan = null;
+      runJob('/api/rejoin', { name: plan.node, method: plan.method, confirm: typed }, 'rejoin', plan.node);
+      return;
+    }
     if (sb('#btn-monitor-window')) {
       state.monitor.window = state.monitor.window === 3600 ? 86400 : 3600;
       loadMonitor();
@@ -1894,6 +2076,7 @@ document.addEventListener('DOMContentLoaded', () => {
         name,
         host: state.replicaPlan.host,
         port: state.replicaPlan.port,
+        pg_cluster: state.replicaPlan.pg_cluster,
         confirm: typed.trim(),
       }, 'add-replica', name);
       return;

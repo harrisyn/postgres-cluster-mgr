@@ -177,6 +177,20 @@ def audit(cluster: Cluster, reachable: set[str] | None = None,
 # What a hardened setup looks like
 # ---------------------------------------------------------------------------
 
+REWIND_FUNCTIONS = (
+    "pg_ls_dir(text, boolean, boolean)",
+    "pg_stat_file(text, boolean)",
+    "pg_read_binary_file(text)",
+    "pg_read_binary_file(text, bigint, bigint, boolean)",
+)
+
+
+def rewind_grants(role: str) -> str:
+    role = v.pg_ident(role, "role")
+    return "\n".join(f"GRANT EXECUTE ON FUNCTION pg_catalog.{f} TO {role};"
+                     for f in REWIND_FUNCTIONS)
+
+
 def roles_sql(monitor: str = "ha_monitor", admin: str = "ha_admin",
               replicator: str = "replicator") -> str:
     """Three roles, each with only what it needs. No passwords inside:
@@ -213,9 +227,16 @@ ALTER ROLE {admin} REPLICATION;          -- create and drop replication slots
 GRANT SELECT ON pg_hba_file_rules TO {admin};   -- lets the audit read pg_hba
 GRANT EXECUTE ON FUNCTION pg_hba_file_rules() TO {admin};
 
--- Replication: streaming and base backups only. Not a superuser,
--- cannot read tables, cannot log in to a database.
+-- Replication: streaming and base backups only. Not a superuser and
+-- cannot read tables through SQL.
 ALTER ROLE {replicator} NOSUPERUSER NOCREATEDB NOCREATEROLE REPLICATION;
+
+-- Rejoining an old primary with pg_rewind: it reads data files from
+-- the new primary through these four functions (the set the pg_rewind
+-- documentation lists). REPLICATION already lets this role copy every
+-- data file with a base backup, so this adds no access to data; it
+-- only lets a rewind copy the changed blocks instead of everything.
+{rewind_grants(replicator)}
 
 -- Now set each password from psql (hashed on the client, never sent
 -- or logged in the clear):
@@ -276,6 +297,11 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
     ]
     for n in cluster.nodes:
         lines.append(w.format("hostssl", "replication", replicator,
+                              node_net(n), "scram-sha-256"))
+    lines += ["", "# pg_rewind, when an old primary rejoins: the same role, the",
+              "# postgres database only, from the nodes only."]
+    for n in cluster.nodes:
+        lines.append(w.format("hostssl", "postgres", replicator,
                               node_net(n), "scram-sha-256"))
     lines += ["", "# The control plane."]
     for c in control:

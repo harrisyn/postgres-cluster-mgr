@@ -186,63 +186,30 @@ def _cluster():
 ])
 def test_add_replica_refuses_unsafe_input_before_touching_anything(
         monkeypatch, name, host):
+    from ha_control import replication
+
     def boom(*a, **k):
         raise AssertionError("nothing may run for unsafe input")
     monkeypatch.setattr(t, "try_query", boom)
     monkeypatch.setattr(t, "execute", boom)
     monkeypatch.setattr(t, "ssh_exec", boom)
-    with pytest.raises(replicas.ReplicaError):
-        replicas.execute_add_replica(_cluster(), name, host, dry_run=False)
+    monkeypatch.setattr(t, "ssh_reachable", boom)
+    with pytest.raises(replication.ReplicationError):
+        replication.plan_add(_cluster(), {"name": name, "host": host})
 
 
-def test_add_replica_lets_pg_basebackup_write_the_standby_config(monkeypatch):
-    sql, ssh = [], []
+@pytest.mark.parametrize("field,value", [
+    ("pg_cluster", "main; rm -rf /"),
+    ("pg_cluster", "../etc"),
+    ("ssh_user", "root -oProxyCommand=id"),
+    ("port", "5432; reboot"),
+])
+def test_add_replica_refuses_unsafe_fields(monkeypatch, field, value):
+    from ha_control import replication
     monkeypatch.setattr(t, "ssh_reachable", lambda *a, **k: True)
-    monkeypatch.setattr(t, "execute", lambda dsn, q, **k: sql.append(q) or "")
-
-    def try_query(dsn, q, **k):
-        if "pg_stat_replication" in q:
-            return t.SQLResult(["application_name"], [("standby-9",)])
-        return t.SQLResult(["?column?"], [("1",)])
-    monkeypatch.setattr(t, "try_query", try_query)
-
-    def ssh_exec(host, command, **k):
-        ssh.append(command)
-        return t.SSHResult("", "", 0)
-    monkeypatch.setattr(t, "ssh_exec", ssh_exec)
-
-    out = replicas.execute_add_replica(_cluster(), "standby-9", "10.0.0.9",
-                                       dry_run=False)
-    assert out["streaming"] is True
-    # A valid slot name, created before the clone.
-    assert "standby_9_slot" in sql[0]
-    clone = next(c for c in ssh if "pg_basebackup" in c)
-    assert "runuser -u postgres -- pg_basebackup" in clone
-    assert " -R " in clone and "-S standby_9_slot" in clone
-    assert "application_name=standby-9" in clone
-    # Nothing hand-writes postgresql.auto.conf any more.
-    assert not any("postgresql.auto.conf" in c for c in ssh)
-    start = next(c for c in ssh if "pg_ctl" in c)
-    assert "runuser -u postgres --" in start
-
-
-def test_a_failed_clone_drops_the_slot(monkeypatch):
-    sql = []
-    monkeypatch.setattr(t, "ssh_reachable", lambda *a, **k: True)
-    monkeypatch.setattr(t, "execute", lambda dsn, q, **k: sql.append(q) or "")
-    monkeypatch.setattr(t, "try_query",
-                        lambda *a, **k: t.SQLResult(["x"], [("1",)]))
-
-    def ssh_exec(host, command, **k):
-        if "pg_basebackup" in command:
-            raise t.SSHError("clone failed")
-        return t.SSHResult("", "", 0)
-    monkeypatch.setattr(t, "ssh_exec", ssh_exec)
-
-    with pytest.raises(t.SSHError):
-        replicas.execute_add_replica(_cluster(), "r2", "10.0.0.9",
-                                     dry_run=False)
-    assert "pg_drop_replication_slot('r2_slot')" in sql[-1]
+    with pytest.raises(replication.ReplicationError):
+        replication.new_replica_node(
+            _cluster(), {"name": "r9", "host": "10.0.0.9", field: value})
 
 
 def test_add_database_never_writes_to_a_replica(monkeypatch):

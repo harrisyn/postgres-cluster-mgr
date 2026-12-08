@@ -270,18 +270,65 @@ def test_switch_is_refused_even_with_the_right_name(client, cluster_file,
     assert body["code"] == "blocked"
 
 
-def test_replica_plan_works(client, cluster_file, fake_cluster, monkeypatch):
-    from ha_control import replicas
-    monkeypatch.setattr(replicas.t, "ssh_reachable",
-                        lambda *a, **kw: True)
-    monkeypatch.setattr(replicas.t, "ssh_exec",
-                        lambda *a, **kw: type("R", (), {"ok": True, "out": ""})())
+def _replica_ready(tmp_path, monkeypatch, cluster_file):
+    """A topology the new add-replica path accepts: version, networks, CA."""
+    from ha_control import pki
+    monkeypatch.setenv("HA_CONTROL_PKI_DIR", str(tmp_path / "pki"))
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    text = cluster_file.read_text()
+    cluster_file.write_text(text + """
+postgres_version: 17
+network:
+  control_cidrs: [10.1.0.10/32]
+  app_cidrs: [10.1.0.0/24]
+""")
+    pki.CA().init()
+    from ha_control import transport
+    monkeypatch.setattr(transport, "ssh_reachable", lambda *a, **kw: True)
+
+
+def test_replica_plan_works(client, cluster_file, fake_cluster, monkeypatch,
+                            tmp_path):
+    _replica_ready(tmp_path, monkeypatch, cluster_file)
     client.login()
     status, body = client.post("/api/replicas/plan",
                                 {"name": "replica-2", "host": "10.1.0.5"})
-    assert status == 200
+    assert status == 200, body
     assert body["name"] == "replica-2"
-    assert body["steps"]
+    assert body["pg_cluster"] == "main"
+    assert body["version"] == 17
+    names = [s["name"] for s in body["steps"]]
+    assert names[:4] == ["preflight", "repository", "packages", "tls"]
+    assert "clone" in names and names[-1] == "verify"
+    assert body["confirm"] == "replica-2"
+
+
+def test_replica_plan_on_the_primarys_server_gets_its_own_cluster(
+        client, cluster_file, fake_cluster, monkeypatch, tmp_path):
+    _replica_ready(tmp_path, monkeypatch, cluster_file)
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "local-copy", "host": "10.1.0.3",
+                                 "port": 5433})
+    assert status == 200, body
+    assert body["pg_cluster"] == "r_local_copy"
+    assert body["same_server"] is True
+    assert body["allowed_roles"] == ["replica"]
+    assert any("same disk" in w for w in body["warnings"])
+    assert any("17/r_local_copy" in s for s in body["plan"].splitlines())
+
+
+def test_replica_plan_refuses_a_port_already_in_use(client, cluster_file,
+                                                    fake_cluster, monkeypatch,
+                                                    tmp_path):
+    _replica_ready(tmp_path, monkeypatch, cluster_file)
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "local-copy", "host": "10.1.0.3",
+                                 "port": 5432})
+    assert status == 409
+    assert "different ports" in body["error"]
 
 
 def test_replica_plan_rejects_a_duplicate(client, cluster_file,
@@ -294,15 +341,40 @@ def test_replica_plan_rejects_a_duplicate(client, cluster_file,
 
 
 def test_replica_plan_reports_an_unreachable_host(client, cluster_file,
-                                                  fake_cluster, monkeypatch):
-    from ha_control import replicas
-    monkeypatch.setattr(replicas.t, "ssh_reachable",
-                        lambda *a, **kw: False)
+                                                  fake_cluster, monkeypatch,
+                                                  tmp_path):
+    _replica_ready(tmp_path, monkeypatch, cluster_file)
+    from ha_control import transport
+    monkeypatch.setattr(transport, "ssh_reachable", lambda *a, **kw: False)
     client.login()
     status, body = client.post("/api/replicas/plan",
                                 {"name": "replica-2", "host": "10.1.0.5"})
     assert status == 409
     assert "SSH" in body["error"]
+
+
+def test_replica_plan_needs_the_cluster_version(client, cluster_file,
+                                                fake_cluster, monkeypatch):
+    from ha_control import transport
+    monkeypatch.setattr(transport, "ssh_reachable", lambda *a, **kw: True)
+    client.login()
+    status, body = client.post("/api/replicas/plan",
+                                {"name": "replica-2", "host": "10.1.0.5"})
+    assert status == 409
+    assert "version" in body["error"]
+
+
+def test_rejoin_and_sync_need_a_session(client):
+    assert client.post("/api/rejoin/plan", {"name": "x"})[0] == 401
+    assert client.post("/api/rejoin", {"name": "x"})[0] == 401
+    assert client.get("/api/replication/sync")[0] == 401
+
+
+def test_rejoin_refuses_the_primary(client, cluster_file, fake_cluster):
+    client.login()
+    status, body = client.post("/api/rejoin/plan", {"name": "primary-1"})
+    assert status == 409
+    assert "is the primary" in body["error"]
 
 
 def test_activity_records_a_blocked_switch(client, cluster_file,
@@ -391,7 +463,7 @@ def test_setup_plan_for_a_new_cluster(client, setup_env):
         "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32"})
     assert status == 200, body
     assert [o["key"] for o in body["ops"]] == [
-        "ca", "pin", "primary", "least-privilege", "replica:standby-1"]
+        "network", "ca", "pin", "primary", "least-privilege", "replica:standby-1"]
     assert body["confirm"] == "primary-1"
     assert "OPERATIONS" in body["plan"]
 

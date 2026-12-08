@@ -249,6 +249,12 @@ def plan(cluster: Cluster, node_name: str, to_version: int,
     if node.service:
         raise UpgradeError(f"{node.name} runs in a container ({node.service}); "
                            "upgrade the image instead")
+    if node.pg_cluster != "main":
+        raise UpgradeError(
+            f"{node.name} is cluster {node.pg_cluster}, and the side-by-side "
+            "upgrade works on a server's main cluster. Switch the primary to "
+            "a node on its own server's main cluster first, or upgrade by "
+            "adding replicas on the new version")
     to_version = int(to_version)
     if to_version not in pv.SUPPORTED_VERSIONS:
         raise UpgradeError(f"PostgreSQL {to_version} is not supported here; "

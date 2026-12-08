@@ -73,14 +73,19 @@ primary without ever producing two of them.
    live job log. Its first question is whether a primary already
    exists (item 5). Ends on a green cluster or a precise "stopped at step
    N, here is the state".
-7. 🚧 **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email and a persisted history are follow-ups) `/metrics` (Prometheus), a status
+7. ✅ **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email and a persisted history are follow-ups) `/metrics` (Prometheus), a status
    history so lag and health have a trend, alert rules (primary down,
    lag over threshold, slot retaining too much WAL, disk, certificate
    expiry, no backup), and notifications to a webhook / email.
-8. **Expand and rejoin.** Add a node end to end (provision, clone,
-   register in the store and in PgDog); remove a node cleanly
-   (slot, pooler, store); `rejoin` the old primary with `pg_rewind`
-   after a switchover instead of leaving it stopped.
+8. ✅ **Expand and rejoin.** (add a replica on another server or the
+   same one, re-applied to PgDog; fencing that stops one cluster and
+   sets manual start; the switch repoints over verify-full on slots and
+   saves the new primary; `rejoin` with `pg_rewind` or a kept-aside
+   reclone; `sync-check`. Removing a node cleanly is still to do.) Add a
+   node end to end (provision, clone, register in the store and in
+   PgDog); remove a node cleanly (slot, pooler, store); `rejoin` the old
+   primary with `pg_rewind` after a switchover instead of leaving it
+   stopped.
 9. **Automatic failover, opt-in.** A monitor with a witness and a
    lease: only promotes when a quorum agrees the primary is gone *and*
    it has been fenced (or its lease has expired), picks the most

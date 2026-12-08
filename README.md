@@ -133,7 +133,7 @@ configured, which is also where a fresh install opens.
 | --- | --- |
 | Overview | headline numbers, Attention, Topology and the pooler |
 | Servers | Nodes and per-node health |
-| Replication | Switch primary and Add replica |
+| Replication | Switch primary, Add replica, In sync and Rejoin |
 | Monitoring | Alerts, the lag history and recent alert changes |
 | Setup | the guided build (also `ha-control init`) |
 | Credentials | the shared SSH key |
@@ -151,8 +151,12 @@ configured, which is also where a fresh install opens.
     switch needs a full base backup, not a rewind.
 - **Switch primary** — pick a target, read the plan (every step, with
   the destructive ones marked), then type the node name to confirm.
-- **Add replica** — the same shape: a preview, then the typed
-  confirmation.
+- **Add replica** — another server, or a second cluster on the same
+  one. The same shape: a preview, then the typed confirmation.
+- **In sync** — whether each replica is a complete, current copy of
+  the primary (see Replication below).
+- **Rejoin** — an old primary after a switch, or a replica that
+  stopped streaming: pg_rewind, or a fresh clone.
 - **Nodes** — the definitions themselves: the address, the port, the
   SSH user and key, the roles a node may hold. A node can be added,
   changed and removed here.
@@ -582,6 +586,89 @@ old one and restores its autostart. Writes made on the new version are
 not carried back. **Finalize** drops the old cluster - it refuses while
 the new one is not online, and asks for the node name to be typed.
 
+## Replication: adding, switching, rejoining, in sync
+
+```bash
+ha-control add-replica --name db-3 --host 10.1.0.7              # the plan
+ha-control add-replica --name db-3 --host 10.1.0.7 --yes
+ha-control add-replica --name copy --host 10.1.0.5 --port 5433 --yes   # on the primary's server
+ha-control switch --to db-3
+ha-control rejoin db-1 --yes                    # pg_rewind, the default
+ha-control rejoin db-1 --method reclone --yes   # set the data aside, clone afresh
+ha-control sync-check                           # exits 1 unless every replica is in sync
+```
+
+**Physical replicas copy the whole server and are the failover
+targets.** A replica copy of only some databases is a different kind
+(logical replication), which can be read but not promoted.
+
+**Adding a replica** installs the cluster's PostgreSQL major from
+PGDG, gives the node a certificate from the cluster CA, and clones the
+primary with `pg_basebackup` over verify-full TLS as the `replicator`
+role. The password sits in a 0600 passfile on the replica, never in
+`primary_conninfo`. Each replica has its own slot. The node is saved to
+the topology before the clone, so a clone that stops half way can be
+run again, and the clone never overwrites data it did not create. If
+PgDog is configured, its config is re-applied so it starts sending the
+new replica reads.
+
+**A replica on the same server** runs as its own Debian cluster
+(`/etc/postgresql/<major>/<name>`, default `r_<node>`), with its own
+port, data directory, systemd unit and certificate directory
+(`/etc/postgresql-tls/<name>/`). It protects against a broken cluster,
+not a lost server, so it is not offered as a failover target unless you
+say so, and the plan says why.
+
+**A switch** now:
+
+1. dumps every database **on the primary itself** as the local
+   `postgres` user, into `/var/backups/ha-control/<time>-<node>/`
+   (0700). The control plane's least-privilege roles cannot read
+   application tables, and the data never crosses the network;
+2. sets the old primary read-only and **fences** it: only the cluster
+   on that node's port is stopped (a same-server replica keeps
+   running), and it is set to manual start, so a reboot cannot bring
+   it back as a second primary;
+3. waits for the target to replay everything, then promotes it;
+4. gives every other replica a slot on the new primary and repoints it
+   as the `replicator` over verify-full TLS, then reloads (no restart);
+5. saves the new primary to the topology.
+
+**Rejoining** turns the old primary back into a replica of the new one:
+
+- `rewind` (default) runs `pg_rewind` against the new primary, as the
+  replicator over verify-full TLS, then marks the node a standby on its
+  own slot and turns the read-only flag off. It needs `wal_log_hints` or
+  data checksums, which provisioned clusters have.
+- `reclone` moves the old data directory aside (renamed with a
+  timestamp, **kept, not deleted**) and clones afresh.
+
+pg_rewind reads data files through four functions
+(`pg_ls_dir`, `pg_stat_file`, `pg_read_binary_file` ×2). They are
+granted to the replicator, together with a `hostssl postgres
+replicator` pg_hba row for the nodes' addresses only. That adds no
+access to data: the REPLICATION attribute already lets the role copy
+every data file with a base backup. A cluster set up before this gets
+the grants and the row in the rejoin's first step.
+
+**In sync** is proven from WAL, which for physical replication is
+exact. A replica is in sync when it has:
+
+- the primary's system identifier (it is a copy of this cluster);
+- the primary's timeline;
+- `streaming` in `pg_stat_replication`;
+- every database the primary has;
+- replayed up to the primary's WAL position at the moment the check
+  began (it gets a few seconds to get there).
+
+The console runs the check on the Replication page, and the
+Replication badge counts the replicas that fail it.
+
+Verified against real PostgreSQL 16 clusters: a same-server replica,
+a switch to it, a pg_rewind rejoin of the old primary, a third replica,
+a switch back (repointing the third), and a fresh-clone rejoin. All
+three clusters ended with identical data.
+
 ## PgDog
 
 ```bash
@@ -708,7 +795,10 @@ stops. An unreachable primary might still be running and accepting
 writes.
 
 This is why the app needs the ability to **fence** a node (stop its
-PostgreSQL) rather than just "check if it's down".
+PostgreSQL) rather than just "check if it's down". Fencing stops only
+the cluster on the node's port and sets it to manual start, so a
+reboot cannot bring an old primary back as a writer; a rejoin turns
+automatic start back on once the node is a replica.
 
 ### 3. `wal_log_hints` or checksums are required before a reversal
 
@@ -875,15 +965,17 @@ ha-control plan --switch-to <n> # the plan for a switch, without doing it
 ha-control apply                # reconcile the cluster to the config
 ha-control switch --to <node>   # promote a replica
 ha-control switch --to <node> --dry-run
-ha-control add-replica --name <n> --host <h> [--port p]
+ha-control add-replica --name <n> --host <h> [--port p] [--cluster-name c]
+ha-control rejoin <node> [--method rewind|reclone]
+ha-control sync-check [--wait s] [--json]
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration
 ha-control init                 # guided first-run setup (see Setting up a cluster)
 ```
 
-`switch`, `apply`, `add-replica`, `remove-replica` and `add-database`
-are dry runs until `--yes` is given. A switch additionally asks for
+`switch`, `apply`, `add-replica`, `rejoin`, `remove-replica` and
+`add-database` are dry runs until `--yes` is given. A switch additionally asks for
 the target node's name to be typed out.
 
 The same operations are available in the console, which is the
