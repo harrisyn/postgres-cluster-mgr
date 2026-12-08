@@ -40,6 +40,7 @@ from . import serverstatus
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
+from . import validate as _v
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
 from .config import Node
 
@@ -97,7 +98,7 @@ def redact(text: str) -> str:
 
 # A node name ends up in a file name, a log line and a shell command,
 # so it is kept to characters that cannot mean anything else.
-NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+NODE_NAME_RE = _v.NODE_NAME_RE
 
 NODE_ROLES = ("primary", "replica")
 
@@ -130,9 +131,7 @@ def node_fields(data: dict, current: dict) -> dict:
 
     if "host" in data:
         host = str(data["host"] or "").strip()
-        if not host:
-            raise ValueError("the host is required")
-        out["host"] = host
+        out["host"] = _v.host(host)
 
     if "port" in data:
         try:
@@ -143,21 +142,26 @@ def node_fields(data: dict, current: dict) -> dict:
             raise ValueError("the port has to be between 1 and 65535")
         out["port"] = port
 
-    for key in ("public_host", "ssh_key", "admin_user", "service"):
+    checks = {"public_host": _v.host,
+              "ssh_key": lambda x: _v.safe_path(x, "the SSH key path"),
+              "admin_user": lambda x: _v.pg_ident(x, "the admin user"),
+              "service": _v.service}
+    for key, check in checks.items():
         if key in data:
-            out[key] = str(data[key] or "").strip() or None
+            raw = str(data[key] or "").strip()
+            out[key] = check(raw) if raw else None
 
     if "ssh_user" in data:
         user = str(data["ssh_user"] or "").strip()
         if not user:
             raise ValueError("the SSH user is required")
-        out["ssh_user"] = user
+        out["ssh_user"] = _v.unix_user(user)
 
     if "superuser" in data:
         superuser = str(data["superuser"] or "").strip()
         if not superuser:
             raise ValueError("the superuser is required")
-        out["superuser"] = superuser
+        out["superuser"] = _v.pg_ident(superuser, "the superuser")
 
     if "process_name" in data:
         out["process_name"] = (str(data["process_name"] or "").strip()
@@ -170,7 +174,7 @@ def node_fields(data: dict, current: dict) -> dict:
         if not isinstance(dbs, list) or any(not isinstance(d, str)
                                             for d in dbs):
             raise ValueError("the databases have to be a list of names")
-        out["databases"] = dbs
+        out["databases"] = [_v.pg_ident(d, "the database") for d in dbs]
 
     if "allowed_roles" in data:
         roles = data["allowed_roles"]

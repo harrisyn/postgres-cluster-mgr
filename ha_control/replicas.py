@@ -7,10 +7,12 @@ address, so it can live on any host in the cluster.
 """
 from __future__ import annotations
 
+import shlex
 import time
 from dataclasses import dataclass
 
 from . import transport as t
+from . import validate as v
 from .config import Cluster, Node, ROLE_PRIMARY, ROLE_REPLICA
 
 
@@ -46,6 +48,14 @@ def plan_add_replica(
     databases: list[str] | None = None,
 ) -> AddReplicaPlan:
     """Check everything that can be checked before cloning a node."""
+    try:
+        name = v.node_name(name)
+        host = v.host(host)
+        port = v.port(port)
+        for db in databases or []:
+            v.pg_ident(db, "database")
+    except v.ValidationError as exc:
+        raise ReplicaError(str(exc)) from None
     if cluster.has_node(name):
         raise ReplicaError(f"a node named {name!r} already exists in the config")
     for n in cluster.nodes:
@@ -98,13 +108,14 @@ def plan_add_replica(
         )
 
     plan.steps = [
+        f"create the replication slot {v.slot_name(name)} on the primary",
         f"take a base backup of {', '.join(dbs) or 'postgres'} from "
         f"{primary.name} ({primary.address})",
         f"install the data directory on {host}:{port} from that backup",
-        f"write standby.signal and primary_conninfo "
-        f"(host={primary.host} port={primary.port})",
-        f"start PostgreSQL on {host}",
-        f"create the replication slot for {name} on the primary",
+        f"write standby.signal, primary_conninfo "
+        f"(host={primary.host} port={primary.port}) and primary_slot_name "
+        f"({v.slot_name(name)}) with pg_basebackup -R",
+        f"start PostgreSQL on {host} as the postgres user",
         f"wait for the new replica to start streaming",
         f"add {name!r} to the topology with allowed_roles: [replica]",
     ]
@@ -128,17 +139,19 @@ def execute_add_replica(
     if dry_run:
         return {"status": "dry-run", "plan": plan.render()}
 
+    # The plan validated these; take its normalised values.
+    name, host, port = plan.name, plan.host, plan.port
     primary = cluster.primary_node
-    dbs = databases if databases is not None else (primary.databases or [])
 
     # 1. base backup -----------------------------------------------------
     # The replication slot is created first. pg_basebackup's -S option
     # expects the slot to exist, and creating it here keeps the
-    # behaviour the same on every PostgreSQL version.
-    slot = f"{name}_slot"
+    # behaviour the same on every PostgreSQL version. The slot name is
+    # [a-z0-9_] by construction, so it is safe inside the literal.
+    slot = v.slot_name(name)
     try:
         t.execute(
-            primary.dsn(),
+            primary.admin_dsn(),
             "SELECT pg_create_physical_replication_slot("
             f"'{slot}') WHERE NOT EXISTS (SELECT 1 FROM "
             f"pg_replication_slots WHERE slot_name = '{slot}')",
@@ -150,42 +163,41 @@ def execute_add_replica(
         ) from exc
 
     remote_dir = f"/var/lib/postgresql/ha-control/{name}"
+    q = shlex.quote
+    # pg_basebackup -R writes standby.signal and a primary_conninfo
+    # built from the connection it used - including application_name,
+    # which is how pg_stat_replication names the replica - and, with
+    # -S, primary_slot_name. Nothing is hand-written into
+    # postgresql.auto.conf, so it cannot end up malformed.
+    conninfo = (f"host={primary.host} port={primary.port} "
+                f"user={primary.superuser} application_name={name}")
+    # PostgreSQL refuses to run as root, and the data directory must be
+    # owned by postgres from the start, so everything runs as postgres.
+    # On Debian the server binaries are not on PATH.
+    pgbin = ('PGBIN=$(ls -d /usr/lib/postgresql/*/bin /usr/pgsql-*/bin '
+             '2>/dev/null | sort -V | tail -n1); '
+             'PGBIN=${PGBIN:-$(dirname "$(command -v pg_ctl)")}; ')
     try:
         t.ssh_exec(
             host,
-            f"mkdir -p {remote_dir} && "
-            f"pg_basebackup -h {primary.host} -p {primary.port} "
-            f"-U {primary.superuser} -D {remote_dir} -Fp -Xs -P -R "
-            f"-S {slot}",
+            f"install -d -o postgres -g postgres -m 0700 {q(remote_dir)} && "
+            "runuser -u postgres -- pg_basebackup "
+            f"-d {q(conninfo)} -D {q(remote_dir)} -Fp -Xs -P -R "
+            f"-S {q(slot)}",
             user="root", key=cluster.ssh_key_override, timeout=3600,
         )
     except Exception:
         # The slot keeps the primary's WAL for a replica that does not
         # exist. Drop it, or a failed clone fills the primary's disk.
-        try:
-            t.execute(
-                primary.dsn(),
-                "SELECT pg_drop_replication_slot("
-                f"'{slot}') WHERE EXISTS (SELECT 1 FROM "
-                f"pg_replication_slots WHERE slot_name = '{slot}')",
-            )
-        except t.SQLError:
-            pass
+        _drop_slot(primary, slot)
         raise
 
     # 2. start it --------------------------------------------------------
-    # primary_slot_name is what makes the standby keep using the slot
-    # after the base backup has finished. Without it the slot is left
-    # behind and the primary keeps WAL for it forever.
     t.ssh_exec(
         host,
-        f"chown -R postgres:postgres {remote_dir} && "
-        f"printf 'host={primary.host} port={primary.port} "
-        f"user={primary.superuser} application_name={name}\\n"
-        f"primary_slot_name={slot}\\n' "
-        f"> {remote_dir}/postgresql.auto.conf && "
-        f"touch {remote_dir}/standby.signal && "
-        f"pg_ctl -D {remote_dir} -o '-p {port}' -w start",
+        pgbin +
+        f"runuser -u postgres -- \"$PGBIN/pg_ctl\" -D {q(remote_dir)} "
+        f"-o {q(f'-p {port}')} -l {q(remote_dir + '/startup.log')} -w start",
         user="root", key=cluster.ssh_key_override, timeout=300,
     )
 
@@ -219,12 +231,30 @@ def execute_add_replica(
     }
 
 
+def _drop_slot(primary: Node, slot: str, check: bool = False) -> None:
+    """Drop a physical slot if it exists. `slot` comes from slot_name()."""
+    try:
+        t.execute(
+            primary.admin_dsn(),
+            f"SELECT pg_drop_replication_slot('{slot}') "
+            f"WHERE EXISTS (SELECT 1 FROM pg_replication_slots "
+            f"WHERE slot_name = '{slot}')",
+        )
+    except t.SQLError:
+        if check:
+            raise
+
+
 def remove_replica(cluster: Cluster, name: str, dry_run: bool = True) -> dict:
     """Remove a replica from the cluster.
 
     The node's data is left alone - this only stops managing it and
     drops its replication slot, so it can be re-added later.
     """
+    try:
+        name = v.node_name(name)
+    except v.ValidationError as exc:
+        raise ReplicaError(str(exc)) from None
     if not cluster.has_node(name):
         raise ReplicaError(f"no node named {name!r} in the configuration")
     if name == cluster.primary:
@@ -243,12 +273,7 @@ def remove_replica(cluster: Cluster, name: str, dry_run: bool = True) -> dict:
 
     # Drop the slot if it exists.
     try:
-        t.execute(
-            primary.admin_dsn(),
-            f"SELECT pg_drop_replication_slot('{name}_slot') "
-            f"WHERE EXISTS (SELECT 1 FROM pg_replication_slots "
-            f"WHERE slot_name = '{name}_slot')",
-        )
+        _drop_slot(primary, v.slot_name(name), check=True)
     except t.SQLError as exc:
         return {
             "status": "partial",
@@ -264,17 +289,22 @@ def remove_replica(cluster: Cluster, name: str, dry_run: bool = True) -> dict:
 
 
 def add_database(cluster: Cluster, database: str, dry_run: bool = True) -> dict:
-    """Add a database to the replication set.
+    """Check that a database is replicated to every replica.
 
-    The database must exist on the primary first; this creates it on
-    every replica that does not have it yet.
+    Streaming replication is physical: a replica is a byte copy of the
+    whole primary, so every database on the primary is on every replica
+    once the WAL that created it has been replayed. There is nothing to
+    create - a replica is read-only, and `CREATE DATABASE` on one fails.
+    This therefore only checks, on the primary and then on each replica,
+    and reports which replicas have not replayed it yet.
     """
+    try:
+        database = v.pg_ident(database, "database")
+    except v.ValidationError as exc:
+        raise ReplicaError(str(exc)) from None
     primary = cluster.primary_node
-    exists = t.try_query(
-        primary.dsn(),
-        "SELECT 1 FROM pg_database WHERE datname = "
-        f"'{database}'",
-    )
+    probe = f"SELECT 1 FROM pg_database WHERE datname = '{database}'"
+    exists = t.try_query(primary.dsn(), probe)
     if exists is None or not exists.rows:
         raise ReplicaError(
             f"database {database!r} does not exist on the primary "
@@ -285,34 +315,15 @@ def add_database(cluster: Cluster, database: str, dry_run: bool = True) -> dict:
     for n in cluster.nodes:
         if n.name == primary.name:
             continue
-        r = t.try_query(
-            n.dsn(),
-            "SELECT 1 FROM pg_database WHERE datname = "
-            f"'{database}'",
-        )
-        if r is not None and r.rows:
-            steps.append(f"{n.name} already has {database}")
+        r = t.try_query(n.dsn(), probe)
+        if r is None:
+            steps.append(f"{n.name} could not be reached to check")
+        elif r.rows:
+            steps.append(f"{n.name} has {database}")
         else:
-            steps.append(f"create {database} on {n.name}")
-
+            steps.append(f"{n.name} has not replayed {database} yet - "
+                         "check its replication lag")
+    report = "\n".join(f"  {s}" for s in steps)
     if dry_run:
-        return {"status": "dry-run", "plan": "\n".join(f"  {s}" for s in steps)}
-
-    done = []
-    for n in cluster.nodes:
-        if n.name == primary.name:
-            continue
-        r = t.try_query(
-            n.dsn(),
-            "SELECT 1 FROM pg_database WHERE datname = "
-            f"'{database}'",
-        )
-        if r is not None and r.rows:
-            done.append(f"{n.name} already had {database}")
-            continue
-        try:
-            t.execute(n.admin_dsn(), f'CREATE DATABASE "{database}"')
-            done.append(f"created {database} on {n.name}")
-        except t.SQLError as exc:
-            done.append(f"FAILED to create {database} on {n.name}: {exc}")
-    return {"status": "ok", "steps": done}
+        return {"status": "dry-run", "plan": report}
+    return {"status": "ok", "steps": steps}

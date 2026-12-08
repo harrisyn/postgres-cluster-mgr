@@ -176,6 +176,21 @@ def _host_key_options() -> list[str]:
     return ["-o", f"UserKnownHostsFile={path}"]
 
 
+def _destination(user: str, host: str) -> str:
+    """`user@host`, refused when either part could be misread.
+
+    The config is validated where it is loaded, so this only fires
+    when a caller hands in something that never went through it.
+    """
+    from . import validate as v
+    try:
+        v.unix_user(user)
+        h = v.host(host)
+    except v.ValidationError as exc:
+        raise SSHError(f"refusing to connect: {exc}") from None
+    return f"{user}@{h}"
+
+
 def ssh_exec(
     host: str,
     command: str,
@@ -226,9 +241,11 @@ def ssh_exec(
     cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
+    # `--` ends ssh's options: whatever the destination holds, it can
+    # never be read as one (`-oProxyCommand=...` runs a local command).
     # One argument, so the remote shell sees exactly this. It must not
     # be quoted - the remote shell would then treat it as a single word.
-    cmd += [f"{user}@{host}", command]
+    cmd += ["--", _destination(user, host), command]
 
     env = None
     if password:
@@ -273,7 +290,11 @@ def scp_to(local: str, remote: str, host: str, user: str = "root",
     cmd += _host_key_options()
     if key:
         cmd += ["-i", key]
-    cmd += [local, f"{user}@{host}:{remote}"]
+    dest = _destination(user, host)
+    if ":" in host:  # scp needs an IPv6 address in brackets
+        u, h = dest.split("@", 1)
+        dest = f"{u}@[{h}]"
+    cmd += ["--", local, f"{dest}:{remote}"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise SSHError(f"scp to {host} failed: {proc.stderr.strip()[:300]}")

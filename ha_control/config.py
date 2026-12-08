@@ -18,6 +18,8 @@ from typing import Any
 
 import yaml
 
+from . import validate as v
+
 DEFAULT_CONFIG_PATH = Path(
     os.environ.get("HA_CONTROL_CONFIG", "/etc/ha-control/cluster.yaml")
 )
@@ -162,6 +164,7 @@ class Cluster:
             raise ConfigError(f"node {primary.name!r} has an empty allowed_roles")
 
         for n in self.nodes:
+            _check_node_fields(n)
             if not n.allowed_roles:
                 raise ConfigError(f"node {n.name!r} has an empty allowed_roles")
             bad = set(n.allowed_roles) - {ROLE_PRIMARY, ROLE_REPLICA}
@@ -178,9 +181,45 @@ class Cluster:
         if self.pooler is not None and self.pooler.enabled:
             if not self.pooler.host:
                 raise ConfigError("the pooler is enabled but has no host")
+            try:
+                v.host(self.pooler.host)
+                v.port(self.pooler.port)
+                v.pg_ident(self.pooler.admin_user, "pooler admin user")
+                v.pg_ident(self.pooler.admin_db, "pooler admin database")
+            except v.ValidationError as exc:
+                raise ConfigError(f"pooler {self.pooler.name!r}: {exc}") from None
 
         if self.max_lag_bytes <= 0:
             raise ConfigError("max_lag_bytes must be positive")
+
+
+def _check_node_fields(n: "Node") -> None:
+    """Every field that reaches a shell, a DSN or SQL, checked.
+
+    These values are interpolated into remote commands run as root and
+    into libpq DSNs, so a value outside the allow-list is refused here
+    rather than escaped later. See `ha_control/validate.py`.
+    """
+    try:
+        v.node_name(n.name)
+        v.host(n.host)
+        if n.public_host:
+            v.host(n.public_host)
+        v.port(n.port)
+        v.unix_user(n.ssh_user)
+        if n.ssh_key:
+            v.safe_path(n.ssh_key, "ssh_key")
+        v.pg_ident(n.superuser, "superuser")
+        if n.admin_user:
+            v.pg_ident(n.admin_user, "admin_user")
+        if n.service:
+            v.service(n.service)
+        v.service(n.process_name)
+        for db in n.databases:
+            v.pg_ident(db, "database")
+    except v.ValidationError as exc:
+        raise ConfigError(f"node {n.name!r}: {exc}") from None
+
 
 
 def _env_int(name: str, default: int) -> int:

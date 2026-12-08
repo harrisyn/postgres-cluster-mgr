@@ -271,6 +271,23 @@ def test_an_unknown_role_is_refused(client, seeded_store):
     assert "unknown roles" in body["error"]
 
 
+@pytest.mark.parametrize("field,value", [
+    ("host", "-oProxyCommand=touch /tmp/pwned"),
+    ("host", "10.1.0.5 sslmode=disable"),
+    ("ssh_user", "-oProxyCommand=id"),
+    ("superuser", "x sslmode=disable"),
+    ("service", "svc; reboot"),
+    ("ssh_key", "/root/.ssh/id rsa"),
+])
+def test_an_unsafe_field_is_refused(client, seeded_store, field, value):
+    client.login()
+    body = {"name": "standby-2", "host": "10.1.0.5", field: value}
+    status, out = client.post("/api/nodes", body)
+    assert status == 400, out
+    _, nodes = client.get("/api/nodes")
+    assert "standby-2" not in json.dumps(nodes)
+
+
 def test_a_node_can_be_moved_to_another_address(client, seeded_store):
     """The case the operator asked about: the IP changed."""
     client.login()
