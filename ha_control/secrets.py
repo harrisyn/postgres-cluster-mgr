@@ -78,3 +78,54 @@ def has_entry(host: str, port: int, user: str,
         return False
     prefix = f"{host}:{port}:*:{user}:"
     return any(ln.startswith(prefix) for ln in p.read_text().splitlines())
+
+
+def _unescape(field: str) -> str:
+    out, i = [], 0
+    while i < len(field):
+        if field[i] == "\\" and i + 1 < len(field):
+            out.append(field[i + 1])
+            i += 2
+        else:
+            out.append(field[i])
+            i += 1
+    return "".join(out)
+
+
+def _split(line: str) -> list[str]:
+    """Split a .pgpass line on the ':' that are not escaped."""
+    parts, cur, i = [], [], 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur.append(line[i:i + 2])
+            i += 2
+            continue
+        if ch == ":" and len(parts) < 4:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def read_entry(host: str, port: int, user: str,
+               path: Path | None = None) -> str | None:
+    """The password stored for host:port:user, or None.
+
+    Only the exact entry ha-control wrote is matched (no wildcards), so
+    a broad line cannot hand one role's password to another.
+    """
+    p = path or passfile_path()
+    if not p.exists():
+        return None
+    for ln in p.read_text().splitlines():
+        f = _split(ln)
+        if len(f) != 5:
+            continue
+        h, pt, _db, u, pw = (_unescape(x) for x in f)
+        if h == host and pt == str(port) and u == user:
+            return pw
+    return None

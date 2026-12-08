@@ -15,8 +15,8 @@ What it does, following the PGDG and autobase playbooks:
    before apt is allowed to trust it.
 3. **packages** - `postgresql-<version>`. On a primary the main cluster
    is created with data checksums (so `pg_rewind` works after a
-   switch); on a replica no cluster is created, because add-replica
-   clones one from the primary.
+   switch); on a replica the cluster is cloned from the primary instead
+   (see below).
 4. **TLS** - the node's certificate and key from the cluster CA,
    written over SSH stdin (never a command line) into a directory only
    postgres can read.
@@ -33,6 +33,15 @@ What it does, following the PGDG and autobase playbooks:
    written to the control plane's pgpass file (0600).
 9. **verify** - connect with the cluster's TLS policy and check TLS,
    checksums, `wal_log_hints` and the version.
+
+A **replica** gets the same packages, certificate, configuration and
+pg_hba.conf, but its data comes from a base backup of the primary: the
+primary's pg_hba.conf is refreshed to accept it, a replication slot is
+created, `pg_basebackup -R` clones over verify-full TLS as the
+replicator (its password in a 0600 passfile on the replica, so it is
+never in `primary_conninfo`), and the node is started and checked to be
+streaming. An existing cluster on the replica that is not already a
+replica is never overwritten.
 
 Every step checks before it changes, so a provision can be re-run.
 Nothing runs without `--yes`.
@@ -153,6 +162,8 @@ class Step:
     timeout: int = 300
     changes: bool = True
     local: object | None = None  # a callable run on the control plane
+    on_fail: object | None = None  # undo what a failed step left behind
+    target: object | None = None  # run the script on this Node instead
 
     def view(self) -> dict:
         return {"name": self.name, "description": self.description,
@@ -423,11 +434,195 @@ def plan(cluster: Cluster, node_name: str, version: int,
                             changes=False,
                             local=lambda: _verify(node, version)))
     else:
-        p.steps.append(Step("configuration",
-                            "deferred: add-replica writes the replica's "
-                            "configuration when it clones the primary",
-                            changes=False))
+        _replica_steps(p, cluster, node, version, hba)
     return p
+
+
+# ---------------------------------------------------------------------------
+# A replica: cloned from the primary, in the Debian layout
+# ---------------------------------------------------------------------------
+
+REPL_PASSFILE = "/var/lib/postgresql/.ha-control-replication.pgpass"
+
+
+def replication_conninfo(primary: Node, name: str) -> str:
+    """How a replica connects to the primary.
+
+    The replicator role over verify-full TLS against the cluster CA,
+    with the password in a passfile on the replica - so neither
+    `primary_conninfo` nor a command line ever holds it.
+    """
+    return (f"host={primary.host} port={primary.port} "
+            f"user={ROLE_NAMES['replicator']} sslmode=verify-full "
+            f"sslrootcert={TLS_DIR}/ca.crt passfile={REPL_PASSFILE} "
+            f"application_name={v.node_name(name)}")
+
+
+def _clone_script(version: int, port: int, slot: str, conninfo: str,
+                  cluster_name: str = "main") -> str:
+    """Create the cluster skeleton and fill it with a base backup.
+
+    It never overwrites data it did not create: an existing cluster
+    that is not a replica is refused. A clone that failed half way
+    leaves a marker, so the next run knows the directory is its own.
+    """
+    q = shlex.quote
+    etc = f"/etc/postgresql/{version}/{cluster_name}"
+    data = f"/var/lib/postgresql/{version}/{cluster_name}"
+    marker = f"{etc}/.ha-control-cloning"
+    return _script(
+        "umask 077",
+        "IFS= read -r passfile",
+        f'printf %s "$passfile" | base64 -d > {REPL_PASSFILE}.tmp',
+        f"chown postgres:postgres {REPL_PASSFILE}.tmp",
+        f"chmod 0600 {REPL_PASSFILE}.tmp",
+        f"mv -f {REPL_PASSFILE}.tmp {REPL_PASSFILE}",
+        f"if [ -d {etc} ] && [ ! -f {marker} ]; then",
+        f"  if [ -f {data}/standby.signal ]; then",
+        "    echo 'already a replica; nothing to clone'; exit 0",
+        "  fi",
+        f"  if [ -f {data}/PG_VERSION ]; then",
+        f"    echo 'refusing: {version}/{cluster_name} already holds a cluster that "
+        "is not a replica, and ha-control does not overwrite data. Check it is "
+        f"not needed, then pg_dropcluster --stop {version} {cluster_name}' >&2",
+        "    exit 6",
+        "  fi",
+        "fi",
+        f"if [ ! -d {etc} ]; then",
+        f"  pg_createcluster -p {int(port)} {version} {cluster_name} >/dev/null",
+        "fi",
+        f"touch {marker}",
+        f"pg_ctlcluster {version} {cluster_name} stop 2>/dev/null || true",
+        f"find {data} -mindepth 1 -delete",
+        f"runuser -u postgres -- pg_basebackup -d {q(conninfo)} -D {data} "
+        f"-Fp -Xs -R -S {q(slot)} --checkpoint=fast",
+        f"rm -f {marker}",
+        "echo cloned",
+    )
+
+
+def _repl_passfile(cluster: Cluster) -> str:
+    pw = pgpass.read_entry(cluster.primary_node.host, cluster.primary_node.port,
+                           ROLE_NAMES["replicator"])
+    if not pw:
+        raise ProvisionError(
+            "the replicator's password is not in the pgpass file - provision "
+            "the primary first (it creates the role and saves the password)")
+    lines = [f"{pgpass._escape(n.host)}:{n.port}:*:{ROLE_NAMES['replicator']}:"
+             f"{pgpass._escape(pw)}" for n in cluster.nodes]
+    return "\n".join(lines) + "\n"
+
+
+def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
+                   hba: str) -> None:
+    primary = cluster.primary_node
+    slot = v.slot_name(node.name)
+    conninfo = replication_conninfo(primary, node.name)
+    if primary.name == node.name:
+        raise ProvisionError(f"{node.name} is the primary; it cannot be a replica")
+    if not pgpass.read_entry(primary.host, primary.port, ROLE_NAMES["replicator"]):
+        p.warnings.append(
+            "the replicator's password is not in the pgpass file yet; "
+            "provision the primary before this replica")
+
+    def make_slot() -> str:
+        t.execute(primary.admin_dsn(),
+                  f"SELECT pg_create_physical_replication_slot('{slot}') "
+                  "WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots "
+                  f"WHERE slot_name = '{slot}')")
+        return f"slot {slot} is on {primary.name}"
+
+    def clone() -> tuple[str, str]:
+        body = _repl_passfile(cluster)
+        return (_clone_script(version, node.port, slot, conninfo),
+                base64.b64encode(body.encode()).decode() + "\n")
+
+    def drop_slot() -> None:
+        try:
+            t.execute(primary.admin_dsn(),
+                      f"SELECT pg_drop_replication_slot('{slot}') WHERE EXISTS "
+                      "(SELECT 1 FROM pg_replication_slots WHERE slot_name = "
+                      f"'{slot}' AND NOT active)")
+        except t.SQLError:
+            pass
+
+    p.steps.append(Step(
+        "primary access",
+        f"install the same hostssl-only pg_hba.conf on {primary.name}, so it "
+        f"accepts replication from {node.host}, and reload (old file backed up)",
+        *_hba_reload_script(version, hba), target=primary))
+    p.steps.append(Step("slot", f"create the replication slot {slot} on "
+                                f"{primary.name}", local=make_slot))
+    p.steps.append(Step(
+        "clone",
+        f"create {version}/main and fill it with a base backup of "
+        f"{primary.name} over verify-full TLS as {ROLE_NAMES['replicator']} "
+        "(password in a 0600 passfile, not in primary_conninfo)",
+        local=clone, timeout=6 * 3600, on_fail=drop_slot))
+    p.steps.append(Step("configuration",
+                        "write the same conf.d drop-in and pg_hba.conf as the "
+                        "primary, with this node's address and port",
+                        *_conf_script(version, render_conf(node, version), hba)))
+    p.steps.append(Step("restart", f"start postgresql@{version}-main as a standby",
+                        _restart_script(version), timeout=180))
+    p.steps.append(Step("verify", f"wait for {node.name} to stream from "
+                                  f"{primary.name}, then check it over TLS",
+                        changes=False,
+                        local=lambda: _verify_replica(primary, node, version)))
+
+
+def _hba_reload_script(version: int, hba: str) -> tuple[str, str]:
+    etc = f"/etc/postgresql/{version}/main"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    script = _script(
+        f"test -d {etc} || {{ echo 'no cluster at {etc}' >&2; exit 5; }}",
+        f"cp -p {etc}/pg_hba.conf {etc}/pg_hba.conf.{stamp}.bak",
+        "IFS= read -r hba",
+        f'printf %s "$hba" | base64 -d > {etc}/pg_hba.conf.tmp',
+        f"chown postgres:postgres {etc}/pg_hba.conf.tmp",
+        f"chmod 0640 {etc}/pg_hba.conf.tmp",
+        f"mv -f {etc}/pg_hba.conf.tmp {etc}/pg_hba.conf",
+        f'port=$(pg_conftool -s {version} main show port)',
+        'runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p "$port" '
+        "-d postgres -c 'SELECT pg_reload_conf()'",
+    )
+    return script, base64.b64encode(hba.encode()).decode() + "\n"
+
+
+def _verify_replica(primary: Node, node: Node, version: int,
+                    wait: int = 180) -> str:
+    import time
+    deadline = time.time() + wait
+    while True:
+        r = t.try_query(primary.dsn(),
+                        "SELECT state FROM pg_stat_replication WHERE "
+                        f"application_name = '{v.node_name(node.name)}'")
+        if r is not None and r.rows and r.rows[0][0] == "streaming":
+            break
+        if time.time() > deadline:
+            raise ProvisionError(
+                f"{node.name} is not streaming from {primary.name} after "
+                f"{wait}s; read /var/log/postgresql/postgresql-{version}-main.log "
+                f"on {node.host}")
+        time.sleep(3)
+    probe = Node(name=node.name, host=node.host, port=node.port,
+                 superuser=ROLE_NAMES["monitor"],
+                 sslmode=node.sslmode, sslrootcert=node.sslrootcert)
+    row = t.query(probe.dsn(), (
+        "SELECT pg_is_in_recovery() AS rec, "
+        "current_setting('server_version_num')::int / 10000 AS major, "
+        "(SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()) AS ssl"
+    )).dicts()[0]
+    problems = []
+    if row["rec"] != "t":
+        problems.append("it is not in recovery")
+    if int(row["major"]) != version:
+        problems.append(f"version {row['major']}, expected {version}")
+    if row["ssl"] != "t":
+        problems.append("the connection is not TLS")
+    if problems:
+        raise ProvisionError("verification failed: " + "; ".join(problems))
+    return f"streaming from {primary.name}, PostgreSQL {version}, TLS"
 
 
 def _tls_bundle(ca: pki.CA, node: Node) -> tuple[str, str]:
@@ -510,13 +705,17 @@ def execute(cluster: Cluster, p: Plan, log=print) -> dict:
                 elif isinstance(out, str):
                     log(f"    {out}")
             if script:
-                res = t.ssh_exec(node.host, script, user=node.ssh_user, key=key,
+                on = step.target or node
+                res = t.ssh_exec(on.host, script, user=on.ssh_user,
+                                 key=key if on is node else t._key_for(on),
                                  timeout=step.timeout, input=stdin)
                 for line in res.out.splitlines()[-5:]:
                     log(f"    {line}")
             if after:
                 after()
         except Exception as exc:  # noqa: BLE001
+            if step.on_fail is not None:
+                step.on_fail()
             raise ProvisionError(
                 f"stopped at step {i} ({step.name}): {exc}. Steps "
                 f"{', '.join(done) or 'none'} completed; it is safe to fix "

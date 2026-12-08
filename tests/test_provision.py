@@ -86,13 +86,80 @@ def test_a_primary_gets_every_step(env):
     assert p.role == "primary"
 
 
-def test_a_replica_is_installed_without_a_cluster(env):
+def test_a_replica_is_cloned_not_initialised(env):
     p = pv.plan(_cluster(), "db-2", 17, ["10.0.0.10/32"])
     assert p.role == "replica"
     names = [s.name for s in p.steps]
-    assert "roles" not in names and "restart" not in names
+    assert names == ["preflight", "repository", "packages", "tls",
+                     "primary access", "slot", "clone", "configuration",
+                     "restart", "verify"]
+    assert "roles" not in names
     pkgs = next(s for s in p.steps if s.name == "packages")
     assert "create_main_cluster = false" in pkgs.script
+    # The pg_hba refresh runs on the primary, not on the new node.
+    access = next(s for s in p.steps if s.name == "primary access")
+    assert access.target.name == "db-1"
+    assert "pg_reload_conf" in access.script
+    # Without the replicator password saved, the operator is warned.
+    assert any("provision the primary" in w for w in p.warnings)
+
+
+def test_the_replication_conninfo_never_holds_a_password():
+    primary = _cluster().primary_node
+    ci = pv.replication_conninfo(primary, "db-2")
+    assert "password" not in ci
+    assert "sslmode=verify-full" in ci and "user=replicator" in ci
+    assert f"passfile={pv.REPL_PASSFILE}" in ci
+    assert "application_name=db-2" in ci
+
+
+def test_the_clone_refuses_to_overwrite_a_cluster_it_did_not_make():
+    s = pv._clone_script(17, 5432, "db_2_slot", "host=x")
+    assert "refusing" in s and "exit 6" in s
+    assert "standby.signal" in s  # re-running on a replica is a no-op
+    assert s.index("pg_createcluster") < s.index("pg_basebackup")
+    assert "password" not in s.split("IFS= read -r passfile")[0]
+
+
+def test_the_clone_needs_the_replicator_password(env):
+    p = pv.plan(_cluster(), "db-2", 17, ["10.0.0.10/32"])
+    clone = next(s for s in p.steps if s.name == "clone")
+    with pytest.raises(pv.ProvisionError, match="provision the primary"):
+        clone.local()
+
+
+def test_the_replica_passfile_covers_every_node(env):
+    from ha_control import secrets as pgpass
+    c = _cluster()
+    pgpass.write_entry("10.0.0.1", 5432, "replicator", "p:w\\x")
+    body = pv._repl_passfile(c)
+    lines = body.splitlines()
+    assert lines == ["10.0.0.1:5432:*:replicator:p\\:w\\\\x",
+                     "10.0.0.2:5432:*:replicator:p\\:w\\\\x"]
+
+
+def test_a_failed_clone_drops_the_slot(env, monkeypatch):
+    from ha_control import secrets as pgpass
+    c = _cluster()
+    pgpass.write_entry("10.0.0.1", 5432, "replicator", "pw")
+    p = pv.plan(c, "db-2", 17, ["10.0.0.10/32"])
+    p.steps = [s for s in p.steps if s.name in ("slot", "clone")]
+    sql = []
+    monkeypatch.setattr(t, "execute", lambda dsn, q: sql.append(q))
+    monkeypatch.setattr(t, "_key_for", lambda n: None)
+
+    def boom(*a, **k):
+        raise t.SSHError("pg_basebackup failed")
+    monkeypatch.setattr(t, "ssh_exec", boom)
+    with pytest.raises(pv.ProvisionError, match="step 2 \\(clone\\)"):
+        pv.execute(c, p, log=lambda m: None)
+    assert "pg_create_physical_replication_slot" in sql[0]
+    assert "pg_drop_replication_slot" in sql[-1]
+
+
+def test_the_primary_cannot_be_provisioned_as_a_replica(env):
+    with pytest.raises(pv.ProvisionError, match="is the primary"):
+        pv.plan(_cluster(), "db-1", 17, ["10.0.0.10/32"], role="replica")
 
 
 @pytest.mark.parametrize("version", [12, 13, 14, 20, "x"])
