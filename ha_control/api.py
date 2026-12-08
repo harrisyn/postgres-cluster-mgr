@@ -19,6 +19,7 @@ control plane even if it can make the browser send the cookie.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import os
@@ -34,6 +35,7 @@ from pathlib import Path
 from . import auth as auth_mod
 from . import bootstrap as bootstrap_mod
 from . import config as cfg
+from . import monitor as monitor_mod
 from . import onboarding
 from . import ops
 from . import pki as pki_mod
@@ -590,6 +592,7 @@ class Server(ThreadingHTTPServer):
         self.auth = auth or auth_mod.Authenticator()
         self.jobs = JobRegistry()
         self.activity = ActivityLog()
+        self.monitor: monitor_mod.Monitor | None = None
         self.read_only = os.environ.get(
             "HA_CONTROL_UI_READ_ONLY", ""
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -893,6 +896,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/setup":
             self._api_setup()
             return
+        if path == "/api/monitor":
+            self._api_monitor(query)
+            return
+        if path == "/metrics":
+            self._metrics()
+            return
         if path.startswith("/api/jobs/"):
             self._api_job(path[len("/api/jobs/"):])
             return
@@ -924,6 +933,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/nodes":
                 self._api_node_add()
+                return
+            if path == "/api/monitor/test":
+                self._api_monitor_test()
                 return
             if path == "/api/setup/detect":
                 self._api_setup_detect()
@@ -1581,6 +1593,68 @@ class Handler(BaseHTTPRequestHandler):
         job = self.server.jobs.submit("setup", cluster.primary, run)
         self._json(202, job.view())
 
+    # -- monitoring ------------------------------------------------------
+
+    def _api_monitor(self, query: str) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        mon = self.server.monitor
+        if mon is None:
+            self._json(200, {"enabled": False, "firing": [], "events": [],
+                             "lag_series": {}, "webhook": False})
+            return
+        window = 3600
+        for part in query.split("&"):
+            if part.startswith("window="):
+                try:
+                    window = min(max(int(part[7:]), 300), 7 * 24 * 3600)
+                except ValueError:
+                    pass
+        self._json(200, mon.view(window=window))
+
+    def _metrics(self) -> None:
+        """Prometheus exposition, behind its own bearer token.
+
+        Scrapers cannot do the console's cookie and CSRF dance, so the
+        endpoint has a separate, read-only credential. Without one
+        configured it does not exist.
+        """
+        token = os.environ.get("HA_CONTROL_METRICS_TOKEN", "").strip()
+        if not token or self.server.monitor is None:
+            self._error(404, "not found")
+            return
+        got = self.headers.get("Authorization", "")
+        want = f"Bearer {token}"
+        if not hmac.compare_digest(got.encode(), want.encode()):
+            self._send(401, b"unauthorized\n", "text/plain",
+                       {"WWW-Authenticate": 'Bearer realm="metrics"'})
+            return
+        body = monitor_mod.metrics_text(self.server.monitor).encode()
+        self._send(200, body, "text/plain; version=0.0.4")
+
+    def _api_monitor_test(self) -> None:
+        sess = self._require_session_and_csrf()
+        mon = self.server.monitor
+        if mon is None or mon.notifier is None:
+            self._error(409, "no alert webhook is configured (set "
+                             "HA_CONTROL_ALERT_WEBHOOK)", code="not_configured")
+            return
+        ok = mon.notifier.send({
+            "source": "ha-control", "event": "test", "at": ops.now_iso(),
+            "alert": {"id": "test", "severity": "warning",
+                      "title": "Test notification",
+                      "detail": f"sent from the console by "
+                                f"{sess.username or 'operator'}"}}, attempts=1)
+        self.server.activity.add(sess.username or "operator",
+                                 "alert webhook test", "ok" if ok else "failed")
+        if not ok:
+            self._error(502, "the webhook did not accept the test notification")
+            return
+        self._json(200, {"sent": True})
+
     def _editable_store(self):
         """The node store, or an error when the topology cannot be edited.
 
@@ -1818,6 +1892,19 @@ def serve() -> None:
         print(f"ha-control: the node store could not be seeded: "
               f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
+    interval = float(os.environ.get("HA_CONTROL_MONITOR_INTERVAL", "30") or 0)
+    if interval > 0:
+        try:
+            notifier = monitor_mod.Webhook.from_env()
+        except ValueError as exc:
+            print(f"ha-control: alert webhook disabled: {exc}", flush=True)
+            notifier = None
+        srv.monitor = monitor_mod.Monitor(
+            cfg.load, interval=interval, notifier=notifier,
+            activity=srv.activity.add)
+        srv.monitor.start()
+        print(f"ha-control: monitoring every {interval:g}s"
+              + (", alerts to the webhook" if notifier else ""), flush=True)
     print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 

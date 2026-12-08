@@ -452,3 +452,92 @@ def test_setup_run_is_refused_in_read_only_mode(read_only_client, setup_env):
         "mode": "new", "version": 18, "control_cidrs": "10.1.0.10/32",
         "confirm": "primary-1"})
     assert status == 403 and body["code"] == "read_only"
+
+
+# ---------------------------------------------------------------------------
+# Monitoring
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def monitored(monkeypatch):
+    """A server with a monitor that has taken one sample."""
+    import threading as _th
+
+    from ha_control import auth as auth_mod
+    from ha_control import config as cfg
+    from ha_control import monitor as mon_mod
+    from ha_control.api import Handler, Server
+    from tests.conftest import Client
+
+    monkeypatch.setenv("HA_CONTROL_UI_USERNAME", "admin")
+    monkeypatch.setenv("HA_CONTROL_UI_PASSWORD", "correct horse battery")
+    monkeypatch.setenv("HA_CONTROL_UI_SESSION_SECRET", "test-secret")
+    monkeypatch.setenv("HA_CONTROL_ALERT_FOR", "1")
+    c = cfg.Cluster(primary="db-1", nodes=[
+        cfg.Node(name="db-1", host="10.0.0.1", port=5432),
+        cfg.Node(name="db-2", host="10.0.0.2", port=5432,
+                 allowed_roles=["replica"])])
+    s = mon_mod.Sample(at=1000.0, primary="db-1", expected=["db-2"])
+    s.nodes = {"db-1": {"reachable": True, "writable": True},
+               "db-2": {"reachable": False}}
+    httpd = Server(("127.0.0.1", 0), Handler,
+                   auth_mod.Authenticator(auth_mod.load_config()))
+    httpd.monitor = mon_mod.Monitor(lambda: c, sampler=lambda cl, with_disk: s)
+    httpd.monitor.tick()
+    _th.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield Client(f"http://127.0.0.1:{httpd.server_address[1]}"), httpd
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_monitor_needs_a_session(client):
+    assert client.get("/api/monitor")[0] == 401
+    assert client.post("/api/monitor/test", {})[0] == 401
+
+
+def test_monitor_is_reported_disabled_without_the_sampler(client):
+    client.login()
+    status, body = client.get("/api/monitor")
+    assert status == 200 and body["enabled"] is False
+
+
+def test_monitor_reports_firing_alerts(monitored):
+    client, _ = monitored
+    client.login()
+    status, body = client.get("/api/monitor?window=7200")
+    assert status == 200 and body["enabled"]
+    assert body["firing"][0]["alert"]["id"] == "node-down:db-2"
+
+
+def test_metrics_do_not_exist_without_a_token(monitored, monkeypatch):
+    client, _ = monitored
+    monkeypatch.delenv("HA_CONTROL_METRICS_TOKEN", raising=False)
+    assert client.get("/metrics")[0] == 404
+
+
+def test_metrics_need_the_bearer_token(monitored, monkeypatch):
+    client, _ = monitored
+    monkeypatch.setenv("HA_CONTROL_METRICS_TOKEN", "scrape-me")
+    assert client.get("/metrics")[0] == 401
+    status, _ = client.request("GET", "/metrics",
+                               headers={"Authorization": "Bearer nope"})
+    assert status == 401
+    import urllib.request
+    req = urllib.request.Request(client.base + "/metrics",
+                                 headers={"Authorization": "Bearer scrape-me"})
+    with urllib.request.urlopen(req) as res:
+        text = res.read().decode()
+        assert res.status == 200
+    assert 'ha_control_node_up{node="db-2"} 0' in text
+    # The console session is not a way in.
+    client.login()
+    assert client.get("/metrics")[0] == 401
+
+
+def test_the_webhook_test_needs_a_webhook(monitored):
+    client, _ = monitored
+    client.login()
+    status, body = client.post("/api/monitor/test", {})
+    assert status == 409 and body["code"] == "not_configured"

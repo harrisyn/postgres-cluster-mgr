@@ -412,6 +412,66 @@ console (`mode`, `version`, `action`, `upgrade_to`, `upgrade_method`,
 `replicas`, `control_cidrs`, `app_cidrs`, `pooler`) for scripted
 setups; without `--yes` it prints the plan and stops.
 
+## Monitoring and alerts
+
+The app samples the cluster in the background every
+`HA_CONTROL_MONITOR_INTERVAL` seconds (30 by default; `0` turns it
+off) and keeps 24 hours of history in memory. Each sample records:
+
+* every node: whether it answers, and whether it is a writable primary;
+* every replica's state and lag in bytes and seconds, read from the primary;
+* every physical slot and the WAL it holds back;
+* each node's disk usage (over SSH, every tenth sample);
+* certificate and CA expiry.
+
+The console's **Alerts** panel shows what is firing, each replica's lag
+against the limit over the last hour or 24 hours, and the recent alert
+changes.
+
+| Alert | When | Severity |
+|---|---|---|
+| `primary-down` | no node accepts writes | critical |
+| `split-brain` | more than one node accepts writes | critical |
+| `node-down:<n>` | a node does not answer | critical for the configured primary, warning otherwise |
+| `not-streaming:<n>` | a replica answers but is not streaming from the primary | critical |
+| `lag:<n>` | replay lag over `HA_CONTROL_ALERT_LAG_BYTES` (default: the cluster's `max_lag_bytes`) or `HA_CONTROL_ALERT_LAG_SECONDS` (60) | warning |
+| `slot-wal:<s>` | an inactive slot holds more than `HA_CONTROL_ALERT_SLOT_BYTES` (8 GiB), or over 80% of `max_slot_wal_keep_size` | warning / critical |
+| `slot-lost:<s>` | a slot's WAL was removed (`wal_status = lost`) | critical |
+| `disk:<n>` | over `HA_CONTROL_ALERT_DISK_WARN` (85%) / `_CRIT` (95%) | warning / critical |
+| `connections:<n>` | over 90% of `max_connections` | warning |
+| `cert:<n>` | a node certificate or the CA expires within 21 / 7 days | warning / critical |
+| `eol` | the major version is within 180 days of, or past, end of life | warning / critical |
+
+An alert fires only after its condition holds for `HA_CONTROL_ALERT_FOR`
+samples in a row (2), so one slow query does not page anyone. It
+resolves on the first clean sample. Firing and resolving go to the
+activity log and, when `HA_CONTROL_ALERT_WEBHOOK` is set, to a webhook.
+
+**The webhook** must be `https://` (plain `http` is accepted only for
+localhost), and its URL may not carry credentials. Each POST is JSON
+(`event`, `at`, `cluster`, `alert`) and is signed:
+
+```
+X-HA-Control-Timestamp: 1796766766
+X-HA-Control-Signature: sha256=HMAC_SHA256(secret, "<timestamp>.<body>")
+```
+
+The receiver should recompute the signature with
+`HA_CONTROL_ALERT_WEBHOOK_SECRET` (or `..._SECRET_FILE`) and reject old
+timestamps. Delivery is retried three times. The panel's **Send a test
+notification** button checks the wiring.
+
+**Prometheus**: `GET /metrics` serves the latest sample:
+`ha_control_node_up`, `_node_writable`, `_replication_streaming`,
+`_replication_lag_bytes`, `_replication_lag_seconds`,
+`_slot_retained_bytes`, `_disk_used_percent`,
+`_certificate_days_left`, `_alerts_firing{severity}`, and the sample's
+timestamp and duration. It needs its own read-only credential, because
+a scraper cannot do the console's cookie and CSRF exchange: set
+`HA_CONTROL_METRICS_TOKEN` and scrape with
+`Authorization: Bearer <token>`. Without a token the endpoint does not
+exist. The console session does not open it.
+
 ## Installing PostgreSQL on a node
 
 ```bash
@@ -916,6 +976,11 @@ management API answers `503` and only `/healthz` works.
 | `HA_CONTROL_STATUS_TTL` | how long a status snapshot is cached (default `5` seconds) |
 | `HA_CONTROL_SERVER_TTL` | how long the per-server status is cached (default `30` seconds) |
 | `HA_CONTROL_SERVER_TIMEOUT` | the deadline for the whole per-server status (default `45` seconds) |
+| `HA_CONTROL_MONITOR_INTERVAL` | seconds between background samples (default `30`; `0` turns monitoring off) |
+| `HA_CONTROL_ALERT_WEBHOOK` | an `https://` URL that receives signed alert events |
+| `HA_CONTROL_ALERT_WEBHOOK_SECRET` / `_SECRET_FILE` | the HMAC key for the webhook signature |
+| `HA_CONTROL_METRICS_TOKEN` | the bearer token for `/metrics`; unset, the endpoint does not exist |
+| `HA_CONTROL_ALERT_FOR`, `_LAG_BYTES`, `_LAG_SECONDS`, `_SLOT_BYTES`, `_DISK_WARN`, `_DISK_CRIT`, `_CONNECTIONS`, `_CERT_DAYS` | alert tuning (see Monitoring and alerts) |
 
 The environment wins over `cluster.yaml` for the backup directory and
 the lag limit.

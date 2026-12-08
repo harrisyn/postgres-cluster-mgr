@@ -43,17 +43,17 @@ primary without ever producing two of them.
    item on clusters still on `prefer`; a dedicated `replicator` role
    with `REPLICATION` only; a generated, hardened `pg_hba.conf`
    (`hostssl` + `scram-sha-256`, explicit CIDRs, no `trust`).
-3. 🚧 **Install PostgreSQL.** (`ha-control provision`) `ha-control provision --version 17` over
+3. ✅ **Install PostgreSQL.** (#4) (`ha-control provision`) `ha-control provision --version 17` over
    SSH: PGDG repo with a pinned signing key, the chosen major version,
    `initdb --data-checksums`, `wal_log_hints = on`,
    `password_encryption = scram-sha-256`, TLS from PR 2, idempotent so
    it can be re-run. Debian/Ubuntu first, RHEL-family next.
-4. 🚧 **Install and configure PgDog.** (`ha-control pgdog`) Generate `pgdog.toml` and
+4. ✅ **Install and configure PgDog.** (#4) (`ha-control pgdog`) Generate `pgdog.toml` and
    `users.toml` from the topology (`role = "auto"`, `tls_verify =
    "verify_full"`, `tls_client_required = true`), install as a systemd
    unit running as its own user, secrets in 0600 files, reload on
    topology change, verify routing through the admin database.
-5. 🚧 **Adopt an existing database, or upgrade it.** (`ha-control adopt`, `ha-control upgrade`) (Requested
+5. ✅ **Adopt an existing database, or upgrade it.** (#4) (`ha-control adopt`, `ha-control upgrade`) (Requested
    2026-12-08.) Connect to an existing primary, detect its version and
    how far it is behind the latest release, then either:
    - **maintain** it: every new node is provisioned with that same
@@ -67,13 +67,13 @@ primary without ever producing two of them.
      dropped is: stop the new one, swap the ports back, start the old
      one. Logical replication as the low-downtime alternative for large
      databases.
-6. 🚧 **Guided onboarding.** (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
+6. ✅ **Guided onboarding.** (#4) (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
    `ha-control init` in the terminal): hosts, SSH bootstrap, version,
    pooler, then a plan with every step, a typed confirmation, and a
    live job log. Its first question is whether a primary already
    exists (item 5). Ends on a green cluster or a precise "stopped at step
    N, here is the state".
-7. **Monitoring and alerting.** `/metrics` (Prometheus), a status
+7. 🚧 **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email and a persisted history are follow-ups) `/metrics` (Prometheus), a status
    history so lag and health have a trend, alert rules (primary down,
    lag over threshold, slot retaining too much WAL, disk, certificate
    expiry, no backup), and notifications to a webhook / email.

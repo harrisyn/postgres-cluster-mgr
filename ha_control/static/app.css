@@ -1363,3 +1363,15 @@ body {
 .plan__body { padding: 14px 16px; }
 .ticks li.is-warn { color: var(--amber); }
 .ticks li.is-warn::before { content: '!'; color: var(--amber); }
+
+/* ------------------------------------------------------------ monitor -- */
+
+.lagrows { display: grid; gap: 8px; margin-top: 8px; }
+.lagrow { display: grid; grid-template-columns: 120px 260px 1fr; gap: 14px; align-items: center; }
+.lagrow__name { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+.lagrow__now { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+.spark { display: block; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.spark__line { fill: none; stroke: var(--blue); stroke-width: 1.6; }
+.spark__limit { stroke: var(--amber); stroke-dasharray: 3 3; stroke-width: 1; opacity: .7; }
+.allclear { display: flex; gap: 10px; align-items: center; margin: 0; color: var(--ink-2); font-size: 13px; }
+@media (max-width: 640px) { .lagrow { grid-template-columns: 1fr; } }

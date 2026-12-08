@@ -117,8 +117,9 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers(), loadNodes(), loadSetup()]);
+                       loadServers(), loadNodes(), loadSetup(), loadMonitor()]);
     startActivityPoll();
+    startMonitorPoll();
   } else {
     showLogin();
     renderLoginStatus(session.status);
@@ -1615,6 +1616,101 @@ function onSetupInput(ev) {
   return true;
 }
 
+
+/* ------------------------------------------------------------- monitor -- */
+
+state.monitor = { data: null, window: 3600 };
+
+function ago(ts) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 90) return `${s}s ago`;
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+function sparkline(points, limit) {
+  // points: [[ts, bytes, seconds], ...]. Drawn in bytes against the limit.
+  if (!points || points.length < 2) return '<span class="hint" style="margin:0">collecting…</span>';
+  const w = 260, h = 44;
+  const vals = points.map((p) => p[1]);
+  const max = Math.max(limit || 0, ...vals, 1);
+  const t0 = points[0][0], t1 = points[points.length - 1][0] || t0 + 1;
+  const x = (t) => ((t - t0) / Math.max(1, t1 - t0)) * w;
+  const y = (v) => h - 2 - (v / max) * (h - 4);
+  const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join('');
+  const lim = limit ? `<line x1="0" x2="${w}" y1="${y(limit).toFixed(1)}" y2="${y(limit).toFixed(1)}" class="spark__limit"/>` : '';
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="replication lag trend">${lim}<path d="${d}" class="spark__line"/></svg>`;
+}
+
+function renderMonitor() {
+  const body = $('#monitor-body');
+  const d = state.monitor.data;
+  if (!body) return;
+  $('#btn-monitor-window').textContent = state.monitor.window === 3600 ? 'Show 24 hours' : 'Show 1 hour';
+  if (!d) { body.innerHTML = '<div class="skeleton" style="height:80px"></div>'; return; }
+  if (!d.enabled) {
+    body.innerHTML = '<p class="hint">Background monitoring is off (HA_CONTROL_MONITOR_INTERVAL is 0).</p>';
+    return;
+  }
+  const last = d.last_sample;
+  $('#monitor-note').textContent = last
+    ? `Sampled every ${d.interval}s, last ${ago(last.at)}${d.webhook ? ' · alerts go to the webhook' : ' · no webhook configured'}`
+    : 'Waiting for the first sample';
+
+  const firing = (d.firing || []).map((e) => `
+    <div class="notice notice--${e.alert.severity === 'critical' ? 'blocked' : 'warning'}">
+      <div class="notice__icon">${e.alert.severity === 'critical' ? '✕' : '!'}</div>
+      <div>
+        <h3 class="notice__title">${esc(e.alert.title)}</h3>
+        <p class="notice__detail">${esc(e.alert.detail)}</p>
+        <div class="notice__meta">
+          <span class="chip ${e.alert.severity === 'critical' ? 'chip--bad' : 'chip--warn'}"><i class="chip__dot"></i>${esc(e.alert.severity)}</span>
+          <span class="chip">since ${esc(ago(e.since))}</span>
+        </div>
+      </div>
+    </div>`).join('');
+
+  const th = d.thresholds || {};
+  const series = d.lag_series || {};
+  const names = Object.keys(series).sort();
+  const lag = names.length ? names.map((n) => {
+    const pts = series[n];
+    const cur = pts[pts.length - 1] || [0, 0, 0];
+    return `
+      <div class="lagrow">
+        <span class="lagrow__name">${esc(n)}</span>
+        ${sparkline(pts, th.lag_bytes)}
+        <span class="lagrow__now">${esc(bytes(cur[1]))} · ${esc(cur[2])}s</span>
+      </div>`;
+  }).join('') : '<p class="hint" style="margin:0">No replica is streaming yet.</p>';
+
+  const events = (d.events || []).slice(0, 8).map((e) => `
+    <div class="log__row"><span class="log__time">${esc(clock(new Date(e.at * 1000).toISOString()))}</span><span class="log__actor">${esc(e.event)}</span><span class="log__text">${esc(e.alert.title)}</span></div>`).join('');
+
+  body.innerHTML = `
+    ${d.error ? `<p class="hint" style="color:var(--amber)">${esc(d.error)}</p>` : ''}
+    ${firing ? `<div class="notices">${firing}</div>` : '<p class="allclear"><span class="chip chip--ok"><i class="chip__dot"></i>all clear</span> No alert is firing.</p>'}
+    <p class="micro" style="margin-top:16px">Replication lag (line: the ${esc(bytes(th.lag_bytes))} limit)</p>
+    <div class="lagrows">${lag}</div>
+    ${events ? `<p class="micro" style="margin-top:16px">Recent alert changes</p><div class="log">${events}</div>` : ''}
+    ${d.webhook && !state.readOnly ? '<div class="actions"><button class="btn btn--ghost btn--sm" id="btn-monitor-test" type="button">Send a test notification</button></div>' : ''}`;
+}
+
+async function loadMonitor() {
+  try {
+    state.monitor.data = await api(`/api/monitor?window=${state.monitor.window}`);
+    renderMonitor();
+  } catch (err) {
+    if (err.status !== 401) { state.monitor.data = null; renderMonitor(); }
+  }
+}
+
+function startMonitorPoll() {
+  if (state.monitor.poll) return;
+  state.monitor.poll = setInterval(loadMonitor, 15000);
+}
+
 /* -------------------------------------------------------------- events -- */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -1638,8 +1734,9 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers(), loadNodes(), loadSetup()]);
+                         loadServers(), loadNodes(), loadSetup(), loadMonitor()]);
       startActivityPoll();
+      startMonitorPoll();
     } catch (err) {
       error.textContent = err.message;
       error.hidden = false;
@@ -1698,6 +1795,20 @@ document.addEventListener('DOMContentLoaded', () => {
       state.setup.hidden = !state.setup.hidden;
       state.setup.touched = true;
       renderSetup();
+      return;
+    }
+    if (sb('#btn-monitor-window')) {
+      state.monitor.window = state.monitor.window === 3600 ? 86400 : 3600;
+      loadMonitor();
+      return;
+    }
+    if (sb('#btn-monitor-test')) {
+      const b = sb('#btn-monitor-test');
+      busy(b, true);
+      api('/api/monitor/test', { method: 'POST' })
+        .then(() => toast('the test notification was accepted', 'ok'))
+        .catch((err) => toast(err.message, 'bad'))
+        .finally(() => busy(b, false));
       return;
     }
     if (sb('#btn-setup-detect')) { setupDetect(sb('#btn-setup-detect')); return; }
