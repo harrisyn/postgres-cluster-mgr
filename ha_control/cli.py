@@ -7,11 +7,13 @@ typed out, so a mistyped flag cannot promote the wrong node.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, pki, replicas, security
+from . import onboarding, ops, pgdog, pki, provision, replicas, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -384,6 +386,291 @@ def cmd_security_hba(args) -> int:
     return 0
 
 
+def cmd_provision(args) -> int:
+    cluster = cfg.load(args.config)
+    p = provision.plan(cluster, args.node, args.version, args.control_cidr,
+                       args.app_cidr, role=args.role)
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not args.yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    result = provision.execute(cluster, p,
+                               log=lambda m: print(DIM(f"  {m}")))
+    print(GREEN(f"\n  {result['node']} is running PostgreSQL "
+                f"{result['version']} as a {result['role']}.\n"))
+    return 0
+
+
+def _run_pooler_plan(cluster, p, yes: bool) -> int:
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    pgdog.execute(cluster, p, log=lambda m: print(DIM(f"  {m}")))
+    print(GREEN("\n  Done.\n"))
+    return 0
+
+
+def cmd_pgdog_deploy(args) -> int:
+    cluster = cfg.load(args.config)
+    return _run_pooler_plan(cluster, pgdog.plan_deploy(
+        cluster, args.image, metrics_port=args.metrics_port), args.yes)
+
+
+def cmd_pgdog_apply(args) -> int:
+    cluster = cfg.load(args.config)
+    return _run_pooler_plan(cluster, pgdog.plan_apply(
+        cluster, metrics_port=args.metrics_port), args.yes)
+
+
+def cmd_pgdog_user_add(args) -> int:
+    cluster = cfg.load(args.config)
+    if not args.yes:
+        print(BOLD(f"\n  Would create login {args.name} on the primary "
+                   f"(CONNECT on {args.database}, no other privileges) with a "
+                   "generated password stored as a SCRAM verifier, and record "
+                   "it for PgDog. Re-run with --yes.\n"))
+        return 0
+    password = pgdog.add_user(cluster, args.name, args.database)
+    print(GREEN(f"\n  {args.name} created."))
+    if args.show_password:
+        # Only on request, and only to a terminal.
+        if not sys.stdout.isatty():
+            print(RED("  refusing to print a password to a pipe or file\n"))
+            return 2
+        print(f"  password: {password}")
+    else:
+        print(DIM("  The password is in the credential store (pgdog/users.json, "
+                  "0600). Pass --show-password to print it once."))
+    print(DIM("  Run 'ha-control pgdog apply --yes' to give it to PgDog.\n"))
+    return 0
+
+
+def cmd_pgdog_user_list(args) -> int:
+    users = pgdog.Credentials().users()
+    print()
+    for name, u in sorted(users.items()):
+        print(f"  {name:<24} {u['database']}")
+    print() if users else print(DIM("  no application logins\n"))
+    return 0
+
+
+def cmd_adopt(args) -> int:
+    cluster = cfg.load(args.config)
+    d = upgrade.detect(cluster.node(args.node))
+    a = d.assessment
+    print(BOLD(f"\n  {d.node}: {d.version}"))
+    colour = RED if not a.supported else (YELLOW if a.majors_behind or
+                                           a.minors_behind else GREEN)
+    print(colour(f"  {a.summary()}"))
+    print(DIM(f"  (release data: {a.source})"))
+    print(f"  databases: {', '.join(d.databases) or '-'}   size: {d.size}")
+    print(f"  extensions: {', '.join(d.extensions) or '-'}")
+    print(f"  checksums: {d.checksums}   wal_log_hints: {d.wal_log_hints}   "
+          f"ssl: {d.ssl}")
+    for n in d.notes:
+        print(YELLOW(f"  ! {n}"))
+    print()
+    print("  Choose one:")
+    print(f"    keep {a.major}:  ha-control adopt --node {d.node} --maintain --yes")
+    if a.majors_behind:
+        print(f"    upgrade:  ha-control upgrade --node {d.node} --to "
+              f"{a.latest_major}")
+    print()
+    if args.maintain:
+        if not args.yes:
+            print(BOLD(f"  Would pin the cluster to PostgreSQL {a.major}. "
+                       "Re-run with --yes.\n"))
+            return 0
+        upgrade.maintain(cluster, d)
+        cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+        print(GREEN(f"  The cluster is pinned to PostgreSQL {a.major}; new "
+                    "nodes will be provisioned with it.\n"))
+    return 0
+
+
+def cmd_upgrade(args) -> int:
+    cluster = cfg.load(args.config)
+    p = upgrade.plan(cluster, args.node, args.to, method=args.method,
+                     detach_replicas=args.detach_replicas)
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not args.yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    result = upgrade.execute(cluster, p, log=lambda m: print(DIM(f"  {m}")))
+    cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+    print(GREEN(f"\n  {result['node']} runs PostgreSQL {result['to']}."))
+    print(f"  Next: {result['next']}\n")
+    return 0
+
+
+def cmd_upgrade_rollback(args) -> int:
+    cluster = cfg.load(args.config)
+    new = cluster.pg_version
+    if not new or new <= args.old:
+        print(RED(f"\n  the cluster is not recorded as upgraded from "
+                  f"{args.old}\n"))
+        return 2
+    print(BOLD(f"\n  Roll {args.node} back from {new} to {args.old}: stop {new}, "
+               f"swap the ports, start {args.old}. Writes made on {new} since "
+               "the upgrade are NOT carried back."))
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    upgrade.run_simple(cluster, args.node, upgrade.rollback_script(args.old, new),
+                       log=lambda m: print(DIM(m)))
+    cluster.pg_version = args.old
+    cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+    print(GREEN(f"\n  {args.node} is back on PostgreSQL {args.old}.\n"))
+    return 0
+
+
+def cmd_upgrade_finalize(args) -> int:
+    cluster = cfg.load(args.config)
+    new = cluster.pg_version
+    if not new or new <= args.old:
+        print(RED(f"\n  the cluster is not recorded as upgraded from "
+                  f"{args.old}\n"))
+        return 2
+    if args.confirm != args.node:
+        print(RED(f"\n  This drops the old {args.old} cluster on {args.node}, and "
+                  f"with it the rollback. Type the node name: --confirm "
+                  f"{args.node}\n"))
+        return 2
+    upgrade.run_simple(cluster, args.node, upgrade.finalize_script(args.old, new),
+                       log=lambda m: print(DIM(m)))
+    print(GREEN(f"\n  The old {args.old} cluster on {args.node} is gone.\n"))
+    return 0
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        got = input(f"  {prompt}{suffix}: ").strip()
+    except EOFError:
+        got = ""
+    return got or default
+
+
+def _yes(prompt: str, default: bool = False) -> bool:
+    got = _ask(prompt + (" (Y/n)" if default else " (y/N)")).lower()
+    return default if not got else got in ("y", "yes")
+
+
+def _interview(cluster) -> dict:
+    primary = cluster.primary_node
+    others = [n.name for n in cluster.nodes if n.name != primary.name]
+    answers: dict = {}
+    print(BOLD("\n  Answer a few questions; nothing runs until you confirm.\n"))
+    if _yes(f"Is there already a PostgreSQL database on {primary.name} "
+            f"({primary.address})?"):
+        answers["mode"] = "existing"
+        d = upgrade.detect(primary)
+        a = d.assessment
+        print(BOLD(f"\n  {d.node} runs {d.version}"))
+        print(f"  {a.summary()}")
+        print(DIM(f"  databases: {', '.join(d.databases) or '-'}   size: {d.size}"))
+        for n in d.notes:
+            print(YELLOW(f"  ! {n}"))
+        print()
+        keep = _yes(f"Keep PostgreSQL {a.major} (new nodes match it)? "
+                    "Answer n to upgrade side by side", default=a.supported)
+        answers["action"] = "maintain" if keep else "upgrade"
+        if not keep:
+            options = [m for m in provision.SUPPORTED_VERSIONS if m > a.major]
+            answers["upgrade_to"] = _ask(
+                f"Upgrade to ({', '.join(map(str, options))})",
+                str(max(options)) if options else "")
+            answers["upgrade_method"] = _ask(
+                "Method: upgrade (copy), clone (reflinks) or dump", "upgrade")
+    else:
+        answers["mode"] = "new"
+        view = onboarding.versions_view()
+        answers["version"] = _ask(
+            "PostgreSQL version to install ("
+            + ", ".join(str(r["major"]) for r in view["versions"]) + ")",
+            str(view["recommended"] or ""))
+    if others:
+        got = _ask("Replicas to clone (comma-separated, '-' for none)",
+                   ",".join(others))
+        answers["replicas"] = [] if got == "-" else \
+            [x.strip() for x in got.split(",") if x.strip()]
+    answers["control_cidrs"] = _ask(
+        "The control plane's address (CIDR, e.g. 10.0.0.10/32)")
+    answers["app_cidrs"] = _ask("Application networks (CIDR, optional)")
+    if _yes("Put PgDog in front of the cluster?"):
+        answers["pooler"] = {
+            "host": _ask("Pooler host"),
+            "port": _ask("Pooler port", str(onboarding.DEFAULT_POOLER_PORT)),
+            "image": _ask("PgDog image (pinned tag or digest)",
+                          "ghcr.io/pgdogdev/pgdog:"),
+            "app_user": _ask("Application login"),
+            "app_database": _ask("Application database"),
+        }
+    return answers
+
+
+def cmd_init(args) -> int:
+    """The guided first-run setup (the console's Setup view, in a terminal)."""
+    path = args.config or cfg.DEFAULT_CONFIG_PATH
+    cluster = cfg.load(args.config)
+    from . import store as store_mod
+    editable = store_mod.get_store() is not None or os.access(
+        Path(path) if Path(path).exists() else Path(path).parent, os.W_OK)
+    print(BOLD("\n  Readiness"))
+    blocked = False
+    for c in onboarding.readiness(cluster, editable):
+        mark = GREEN("ok") if c.ok else (RED("no") if c.blocking else YELLOW("--"))
+        print(f"  {mark:>4}  {c.label}: {DIM(c.detail)}")
+        blocked |= c.blocking and not c.ok
+    if args.answers:
+        answers = json.loads(Path(args.answers).read_text())
+    elif sys.stdin.isatty():
+        answers = _interview(cluster)
+    else:
+        print(RED("\n  no terminal to ask in: pass --answers FILE (JSON)\n"))
+        return 2
+    try:
+        choices = onboarding.choices_from(answers)
+        setup = onboarding.build(cluster, choices,
+                                 persist=lambda c: cfg.dump(c, path))
+    except onboarding.SetupError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print()
+    for line in setup.render().splitlines():
+        print(f"  {line}")
+    if blocked:
+        print(RED("\n  Fix the readiness items marked 'no' first.\n"))
+        return 2
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+            return 0
+        typed = _ask(f"\n  Type the primary's name ({cluster.primary}) to run it")
+        if typed != cluster.primary:
+            print(BOLD("\n  Not confirmed; nothing was changed.\n"))
+            return 0
+    print()
+    try:
+        result = onboarding.run(setup, log=lambda m: print(DIM(f"  {m}")))
+    except onboarding.SetupError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(GREEN(f"\n  Done: PostgreSQL {result['version']}, "
+                f"{len(result['completed'])} operations.\n"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -436,6 +723,83 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("validate", help="check the configuration")
     s.set_defaults(func=cmd_validate)
 
+    s = sub.add_parser("init", help="guided first-run setup: install or adopt "
+                                    "PostgreSQL, harden it, add replicas and PgDog")
+    s.add_argument("--answers", help="a JSON file with the answers, instead of "
+                                     "asking (same fields as the console)")
+    s.add_argument("--yes", action="store_true",
+                   help="run without the typed confirmation")
+    s.set_defaults(func=cmd_init)
+
+    s = sub.add_parser("provision",
+                       help="install a PostgreSQL version on a node, hardened")
+    s.add_argument("--node", required=True, help="a node in the topology")
+    s.add_argument("--version", required=True, type=int,
+                   help=f"major version ({', '.join(map(str, provision.SUPPORTED_VERSIONS))})")
+    s.add_argument("--control-cidr", action="append", required=True,
+                   help="the control plane's address, e.g. 10.0.0.10/32")
+    s.add_argument("--app-cidr", action="append",
+                   help="an application or pooler network (repeatable)")
+    s.add_argument("--role", choices=["primary", "replica"],
+                   help="default: primary for the topology's primary")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_provision)
+
+    s = sub.add_parser("adopt", help="inspect an existing primary; keep its "
+                                     "version or plan an upgrade")
+    s.add_argument("--node", required=True)
+    s.add_argument("--maintain", action="store_true",
+                   help="pin the cluster to the running major version")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_adopt)
+
+    s = sub.add_parser("upgrade", help="upgrade a node's major version side by side")
+    s.add_argument("--node", required=True)
+    s.add_argument("--to", required=True, type=int, help="the target major")
+    s.add_argument("--method", choices=upgrade.METHODS, default="upgrade",
+                   help="upgrade (copy, default), clone (reflinks) or dump")
+    s.add_argument("--detach-replicas", action="store_true",
+                   help="accept that replicas must be rebuilt afterwards")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_upgrade)
+
+    s = sub.add_parser("upgrade-rollback",
+                       help="go back to the old cluster after an upgrade")
+    s.add_argument("--node", required=True)
+    s.add_argument("--from", dest="old", required=True, type=int)
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_upgrade_rollback)
+
+    s = sub.add_parser("upgrade-finalize",
+                       help="drop the old cluster (ends the rollback)")
+    s.add_argument("--node", required=True)
+    s.add_argument("--from", dest="old", required=True, type=int)
+    s.add_argument("--confirm", help="the node name, typed out")
+    s.set_defaults(func=cmd_upgrade_finalize)
+
+    pg = sub.add_parser("pgdog", help="the PgDog pooler")
+    pgsub = pg.add_subparsers(dest="pgdog_command", required=True)
+    s = pgsub.add_parser("deploy", help="install PgDog on the pooler host")
+    s.add_argument("--image", required=True,
+                   help="pinned image, e.g. ghcr.io/pgdogdev/pgdog:v0.1.65")
+    s.add_argument("--metrics-port", type=int, help="OpenMetrics port")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_deploy)
+    s = pgsub.add_parser("apply", help="re-render the config and reload")
+    s.add_argument("--metrics-port", type=int, help="OpenMetrics port")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_apply)
+    u = pgsub.add_parser("user", help="application logins")
+    usub = u.add_subparsers(dest="user_command", required=True)
+    s = usub.add_parser("add", help="create or re-key an application login")
+    s.add_argument("--name", required=True)
+    s.add_argument("--database", required=True)
+    s.add_argument("--show-password", action="store_true")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_pgdog_user_add)
+    s = usub.add_parser("list", help="the application logins")
+    s.set_defaults(func=cmd_pgdog_user_list)
+
     tls = sub.add_parser("tls", help="the cluster's certificate authority")
     tsub = tls.add_subparsers(dest="tls_command", required=True)
     s = tsub.add_parser("init-ca", help="create the cluster CA")
@@ -481,7 +845,9 @@ def main(argv: list[str] | None = None) -> int:
     except ops.SwitchBlocked as exc:
         print(RED(f"\n  Switch blocked: {exc}\n"))
         return 2
-    except (replicas.ReplicaError, pki.PKIError, v.ValidationError) as exc:
+    except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
+            provision.ProvisionError, pgdog.PgDogError,
+            upgrade.UpgradeError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

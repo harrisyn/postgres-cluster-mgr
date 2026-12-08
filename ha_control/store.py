@@ -301,6 +301,7 @@ class Store:
             backup_dir=meta.get("backup_dir", "/var/backups/ha-control"),
             sslmode=meta.get("tls_sslmode") or "prefer",
             ssl_root_cert=meta.get("tls_root_cert") or None,
+            pg_version=int(meta["pg_version"]) if meta.get("pg_version") else None,
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -317,6 +318,7 @@ class Store:
                 ("backup_dir", cluster.backup_dir),
                 ("tls_sslmode", cluster.sslmode),
                 ("tls_root_cert", cluster.ssl_root_cert or ""),
+                ("pg_version", str(cluster.pg_version or "")),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],

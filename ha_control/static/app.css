@@ -1317,3 +1317,49 @@ body {
 ::-webkit-scrollbar-track { background: #080c11; }
 ::-webkit-scrollbar-thumb { background: #1d2a36; border-radius: 6px; border: 2px solid #080c11; }
 ::-webkit-scrollbar-thumb:hover { background: #2a3a49; }
+
+/* -------------------------------------------------------------- setup -- */
+
+.setup { display: grid; gap: 20px; }
+
+.setup__step { display: grid; gap: 10px; }
+
+.setup__num {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .13em;
+  text-transform: uppercase;
+  color: var(--amber);
+}
+
+.setup__q { margin: 0; font-size: 14px; color: var(--ink); font-weight: 500; }
+
+.choices {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.choice {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  gap: 4px 10px;
+  align-items: start;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  padding: 11px 13px;
+  cursor: pointer;
+  transition: border-color .15s var(--ease);
+}
+
+.choice:hover { border-color: var(--ink-3); }
+.choice.is-on { border-color: var(--amber); }
+.choice input { margin: 3px 0 0; accent-color: var(--amber); }
+.choice__title { font-size: 13px; color: var(--ink); }
+.choice__desc { grid-column: 2; margin: 0; font-size: 12px; color: var(--ink-2); line-height: 1.5; }
+
+.setup select.field__input { appearance: auto; }
+.plan__body { padding: 14px 16px; }
+.ticks li.is-warn { color: var(--amber); }
+.ticks li.is-warn::before { content: '!'; color: var(--amber); }

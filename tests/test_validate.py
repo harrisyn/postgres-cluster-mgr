@@ -260,3 +260,15 @@ def test_add_database_never_writes_to_a_replica(monkeypatch):
 def test_add_database_refuses_an_unsafe_name():
     with pytest.raises(replicas.ReplicaError):
         replicas.add_database(_cluster(), "x'; DROP DATABASE y; --")
+
+
+def test_ssh_feeds_secrets_through_stdin(monkeypatch):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw, cmd=cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(t.subprocess, "run", run)
+    t.ssh_exec("10.0.0.1", "cat > /tmp/x", input="SECRET")
+    assert seen["input"] == "SECRET"
+    assert not any("SECRET" in part for part in seen["cmd"])

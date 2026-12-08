@@ -1682,3 +1682,13 @@ def test_a_failed_bootstrap_is_in_the_activity_log(client, cluster_file,
     assert entries
     assert entries[0]["outcome"] == "failed"
     assert INITIAL_PASSWORD not in json.dumps(activity)
+
+
+def test_a_pgpass_entry_reads_back_with_its_escapes(tmp_path):
+    from ha_control import secrets as pgpass
+    f = tmp_path / "pgpass"
+    pgpass.write_entry("10.0.0.1", 5432, "replicator", r"a:b\c", path=f)
+    pgpass.write_entry("10.0.0.1", 5432, "ha_monitor", "other", path=f)
+    assert pgpass.read_entry("10.0.0.1", 5432, "replicator", path=f) == r"a:b\c"
+    assert pgpass.read_entry("10.0.0.1", 5433, "replicator", path=f) is None
+    assert pgpass.read_entry("10.0.0.2", 5432, "replicator", path=f) is None

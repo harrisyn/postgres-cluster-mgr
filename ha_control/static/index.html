@@ -106,6 +106,16 @@
 
   <main class="canvas-main">
 
+    <!-- first-run setup -->
+    <section class="panel" id="panel-setup" hidden>
+      <div class="panel__head">
+        <h2 class="panel__title">Setup</h2>
+        <p class="panel__note" id="setup-note">Build the cluster: install or adopt PostgreSQL, harden it, add replicas and the pooler</p>
+        <button class="btn btn--ghost btn--sm" id="btn-setup-toggle" type="button">Hide</button>
+      </div>
+      <div class="panel__body" id="setup-body"></div>
+    </section>
+
     <!-- cluster rail -->
     <section class="panel" id="panel-cluster">
       <div class="panel__head">

@@ -30,48 +30,63 @@ primary without ever producing two of them.
 
 ## The pull requests
 
-1. **Close the injection paths and fix the add-replica clone.**
+1. ✅ **Close the injection paths and fix the add-replica clone.** (#2)
    Every value that reaches a shell, a DSN or SQL is validated where
    it enters (YAML, store, API, CLI); ssh gets `--` before the
    destination; the add-replica clone runs as `postgres` and lets
    `pg_basebackup -R -S` write the standby config instead of a
    hand-written (and malformed) `postgresql.auto.conf`; `add-database`
    stops trying to `CREATE DATABASE` on a read-only replica.
-2. **TLS and roles everywhere.** A per-cluster internal CA (or a
+2. ✅ **TLS and roles everywhere.** (#3: TLS policy, CA, audit, generated roles and pg_hba) A per-cluster internal CA (or a
    supplied one), certificates per node, `sslmode` configurable with
    `verify-full` as the default for new clusters and a loud attention
    item on clusters still on `prefer`; a dedicated `replicator` role
    with `REPLICATION` only; a generated, hardened `pg_hba.conf`
    (`hostssl` + `scram-sha-256`, explicit CIDRs, no `trust`).
-3. **Install PostgreSQL.** `ha-control provision --version 17` over
+3. 🚧 **Install PostgreSQL.** (`ha-control provision`) `ha-control provision --version 17` over
    SSH: PGDG repo with a pinned signing key, the chosen major version,
    `initdb --data-checksums`, `wal_log_hints = on`,
    `password_encryption = scram-sha-256`, TLS from PR 2, idempotent so
    it can be re-run. Debian/Ubuntu first, RHEL-family next.
-4. **Install and configure PgDog.** Generate `pgdog.toml` and
+4. 🚧 **Install and configure PgDog.** (`ha-control pgdog`) Generate `pgdog.toml` and
    `users.toml` from the topology (`role = "auto"`, `tls_verify =
    "verify_full"`, `tls_client_required = true`), install as a systemd
    unit running as its own user, secrets in 0600 files, reload on
    topology change, verify routing through the admin database.
-5. **Guided onboarding.** A first-run wizard in the console (and
+5. 🚧 **Adopt an existing database, or upgrade it.** (`ha-control adopt`, `ha-control upgrade`) (Requested
+   2026-12-08.) Connect to an existing primary, detect its version and
+   how far it is behind the latest release, then either:
+   - **maintain** it: every new node is provisioned with that same
+     major version; or
+   - **upgrade side by side**: install the newer major on a spare port
+     on the same host, run `pg_upgrade --check`, then move the data
+     with `pg_upgrade` in copy/clone mode (not link mode, so the old
+     data directory stays intact and is the rollback), carry over
+     roles, `pg_hba`, TLS and settings, verify, and only then stop the
+     old instance and swap the ports. Rollback until the old cluster is
+     dropped is: stop the new one, swap the ports back, start the old
+     one. Logical replication as the low-downtime alternative for large
+     databases.
+6. 🚧 **Guided onboarding.** (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
    `ha-control init` in the terminal): hosts, SSH bootstrap, version,
    pooler, then a plan with every step, a typed confirmation, and a
-   live job log. Ends on a green cluster or a precise "stopped at step
+   live job log. Its first question is whether a primary already
+   exists (item 5). Ends on a green cluster or a precise "stopped at step
    N, here is the state".
-6. **Monitoring and alerting.** `/metrics` (Prometheus), a status
+7. **Monitoring and alerting.** `/metrics` (Prometheus), a status
    history so lag and health have a trend, alert rules (primary down,
    lag over threshold, slot retaining too much WAL, disk, certificate
    expiry, no backup), and notifications to a webhook / email.
-7. **Expand and rejoin.** Add a node end to end (provision, clone,
+8. **Expand and rejoin.** Add a node end to end (provision, clone,
    register in the store and in PgDog); remove a node cleanly
    (slot, pooler, store); `rejoin` the old primary with `pg_rewind`
    after a switchover instead of leaving it stopped.
-8. **Automatic failover, opt-in.** A monitor with a witness and a
+9. **Automatic failover, opt-in.** A monitor with a witness and a
    lease: only promotes when a quorum agrees the primary is gone *and*
    it has been fenced (or its lease has expired), picks the most
    advanced eligible replica, and records every decision. Off by
    default; the manual switch stays the primary path.
-9. **Durable audit and backups.** Audit log in the encrypted store so
+10. **Durable audit and backups.** Audit log in the encrypted store so
    it survives restarts; pgBackRest integration with a restore test.
 
 ## Security rules that every PR keeps
