@@ -90,6 +90,7 @@
       <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
       <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
       <a class="nav__item" href="#/replication" data-nav="replication"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M4 6v2a4 4 0 0 0 4 4h2"/></svg><span>Replication</span><span class="nav__badge" id="badge-replication" hidden></span></a>
+      <a class="nav__item" href="#/copies" data-nav="copies"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6" cy="4" rx="4" ry="1.75"/><path d="M2 4v6c0 1 1.8 1.75 4 1.75"/><path d="M10 7.5 14 7.5M12 5.5l2 2-2 2"/><path d="M10 4v2"/></svg><span>Read copies</span><span class="nav__badge" id="badge-copies" hidden></span></a>
       <a class="nav__item" href="#/monitoring" data-nav="monitoring"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg><span>Monitoring</span><span class="nav__badge" id="badge-monitoring" hidden></span></a>
       <p class="nav__group">Manage</p>
       <a class="nav__item" href="#/setup" data-nav="setup"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span>Setup</span><span class="nav__badge" id="badge-setup" hidden></span></a>
@@ -190,6 +191,24 @@
           <p class="panel__note">Turn an old primary, or a replica that stopped streaming, back into a replica</p>
         </div>
         <div class="panel__body" id="rejoin-body"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="copies" hidden>
+      <section class="panel" id="panel-copies">
+        <div class="panel__head">
+          <h2 class="panel__title">Read copies</h2>
+          <p class="panel__note" id="copies-note">Chosen databases, kept current by logical replication. For reading; never promoted</p>
+          <button class="btn btn--secondary btn--sm" id="btn-copies-refresh" type="button">Refresh</button>
+        </div>
+        <div class="panel__body" id="copies-body"></div>
+      </section>
+      <section class="panel" id="panel-copy-add">
+        <div class="panel__head">
+          <h2 class="panel__title">New read copy</h2>
+          <p class="panel__note">Its own PostgreSQL cluster, on any server, holding only the databases you choose</p>
+        </div>
+        <div class="panel__body" id="copy-add-body"></div>
       </section>
     </div>
 

@@ -613,3 +613,27 @@ def test_the_webhook_test_needs_a_webhook(monitored):
     client.login()
     status, body = client.post("/api/monitor/test", {})
     assert status == 409 and body["code"] == "not_configured"
+
+
+def test_read_copy_endpoints_need_a_session(client):
+    assert client.get("/api/logical")[0] == 401
+    for path in ("/api/logical/plan", "/api/logical", "/api/logical/counts",
+                 "/api/logical/resync", "/api/logical/remove"):
+        assert client.post(path, {"name": "x"})[0] == 401, path
+
+
+def test_read_copy_endpoints_check_the_csrf_token(client, cluster_file, fake_cluster):
+    client.login()
+    client.csrf = "wrong"
+    for path in ("/api/logical/plan", "/api/logical", "/api/logical/resync",
+                 "/api/logical/remove"):
+        assert client.post(path, {"name": "x"})[0] == 403, path
+
+
+def test_read_copies_list_and_refuse_unknown(client, cluster_file, fake_cluster):
+    client.login()
+    status, body = client.get("/api/logical")
+    assert status == 200 and body["copies"] == [] and body["databases"] == ["appdb"]
+    status, body = client.post("/api/logical/plan", {
+        "name": "reports", "host": "10.1.0.9", "databases": ["appdb"]})
+    assert status == 409 and "version" in body["error"]

@@ -41,6 +41,7 @@ from . import ops
 from . import pki as pki_mod
 from . import replicas
 from . import replication
+from . import logical as logical_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -908,6 +909,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/replication/sync":
             self._api_sync()
             return
+        if path == "/api/logical":
+            self._api_logical()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -943,6 +947,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/rejoin":
                 self._api_rejoin()
                 return
+            if path == "/api/logical/plan":
+                self._api_logical_plan()
+                return
+            if path == "/api/logical":
+                self._api_logical_create()
+                return
+            if path == "/api/logical/counts":
+                self._api_logical_counts()
+                return
+            if path == "/api/logical/resync":
+                self._api_logical_change("resync")
+                return
+            if path == "/api/logical/remove":
+                self._api_logical_change("remove")
+                return
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
                 return
@@ -977,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
             self._auth_error(exc)
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
-                replication.ReplicationError,
+                replication.ReplicationError, logical_mod.LogicalError,
                 onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
@@ -1788,6 +1807,10 @@ class Handler(BaseHTTPRequestHandler):
                     c.primary = target
                 store_mod.get_store().mutate(set_primary)
                 job.log.append(f"saved {target} as the primary")
+            if cluster.logical:
+                result.setdefault("warnings", []).append(
+                    "read copies were fed by the old primary; resync each one "
+                    "(Read copies > Resync) so it follows " + target)
             self.server.cached_snapshot(force=True)
             self.server.activity.add(
                 actor, f"switch -> {target}", "ok",
@@ -1929,6 +1952,138 @@ class Handler(BaseHTTPRequestHandler):
             return result
 
         job = self.server.jobs.submit("rejoin", plan.node, run)
+        self._json(202, job.view())
+
+    # -- read copies (logical replication) -----------------------------
+
+    def _api_logical(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        cluster = cfg.load()
+        primary = cluster.primary_node
+        self._json(200, {"copies": logical_mod.status(cluster),
+                         "databases": list(primary.databases),
+                         "primary": primary.name,
+                         "pg_version": cluster.pg_version})
+
+    def _api_logical_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        try:
+            _trial, lc, _solo, plan = logical_mod.plan_create(cfg.load(), data)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"read copy preview -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, {**lc.view(), "steps": [st.view() for st in plan.steps],
+                         "warnings": plan.warnings, "confirm": lc.name,
+                         "restart": any(st.name.startswith("logical decoding")
+                                        for st in plan.steps)})
+
+    def _api_logical_create(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        try:
+            trial, lc, solo, plan = logical_mod.plan_create(cfg.load(), data)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != lc.name:
+            self._error(400, f"type the name ({lc.name}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def save(_trial):
+            store_mod.get_store().mutate(
+                lambda c: c.logical.append(lc)
+                if not any(x.name == lc.name for x in c.logical) else None)
+
+        def run(job):
+            job.log.append(f"creating the read copy {lc.name} of "
+                           f"{', '.join(lc.databases)} on {lc.host}:{lc.port}")
+            try:
+                out = logical_mod.execute_create(
+                    trial, lc, solo, plan, save,
+                    log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"read copy -> {lc.name}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"read copy -> {lc.name}", "ok",
+                                     f"{', '.join(lc.databases)} streaming")
+            return out
+
+        job = self.server.jobs.submit("read-copy", lc.name, run)
+        self._json(202, job.view())
+
+    def _api_logical_counts(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        try:
+            out = logical_mod.compare_counts(cfg.load(),
+                                             str(data.get("name") or ""), wait=20)
+        except (logical_mod.LogicalError, cfg.ConfigError, transport_mod.SQLError,
+                transport_mod.SSHError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, out)
+
+    def _api_logical_change(self, action: str) -> None:
+        """Resync or remove a copy: typed name, then a job."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        name = str(data.get("name") or "").strip()
+        try:
+            cluster = cfg.load()
+            lc = logical_mod.find(cluster, name)
+            plan = (logical_mod.plan_resync if action == "resync"
+                    else logical_mod.plan_remove)(cluster, name)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != lc.name:
+            self._error(400, f"type the name ({lc.name}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+        primary = cluster.primary
+
+        def after_resync(c):
+            for x in c.logical:
+                if x.name == lc.name:
+                    x.source = primary
+
+        def after_remove(c):
+            c.logical = [x for x in c.logical if x.name != lc.name]
+
+        def run(job):
+            try:
+                out = logical_mod.run(cluster, lc, plan,
+                                      log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"read copy {action} -> {lc.name}",
+                                         "failed", str(exc))
+                raise
+            store_mod.get_store().mutate(
+                after_resync if action == "resync" else after_remove)
+            self.server.activity.add(actor, f"read copy {action} -> {lc.name}", "ok",
+                                     "fed by " + primary if action == "resync"
+                                     else "no longer fed; its data stays on its server")
+            return out
+
+        job = self.server.jobs.submit(f"read-copy-{action}", lc.name, run)
         self._json(202, job.view())
 
     def _api_sync(self) -> None:

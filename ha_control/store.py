@@ -45,7 +45,7 @@ from typing import Callable
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .config import Cluster, Node, Pooler
+from .config import Cluster, LogicalCopy, Node, Pooler
 
 DEFAULT_STORE_PATH = "/var/lib/ha-control/cluster.db.enc"
 SCHEMA_VERSION = "1"
@@ -315,6 +315,8 @@ class Store:
             pg_version=int(meta["pg_version"]) if meta.get("pg_version") else None,
             control_cidrs=json.loads(meta.get("control_cidrs") or "[]"),
             app_cidrs=json.loads(meta.get("app_cidrs") or "[]"),
+            logical=[LogicalCopy.from_dict(d)
+                     for d in json.loads(meta.get("logical") or "[]")],
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -334,6 +336,7 @@ class Store:
                 ("pg_version", str(cluster.pg_version or "")),
                 ("control_cidrs", json.dumps(list(cluster.control_cidrs))),
                 ("app_cidrs", json.dumps(list(cluster.app_cidrs))),
+                ("logical", json.dumps([lc.view() for lc in cluster.logical])),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],

@@ -134,6 +134,7 @@ configured, which is also where a fresh install opens.
 | Overview | headline numbers, Attention, Topology and the pooler |
 | Servers | Nodes and per-node health |
 | Replication | Switch primary, Add replica, In sync and Rejoin |
+| Read copies | copies of chosen databases: state, lag, row counts, resync, remove |
 | Monitoring | Alerts, the lag history and recent alert changes |
 | Setup | the guided build (also `ha-control init`) |
 | Credentials | the shared SSH key |
@@ -669,6 +670,58 @@ a switch to it, a pg_rewind rejoin of the old primary, a third replica,
 a switch back (repointing the third), and a fresh-clone rejoin. All
 three clusters ended with identical data.
 
+## Read copies of chosen databases (logical replication)
+
+```bash
+ha-control copy add --name reports --host 10.1.0.9 --database appdb            # the plan
+ha-control copy add --name reports --host 10.1.0.9 --database appdb --restart-ok --yes
+ha-control copy list            # per database: streaming / copying / stopped, and lag
+ha-control copy counts reports  # exact row counts, table by table, on both sides
+ha-control copy resync reports --yes   # after a switch or a schema change
+ha-control copy remove reports --yes   # stop feeding it; its data stays on its server
+```
+
+A read copy is the second kind of replica. It is its own PostgreSQL
+cluster, on any server (or a second cluster on one you already use).
+It holds only the databases you choose and is kept current by logical
+replication. It can be read and **is never promoted**. It lives in its
+own list in the topology, not among the nodes, so the switch, the
+monitor's physical rules and PgDog's automatic primary detection never
+mistake a writable copy for a primary.
+
+How it is built (the Read copies page shows each step before it runs):
+
+1. **The copy** is installed and hardened like a primary: PGDG
+   packages, a CA certificate, TLS 1.2+, scram-sha-256, a hostssl-only
+   pg_hba, and its own ha_monitor and ha_admin.
+2. **Logical decoding**: `wal_level = logical` in a drop-in on every
+   node. If it was off, each node is restarted once, replicas first and
+   the primary last (a few seconds without writes). The plan refuses
+   until you accept that.
+3. **One role, `ha_logical`**: LOGIN REPLICATION plus
+   `pg_read_all_data`, and nothing else. Its password is generated and
+   sent only as a SCRAM verifier. pg_hba lets it reach only the copied
+   databases, only from the copies' addresses, only over TLS.
+4. **The schema** is dumped on the primary as the local postgres user
+   and restored into a fresh database on the copy. A database that
+   ha-control did not create is never dropped.
+5. **A publication** of every table on the primary, and **a
+   subscription** on the copy over verify-full TLS. The password is in
+   a 0600 passfile, so it is in neither the catalog nor a command. Each
+   database has its own slot.
+6. It waits until every table is copied and streaming.
+
+Logical replication carries row changes, not DDL or sequence values.
+After a schema change on the primary, resync the copy. After a switch,
+the copy's slots are left on the old primary, so the console flags it
+("fed by db-1, which is no longer the primary") and **Resync** points
+it at the new one. A resync empties the copied tables and fills them
+again.
+
+Verified against real PostgreSQL 16: a copy of one database out of two,
+live inserts arriving, matching row counts per table, a resync, and a
+remove that left no slot behind.
+
 ## PgDog
 
 ```bash
@@ -968,6 +1021,7 @@ ha-control switch --to <node> --dry-run
 ha-control add-replica --name <n> --host <h> [--port p] [--cluster-name c]
 ha-control rejoin <node> [--method rewind|reclone]
 ha-control sync-check [--wait s] [--json]
+ha-control copy list|add|counts|resync|remove   # read copies of chosen databases
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration

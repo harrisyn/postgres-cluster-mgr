@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import onboarding, ops, pgdog, pki, provision, replicas, replication, security, upgrade
+from . import logical, onboarding, ops, pgdog, pki, provision, replicas, replication, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -258,6 +258,92 @@ def cmd_rejoin(args) -> int:
         return 2
     print(GREEN(f"\n  {plan.node} is streaming from {plan.primary}.\n"))
     return 0
+
+
+def _store_or_fail():
+    from . import store as store_mod
+    store = store_mod.get_store()
+    if store is None:
+        raise logical.LogicalError("read copies are kept in the encrypted node "
+                                   "store; configure HA_CONTROL_STORE")
+    return store
+
+
+def _print_plan(p, yes: bool) -> bool:
+    print()
+    print(p.render())
+    print()
+    if not yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+    return yes
+
+
+def cmd_copy(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        if args.copy_cmd == "list":
+            rows = logical.status(cluster)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not rows:
+                print(DIM("\n  No read copies.\n"))
+            for r in rows:
+                head = GREEN("current") if r["in_sync"] else RED("needs attention")
+                print(f"\n  {BOLD(r['name'])}  {r['host']}:{r['port']}  fed by "
+                      f"{r['source']}  {head}")
+                for d in r["databases"]:
+                    lag = "" if d.get("lag_bytes") is None else f", {d['lag_bytes']} bytes behind"
+                    print(f"    {d['database']}: {d['state']}{lag}")
+                for prob in r["problems"]:
+                    print(YELLOW(f"    ! {prob}"))
+            print()
+            return 0 if all(r["in_sync"] for r in rows) else 1
+        if args.copy_cmd == "counts":
+            r = logical.compare_counts(cluster, args.name)
+            for db in r["databases"]:
+                for tb in db["tables"]:
+                    line = f"    {db['database']}.{tb['table']}: {tb['primary']} / {tb['copy']}"
+                    print(GREEN(line) if tb["match"] else RED(line))
+            return 0 if r["match"] else 1
+        if args.copy_cmd == "add":
+            data = {"name": args.name, "host": args.host, "port": args.port,
+                    "databases": args.database, "restart_ok": args.restart_ok}
+            if args.cluster_name:
+                data["pg_cluster"] = args.cluster_name
+            trial, lc, solo, p = logical.plan_create(cluster, data)
+            if not _print_plan(p, args.yes):
+                return 0
+            store = _store_or_fail()
+            logical.execute_create(
+                trial, lc, solo, p,
+                lambda _t: store.mutate(lambda c: c.logical.append(lc)
+                                        if not any(x.name == lc.name for x in c.logical)
+                                        else None),
+                log=lambda m: print(DIM(f"    {m}")))
+            print(GREEN(f"\n  {lc.name} holds {', '.join(lc.databases)} and is streaming.\n"))
+            return 0
+        lc = logical.find(cluster, args.name)
+        p = (logical.plan_resync if args.copy_cmd == "resync"
+             else logical.plan_remove)(cluster, args.name)
+        if not _print_plan(p, args.yes):
+            return 0
+        store = _store_or_fail()
+        logical.run(cluster, lc, p, log=lambda m: print(DIM(f"    {m}")))
+        if args.copy_cmd == "resync":
+            def fix(c):
+                for x in c.logical:
+                    if x.name == lc.name:
+                        x.source = cluster.primary
+            store.mutate(fix)
+        else:
+            store.mutate(lambda c: setattr(c, "logical",
+                                           [x for x in c.logical if x.name != lc.name]))
+        print(GREEN(f"\n  {args.copy_cmd} of {lc.name}: done.\n"))
+        return 0
+    except logical.LogicalError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
 
 
 def cmd_sync_check(args) -> int:
@@ -778,6 +864,30 @@ def build_parser() -> argparse.ArgumentParser:
                    "data aside and clone afresh")
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_rejoin)
+
+    s = sub.add_parser("copy", help="read copies of chosen databases "
+                       "(logical replication; never promoted)")
+    csub = s.add_subparsers(dest="copy_cmd", required=True)
+    c = csub.add_parser("list", help="every copy, per database: state and lag")
+    c.add_argument("--json", action="store_true")
+    c = csub.add_parser("add", help="create a read copy")
+    c.add_argument("--name", required=True)
+    c.add_argument("--host", required=True)
+    c.add_argument("--port", type=int, default=5432)
+    c.add_argument("--database", action="append", required=True,
+                   help="a database to copy (repeatable)")
+    c.add_argument("--cluster-name")
+    c.add_argument("--restart-ok", action="store_true",
+                   help="allow restarting every node once to turn on logical decoding")
+    c.add_argument("--yes", action="store_true")
+    for name, text in (("counts", "compare exact row counts, table by table"),
+                       ("resync", "follow the current primary and copy afresh"),
+                       ("remove", "stop feeding a copy (its data stays)")):
+        c = csub.add_parser(name, help=text)
+        c.add_argument("name")
+        if name != "counts":
+            c.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_copy)
 
     s = sub.add_parser("sync-check", help="prove every replica is a complete, "
                        "current copy of the primary")

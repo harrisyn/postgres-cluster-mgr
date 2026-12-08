@@ -115,6 +115,54 @@ class Node:
 
 
 @dataclass
+class LogicalCopy:
+    """A read copy of chosen databases, fed by logical replication.
+
+    It is its own PostgreSQL cluster, subscribed to publications on the
+    primary. It is never a failover target and never part of the
+    physical topology: it accepts writes as far as PostgreSQL is
+    concerned, so nothing that looks for "the node that is not in
+    recovery" may ever see it. That is why it lives outside `nodes`.
+    """
+    name: str
+    host: str
+    port: int = 5432
+    databases: list[str] = field(default_factory=list)
+    pg_cluster: str = "main"
+    ssh_user: str = "root"
+    version: int | None = None
+    # The node its subscriptions point at. After a switch it is no
+    # longer the primary, and the copy needs a resync.
+    source: str | None = None
+    sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
+    sslrootcert: str | None = field(default=None, repr=False, compare=False)
+
+    def as_node(self) -> "Node":
+        """The copy as a node, for the code that installs and reaches one."""
+        return Node(name=self.name, host=self.host, port=self.port,
+                    ssh_user=self.ssh_user, superuser="ha_monitor",
+                    admin_user="ha_admin", databases=list(self.databases),
+                    allowed_roles=[ROLE_REPLICA], pg_cluster=self.pg_cluster,
+                    sslmode=self.sslmode, sslrootcert=self.sslrootcert)
+
+    def view(self) -> dict:
+        return {"name": self.name, "host": self.host, "port": self.port,
+                "databases": list(self.databases), "pg_cluster": self.pg_cluster,
+                "ssh_user": self.ssh_user, "version": self.version,
+                "source": self.source}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LogicalCopy":
+        return cls(name=str(d["name"]), host=str(d["host"]),
+                   port=int(d.get("port") or 5432),
+                   databases=[str(x) for x in d.get("databases") or []],
+                   pg_cluster=str(d.get("pg_cluster") or "main"),
+                   ssh_user=str(d.get("ssh_user") or "root"),
+                   version=int(d["version"]) if d.get("version") else None,
+                   source=str(d["source"]) if d.get("source") else None)
+
+
+@dataclass
 class Pooler:
     name: str
     host: str
@@ -160,6 +208,8 @@ class Cluster:
     # same answer instead of asking again.
     control_cidrs: list[str] = field(default_factory=list)
     app_cidrs: list[str] = field(default_factory=list)
+    # Read copies of chosen databases (logical replication).
+    logical: list[LogicalCopy] = field(default_factory=list)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -239,6 +289,35 @@ class Cluster:
                     "own cluster name (pg_cluster)")
             if not n.service:
                 clusters[(n.host, n.pg_cluster)] = n.name
+
+        names = {n.name for n in self.nodes}
+        for lc in self.logical:
+            try:
+                v.node_name(lc.name)
+                v.host(lc.host)
+                v.port(lc.port)
+                v.pg_cluster(lc.pg_cluster)
+                v.unix_user(lc.ssh_user)
+                if not lc.databases:
+                    raise v.ValidationError("name at least one database to copy")
+                for db in lc.databases:
+                    v.pg_ident(db, "database")
+            except v.ValidationError as exc:
+                raise ConfigError(f"read copy {lc.name!r}: {exc}") from None
+            if lc.name in names:
+                raise ConfigError(f"{lc.name!r} is used twice; read copies and "
+                                  "nodes need different names")
+            names.add(lc.name)
+            other = seen.get((lc.host, lc.port))
+            if other:
+                raise ConfigError(f"{lc.name!r} and {other!r} both use "
+                                  f"{lc.host}:{lc.port}")
+            seen[(lc.host, lc.port)] = lc.name
+            other = clusters.get((lc.host, lc.pg_cluster))
+            if other:
+                raise ConfigError(f"{lc.name!r} and {other!r} are both cluster "
+                                  f"{lc.pg_cluster!r} on {lc.host}")
+            clusters[(lc.host, lc.pg_cluster)] = lc.name
 
         for c in self.control_cidrs + self.app_cidrs:
             try:
@@ -379,6 +458,9 @@ def _apply_tls(cluster: Cluster) -> None:
     if cluster.pooler is not None:
         cluster.pooler.sslmode = cluster.sslmode
         cluster.pooler.sslrootcert = cluster.ssl_root_cert
+    for lc in cluster.logical:
+        lc.sslmode = cluster.sslmode
+        lc.sslrootcert = cluster.ssl_root_cert
 
 
 def load_yaml(path: str | Path | None = None) -> Cluster:
@@ -426,6 +508,7 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
         raise ConfigError(f"{p}: 'network' has to be a mapping")
     cluster.control_cidrs = [str(c) for c in net.get("control_cidrs") or []]
     cluster.app_cidrs = [str(c) for c in net.get("app_cidrs") or []]
+    cluster.logical = [LogicalCopy.from_dict(d) for d in raw.get("logical") or []]
     return _apply_env(cluster)
 
 
@@ -500,6 +583,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
     if cluster.control_cidrs or cluster.app_cidrs:
         doc["network"] = {"control_cidrs": list(cluster.control_cidrs),
                           "app_cidrs": list(cluster.app_cidrs)}
+    if cluster.logical:
+        doc["logical"] = [lc.view() for lc in cluster.logical]
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

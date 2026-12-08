@@ -303,6 +303,14 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
     for n in cluster.nodes:
         lines.append(w.format("hostssl", "postgres", replicator,
                               node_net(n), "scram-sha-256"))
+    if getattr(cluster, "logical", None):
+        lines += ["", "# Read copies: logical replication of the copied databases",
+                  "# only, from each copy's address only."]
+        for lc in cluster.logical:
+            ip = node_net(lc)
+            lc_dbs = ",".join(v.pg_ident(d, "database") for d in lc.databases)
+            lines.append(w.format("hostssl", lc_dbs, "ha_logical", ip,
+                                  "scram-sha-256"))
     lines += ["", "# The control plane."]
     for c in control:
         lines.append(w.format("hostssl", "all", cp_users, c, "scram-sha-256"))

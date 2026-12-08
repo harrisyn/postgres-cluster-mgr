@@ -118,7 +118,7 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync()]);
+                       loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies()]);
     startActivityPoll();
     startMonitorPoll();
   } else {
@@ -152,6 +152,7 @@ const PAGES = {
   overview: ['Cluster', 'Overview'],
   servers: ['Cluster', 'Servers'],
   replication: ['Cluster', 'Replication'],
+  copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
   setup: ['Manage', 'Setup'],
   credentials: ['Manage', 'Credentials'],
@@ -672,7 +673,7 @@ function renderJob(kind, job) {
   return `
     <div class="plan">
       <div class="plan__head">
-        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
+        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
         ${stateChip}
       </div>
       <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
@@ -1934,6 +1935,178 @@ async function previewRejoin(name, method) {
   }
 }
 
+/* ---------------------------------------------------------- read copies -- */
+
+state.copies = { data: null, plan: null, form: { databases: [] }, counts: {}, action: null };
+
+async function loadCopies() {
+  try {
+    state.copies.data = await api('/api/logical');
+  } catch (err) {
+    if (err.status !== 401) toast(err.message, 'bad');
+    return;
+  }
+  renderCopies();
+  renderCopyAdd();
+  const bad = state.copies.data.copies.filter((c) => !c.in_sync).length;
+  setBadge('copies', bad);
+}
+
+function renderCopies() {
+  const body = $('#copies-body');
+  const d = state.copies.data;
+  if (!body) return;
+  if (state.job && String(state.job.action).startsWith('read-copy-')) {
+    body.innerHTML = renderJob(state.job.action === 'read-copy-resync' ? 'resync' : 'remove', state.job);
+    return;
+  }
+  if (!d) { body.innerHTML = '<div class="skeleton" style="height:60px"></div>'; return; }
+  if (!d.copies.length) {
+    body.innerHTML = '<p class="hint" style="margin:0">No read copies yet. Physical replicas (Replication) copy the whole server and can take over; a read copy holds only the databases you choose.</p>';
+    return;
+  }
+  const act = state.copies.action;
+  body.innerHTML = d.copies.map((c) => {
+    const counts = state.copies.counts[c.name];
+    const dbs = c.databases.map((x) => `
+      <div class="noderow">
+        <span class="noderow__name">${esc(x.database)}</span>
+        <span class="noderow__addr"><span class="chip ${x.state === 'streaming' ? 'chip--ok' : (x.state === 'copying' ? 'chip--info' : 'chip--bad')}"><i class="chip__dot"></i>${esc(x.state)}</span></span>
+        <span class="noderow__meta">${x.tables != null ? `${esc(x.tables)} tables` : ''}${x.copying ? `, ${esc(x.copying)} still copying` : ''}${x.lag_bytes != null ? ` · ${esc(bytes(x.lag_bytes))} behind` : ''}</span>
+      </div>`).join('');
+    const countRows = counts ? `<div class="log" style="margin-top:10px">${counts.databases.flatMap((db) => db.tables.map((tb) =>
+      `<div class="log__row ${tb.match ? 'is-ok' : 'is-failed'}"><span class="log__time">${esc(db.database)}</span><span class="log__actor">${esc(tb.table)}</span><span class="log__text">${esc(tb.primary)} on the primary, ${esc(tb.copy == null ? 'missing' : tb.copy)} on the copy</span></div>`)).join('')}</div>` : '';
+    const confirm = act && act.name === c.name ? `
+      <div class="confirm">
+        <label class="confirm__label" for="copy-confirm">${act.kind === 'resync'
+          ? 'Resync empties the copied tables and fills them again from the current primary. Type'
+          : 'Remove stops feeding the copy and drops its slot on the primary; its data stays on its server. Type'} <b>${esc(c.name)}</b> to confirm</label>
+        <div class="confirm__row">
+          <input class="field__input" id="copy-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(c.name)}">
+          <button class="btn btn--danger" id="btn-copy-execute" disabled>${act.kind === 'resync' ? 'Resync' : 'Remove'}</button>
+          <button class="btn btn--ghost btn--sm" data-copy-cancel="1">Cancel</button>
+        </div>
+      </div>` : '';
+    return `
+      <div class="subpanel" style="margin-bottom:15px">
+        <div class="server__head">
+          <span class="server__name">${esc(c.name)}</span>
+          <span class="server__addr">${esc(c.host)}:${esc(c.port)} · ${esc(c.version || '')}/${esc(c.pg_cluster)} · fed by ${esc(c.source || '?')}</span>
+          ${c.in_sync ? '<span class="chip chip--ok"><i class="chip__dot"></i>current</span>' : '<span class="chip chip--bad"><i class="chip__dot"></i>needs attention</span>'}
+        </div>
+        ${(c.problems || []).length ? `<p class="hint" style="color:var(--red-600)">${esc(c.problems.join('; '))}</p>` : ''}
+        <div class="noderows">${dbs}</div>
+        ${countRows}
+        ${state.readOnly ? '' : `<div class="actions">
+          <button class="btn btn--secondary btn--sm" data-copy-counts="${esc(c.name)}">Compare row counts</button>
+          <button class="btn btn--secondary btn--sm" data-copy-resync="${esc(c.name)}">Resync</button>
+          <button class="btn btn--ghost btn--sm" data-copy-remove="${esc(c.name)}">Remove</button>
+        </div>`}
+        ${confirm}
+      </div>`;
+  }).join('');
+}
+
+function renderCopyAdd() {
+  const body = $('#copy-add-body');
+  const d = state.copies.data;
+  if (!body || !d) return;
+  if (state.job && state.job.action === 'read-copy') { body.innerHTML = renderJob('read copy', state.job); return; }
+  const plan = state.copies.plan;
+  if (plan) {
+    body.innerHTML = `
+      <div class="plan">
+        <div class="plan__head">
+          <span class="plan__title">Preview — ${esc(plan.name)}</span>
+          <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+          <span class="chip">${esc(plan.host)}:${esc(plan.port)} · ${esc(plan.version)}/${esc(plan.pg_cluster)}</span>
+          <span class="chip">${esc(plan.databases.join(', '))}</span>
+          ${plan.restart ? '<span class="chip chip--warn"><i class="chip__dot"></i>restarts every node once</span>' : ''}
+        </div>
+        <ol class="plan__steps">${stepList(plan.steps)}</ol>
+        ${(plan.warnings || []).length ? `<div class="plan__warn">${plan.warnings.map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('')}</div>` : ''}
+      </div>
+      ${state.readOnly ? '' : `
+      <div class="confirm">
+        <label class="confirm__label" for="copy-create-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
+        <div class="confirm__row">
+          <input class="field__input" id="copy-create-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
+          <button class="btn btn--primary" id="btn-copy-create" disabled>Create the read copy</button>
+        </div>
+      </div>`}
+      <div class="actions"><button class="btn btn--ghost btn--sm" data-copy-plan-cancel="1">Cancel</button></div>`;
+    return;
+  }
+  const f = state.copies.form;
+  body.innerHTML = `
+    <div class="formgrid formgrid--two">
+      <label class="field"><span class="field__label">Name</span>
+        <input class="field__input" id="copy-name" type="text" placeholder="reports" spellcheck="false" value="${esc(f.name || '')}"></label>
+      <label class="field"><span class="field__label">Server</span>
+        <input class="field__input" id="copy-host" type="text" placeholder="10.1.0.9" spellcheck="false" value="${esc(f.host || '')}"></label>
+      <label class="field"><span class="field__label">Port</span>
+        <input class="field__input" id="copy-port" type="text" inputmode="numeric" value="${esc(f.port || 5432)}"></label>
+      <label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
+        <input class="field__input" id="copy-cluster" type="text" placeholder="automatic" spellcheck="false" value="${esc(f.pg_cluster || '')}"></label>
+    </div>
+    <p class="micro" style="margin-top:15px">Databases to copy</p>
+    <div class="checkrow" style="margin:8px 0 4px">${(d.databases || []).map((db) => `
+      <label class="check"><input type="checkbox" data-copy-db="${esc(db)}" ${f.databases.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || '<span class="hint">The primary lists no databases (Servers &gt; Nodes).</span>'}</div>
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="copy-restart" ${f.restart_ok ? 'checked' : ''}>
+      If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>
+    <div class="actions"><button class="btn btn--primary" id="btn-copy-preview">Preview</button></div>
+    <p class="hint">The copy is installed and hardened like a primary, then subscribes to the primary over verify-full TLS as a read-only replication role. Schema changes and sequence values are not replicated: after a schema change, resync it.</p>`;
+}
+
+function copyForm() {
+  const f = state.copies.form;
+  f.name = (($('#copy-name') || {}).value || '').trim();
+  f.host = (($('#copy-host') || {}).value || '').trim();
+  f.port = Number((($('#copy-port') || {}).value || '5432').trim()) || 5432;
+  f.pg_cluster = (($('#copy-cluster') || {}).value || '').trim();
+  f.restart_ok = !!($('#copy-restart') || {}).checked;
+  f.databases = Array.from(document.querySelectorAll('[data-copy-db]')).filter((x) => x.checked).map((x) => x.getAttribute('data-copy-db'));
+  const out = { name: f.name, host: f.host, port: f.port, databases: f.databases, restart_ok: f.restart_ok };
+  if (f.pg_cluster) out.pg_cluster = f.pg_cluster;
+  return out;
+}
+
+async function previewCopy(btn) {
+  const payload = copyForm();
+  busy(btn, true);
+  try {
+    state.copies.plan = await api('/api/logical/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    state.copies.plan.payload = payload;
+  } catch (err) {
+    toast(err.message, 'bad');
+  } finally {
+    busy(btn, false);
+  }
+  renderCopyAdd();
+}
+
+async function copyJob(path, payload, action) {
+  try {
+    const job = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    state.job = job;
+    state.copies.plan = null;
+    state.copies.action = null;
+    renderCopies(); renderCopyAdd();
+    if (state.poll) clearInterval(state.poll);
+    state.poll = setInterval(async () => {
+      try { state.job = await api(`/api/jobs/${job.id}`); } catch (_) { clearInterval(state.poll); return; }
+      renderCopies(); renderCopyAdd();
+      if (state.job.state !== 'running') {
+        clearInterval(state.poll); state.poll = null;
+        toast(state.job.state === 'ok' ? `${job.target}: done` : (state.job.error || 'the operation failed'), state.job.state === 'ok' ? 'ok' : 'bad');
+        loadActivity();
+      }
+    }, 1500);
+  } catch (err) {
+    toast(err.message, 'bad');
+  }
+}
+
 /* -------------------------------------------------------------- events -- */
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -1957,7 +2130,7 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync()]);
+                         loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies()]);
       startActivityPoll();
       startMonitorPoll();
     } catch (err) {
@@ -2004,6 +2177,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== target;
     }
+    if (id === 'copy-create-confirm') {
+      const btn = $('#btn-copy-create');
+      if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
+    }
+    if (id === 'copy-confirm') {
+      const btn = $('#btn-copy-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.action ? state.copies.action.name : '');
+    }
     if (id === 'rejoin-confirm') {
       const want = state.rejoin.plan ? state.rejoin.plan.node : '';
       const btn = $('#btn-rejoin-execute');
@@ -2020,6 +2201,31 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
     if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('#btn-copies-refresh')) { loadCopies(); return; }
+    if (sb('#btn-copy-preview')) { previewCopy(sb('#btn-copy-preview')); return; }
+    if (sb('[data-copy-plan-cancel]')) { state.copies.plan = null; renderCopyAdd(); return; }
+    if (sb('#btn-copy-create') && state.copies.plan) {
+      const plan = state.copies.plan;
+      copyJob('/api/logical', { ...plan.payload, confirm: (($('#copy-create-confirm') || {}).value || '').trim() }, 'read-copy');
+      return;
+    }
+    if (sb('[data-copy-counts]')) {
+      const b = sb('[data-copy-counts]'); const name = b.getAttribute('data-copy-counts');
+      busy(b, true);
+      api('/api/logical/counts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) })
+        .then((r) => { state.copies.counts[name] = r; toast(r.match ? 'every table matches' : 'some tables differ', r.match ? 'ok' : 'warn'); renderCopies(); })
+        .catch((err) => toast(err.message, 'bad'))
+        .finally(() => busy(b, false));
+      return;
+    }
+    if (sb('[data-copy-resync]')) { state.copies.action = { kind: 'resync', name: sb('[data-copy-resync]').getAttribute('data-copy-resync') }; renderCopies(); return; }
+    if (sb('[data-copy-remove]')) { state.copies.action = { kind: 'remove', name: sb('[data-copy-remove]').getAttribute('data-copy-remove') }; renderCopies(); return; }
+    if (sb('[data-copy-cancel]')) { state.copies.action = null; renderCopies(); return; }
+    if (sb('#btn-copy-execute') && state.copies.action) {
+      const a = state.copies.action;
+      copyJob(`/api/logical/${a.kind}`, { name: a.name, confirm: (($('#copy-confirm') || {}).value || '').trim() }, `read-copy-${a.kind}`);
+      return;
+    }
     if (sb('[data-rejoin]')) {
       const name = sb('[data-rejoin]').getAttribute('data-rejoin');
       const sel = document.querySelector(`[data-rejoin-method="${CSS.escape(name)}"]`);
