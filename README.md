@@ -118,6 +118,27 @@ leaves the console closed rather than open.
 
 ### The console in use
 
+The console is a light, sidebar-led app: Inter for text, Roboto Mono for
+values, white cards on a grey page. Its design language follows the
+open-source Airbyte web app (no Airbyte name, logo or artwork is used).
+The fonts are bundled under `ha_control/static/fonts/` with their
+licences, so the console makes no third-party requests.
+
+The sidebar has a page per job, and the address keeps your place
+(`/ui/#/servers`). A badge counts what needs you: blocked conditions on
+Overview, firing alerts on Monitoring, and Setup until the cluster is
+configured, which is also where a fresh install opens.
+
+| Page | What is on it |
+| --- | --- |
+| Overview | headline numbers, Attention, Topology and the pooler |
+| Servers | Nodes and per-node health |
+| Replication | Switch primary and Add replica |
+| Monitoring | Alerts, the lag history and recent alert changes |
+| Setup | the guided build (also `ha-control init`) |
+| Credentials | the shared SSH key |
+| Activity | the audit trail of this console |
+
 - **Topology** — every node with its role, address, version, lag,
   `wal_log_hints`, checksums and whether it can be rewound, plus the
   pooler and which backend it thinks is the primary.

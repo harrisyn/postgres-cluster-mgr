@@ -25,6 +25,7 @@ const state = {
 /* ----------------------------------------------------------- utilities -- */
 
 const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 function esc(value) {
   if (value === null || value === undefined) return '';
@@ -138,6 +139,49 @@ function showConsole() {
   $('#login').hidden = true;
   $('#console').hidden = false;
   $('#tb-user').textContent = state.user || 'operator';
+  showPage(currentPage() || 'overview');
+}
+
+/*
+   Pages. Each sidebar entry shows one .page section; the hash keeps the
+   choice across reloads (#/servers). Every panel stays in the document,
+   so the loaders render into hidden pages too and switching is instant.
+*/
+
+const PAGES = {
+  overview: ['Cluster', 'Overview'],
+  servers: ['Cluster', 'Servers'],
+  replication: ['Cluster', 'Replication'],
+  monitoring: ['Cluster', 'Monitoring'],
+  setup: ['Manage', 'Setup'],
+  credentials: ['Manage', 'Credentials'],
+  activity: ['Manage', 'Activity'],
+};
+
+function currentPage() {
+  const m = /^#\/([a-z]+)/.exec(location.hash || '');
+  return m && PAGES[m[1]] ? m[1] : null;
+}
+
+function showPage(name) {
+  if (!PAGES[name]) name = 'overview';
+  $$('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== name; });
+  $$('.nav__item[data-nav]').forEach((a) => {
+    const on = a.dataset.nav === name;
+    a.classList.toggle('is-active', on);
+    if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  $('#page-crumbs').textContent = PAGES[name][0];
+  $('#page-title').textContent = PAGES[name][1];
+  document.title = `${PAGES[name][1]} · HA Control`;
+}
+
+function setBadge(page, count, info) {
+  const b = $(`#badge-${page}`);
+  if (!b) return;
+  b.hidden = !count;
+  b.textContent = count ? String(count) : '';
+  b.classList.toggle('nav__badge--info', !!info);
 }
 
 function renderLoginStatus(status) {
@@ -212,6 +256,27 @@ function renderTop(d) {
 
   $('#tb-state').innerHTML = chips.join('');
   $('#tb-cluster').textContent = `${d.primary} · ${d.nodes.length} nodes`;
+  renderStats(d);
+  const blocked = (d.assessments || []).filter((a) => a.severity === 'blocked').length;
+  setBadge('overview', blocked);
+}
+
+function renderStats(d) {
+  const box = $('#overview-stats');
+  if (!box) return;
+  const replicas = d.nodes.filter((n) => n.reachable && !n.writable);
+  const lags = replicas.map((n) => n.lag_bytes).filter((v) => typeof v === 'number');
+  const worst = lags.length ? Math.max(...lags) : null;
+  const up = d.nodes.filter((n) => n.reachable).length;
+  const firing = state.monitor && state.monitor.data ? (state.monitor.data.firing || []).length : null;
+  const tile = (k, v, cls) => `<div class="stat"><span class="stat__k">${esc(k)}</span><span class="stat__v ${cls || ''}">${esc(v)}</span></div>`;
+  box.innerHTML = [
+    tile('Primary', d.actual_primary || 'none', d.actual_primary ? '' : 'is-bad'),
+    tile('Nodes reachable', `${up} of ${d.nodes.length}`, up === d.nodes.length ? 'is-ok' : 'is-warn'),
+    tile('Replicas', String(replicas.length), replicas.length ? '' : 'is-warn'),
+    tile('Worst lag', worst === null ? '—' : bytes(worst), worst === null ? '' : (worst > 16 * 1024 * 1024 ? 'is-warn' : 'is-ok')),
+    tile('Alerts firing', firing === null ? '—' : String(firing), firing ? 'is-bad' : (firing === 0 ? 'is-ok' : '')),
+  ].join('');
 }
 
 function renderRail(d) {
@@ -1260,7 +1325,7 @@ function startActivityPoll() {
 
 state.setup = {
   info: null, form: null, detected: null, plan: null, job: null,
-  poll: null, hidden: false, busy: false, error: null,
+  poll: null, busy: false, error: null,
 };
 
 function setupDefaults(info) {
@@ -1285,9 +1350,8 @@ async function loadSetup() {
     const info = await api('/api/setup');
     state.setup.info = info;
     if (!state.setup.form) state.setup.form = setupDefaults(info);
-    if (state.setup.hidden === false && info.configured && !state.setup.touched) {
-      state.setup.hidden = true;
-    }
+    if (!info.configured && !currentPage()) location.hash = '#/setup';
+    setBadge('setup', info.configured ? 0 : 1, true);
     renderSetup();
   } catch (err) {
     if (err.status !== 401) toast(err.message, 'bad');
@@ -1352,11 +1416,9 @@ function renderSetup() {
   const info = st.info;
   if (!info) return;
   panel.hidden = false;
-  $('#btn-setup-toggle').textContent = st.hidden ? 'Open' : 'Hide';
   $('#setup-note').textContent = info.configured
     ? `Configured: PostgreSQL ${info.pg_version}, verify-full TLS. Re-run it to add replicas or the pooler.`
-    : 'Build the cluster: install or adopt PostgreSQL, harden it, add replicas and the pooler';
-  if (st.hidden) { body.innerHTML = ''; return; }
+    : 'Install or adopt PostgreSQL, harden it, add replicas and the pooler';
 
   if (st.job) { body.innerHTML = renderSetupJob(st.job); return; }
   if (st.plan) { body.innerHTML = renderSetupPlan(st.plan); return; }
@@ -1602,7 +1664,6 @@ function onSetupInput(ev) {
   const rep = t.getAttribute('data-setup-replica');
   const pool = t.getAttribute('data-setup-pooler');
   if (!key && !rep && !pool) return false;
-  state.setup.touched = true;
   if (rep) {
     f.replicas = t.checked ? Array.from(new Set(f.replicas.concat([rep])))
       : f.replicas.filter((r) => r !== rep);
@@ -1701,6 +1762,8 @@ async function loadMonitor() {
   try {
     state.monitor.data = await api(`/api/monitor?window=${state.monitor.window}`);
     renderMonitor();
+    setBadge('monitoring', (state.monitor.data.firing || []).length);
+    if (state.status) renderStats(state.status);
   } catch (err) {
     if (err.status !== 401) { state.monitor.data = null; renderMonitor(); }
   }
@@ -1791,12 +1854,6 @@ document.addEventListener('DOMContentLoaded', () => {
   // Clicks that need the current plan.
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
-    if (sb('#btn-setup-toggle')) {
-      state.setup.hidden = !state.setup.hidden;
-      state.setup.touched = true;
-      renderSetup();
-      return;
-    }
     if (sb('#btn-monitor-window')) {
       state.monitor.window = state.monitor.window === 3600 ? 86400 : 3600;
       loadMonitor();
@@ -1862,6 +1919,8 @@ document.addEventListener('DOMContentLoaded', () => {
       loadStatus(true);
     }
   });
+
+  window.addEventListener('hashchange', () => showPage(currentPage() || 'overview'));
 
   boot();
 });
