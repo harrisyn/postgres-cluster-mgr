@@ -331,3 +331,11 @@ def test_the_api_never_returns_the_password(client, cluster_file,
     client.login()
     _, body = client.get("/api/status")
     assert "correct horse battery" not in json.dumps(body)
+
+
+def test_healthz_reports_the_revision_for_the_deploy_check(client, monkeypatch):
+    from ha_control import api
+    monkeypatch.setattr(api, "REVISION", "0123456789abcdef0123456789abcdef01234567")
+    status, body = client.get("/healthz")
+    assert status == 200
+    assert body["revision"] == "0123456789abcdef0123456789abcdef01234567"

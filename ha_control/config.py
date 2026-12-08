@@ -30,6 +30,15 @@ ROLE_PRIMARY = "primary"
 ROLE_REPLICA = "replica"
 
 
+# libpq sslmodes the control plane accepts. `disable` and `allow`
+# would let a connection carry passwords and WAL in the clear, so they
+# are refused outright.
+SSLMODES = ("prefer", "require", "verify-ca", "verify-full")
+# The modes that check the server's certificate against a CA.
+VERIFYING_SSLMODES = ("verify-ca", "verify-full")
+DEFAULT_SSLMODE = "prefer"
+
+
 class ConfigError(ValueError):
     """The configuration is not usable as written."""
 
@@ -56,6 +65,16 @@ class Node:
     # this one. If it is not set, the app refuses to perform any
     # mutating operation on this node.
     admin_user: str | None = None
+    # The cluster's TLS policy, copied onto each node when the cluster
+    # is loaded (see `_apply_tls`). Not part of a node's definition.
+    sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
+    sslrootcert: str | None = field(default=None, repr=False, compare=False)
+
+    def _tls(self) -> str:
+        out = f"sslmode={self.sslmode}"
+        if self.sslrootcert:
+            out += f" sslrootcert={self.sslrootcert}"
+        return out
 
     @property
     def is_service(self) -> bool:
@@ -71,7 +90,7 @@ class Node:
         # which is committed and readable.
         return (
             f"host={self.host} port={self.port} dbname={database} "
-            f"user={self.superuser} sslmode=prefer "
+            f"user={self.superuser} {self._tls()} "
             f"connect_timeout=5 application_name=ha-control"
         )
 
@@ -80,7 +99,7 @@ class Node:
         user = self.admin_user or self.superuser
         return (
             f"host={self.host} port={self.port} dbname={database} "
-            f"user={user} sslmode=prefer "
+            f"user={user} {self._tls()} "
             f"connect_timeout=5 application_name=ha-control"
         )
 
@@ -99,11 +118,16 @@ class Pooler:
     admin_db: str = "pgdog_admin"
     admin_user: str = "pgdog_admin"
     enabled: bool = True
+    sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
+    sslrootcert: str | None = field(default=None, repr=False, compare=False)
 
     def dsn(self) -> str:
+        tls = f"sslmode={self.sslmode}"
+        if self.sslrootcert:
+            tls += f" sslrootcert={self.sslrootcert}"
         return (
             f"host={self.host} port={self.port} dbname={self.admin_db} "
-            f"user={self.admin_user} sslmode=prefer "
+            f"user={self.admin_user} {tls} "
             f"connect_timeout=5 application_name=ha-control"
         )
 
@@ -116,6 +140,12 @@ class Cluster:
     max_lag_bytes: int = 16 * 1024 * 1024
     backup_dir: str = "/var/backups/ha-control"
     ssh_key_override: str | None = None
+    # TLS for every connection the control plane makes. A cluster
+    # written before this existed has no `tls:` section and keeps
+    # `prefer` - encrypted when the server offers it, never verified -
+    # and the console flags that. New clusters should use verify-full.
+    sslmode: str = DEFAULT_SSLMODE
+    ssl_root_cert: str | None = None
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -188,6 +218,24 @@ class Cluster:
                 v.pg_ident(self.pooler.admin_db, "pooler admin database")
             except v.ValidationError as exc:
                 raise ConfigError(f"pooler {self.pooler.name!r}: {exc}") from None
+
+        if self.sslmode not in SSLMODES:
+            raise ConfigError(
+                f"sslmode {self.sslmode!r} is not allowed; use one of "
+                f"{', '.join(SSLMODES)} (disable and allow send passwords "
+                "and data in the clear)"
+            )
+        if self.ssl_root_cert:
+            try:
+                v.safe_path(self.ssl_root_cert, "tls root_cert")
+            except v.ValidationError as exc:
+                raise ConfigError(str(exc)) from None
+        if self.sslmode in VERIFYING_SSLMODES and not self.ssl_root_cert:
+            raise ConfigError(
+                f"sslmode {self.sslmode} checks the server certificate, so "
+                "tls.root_cert (or HA_CONTROL_PG_SSLROOTCERT) has to name "
+                "the CA certificate to check it against"
+            )
 
         if self.max_lag_bytes <= 0:
             raise ConfigError("max_lag_bytes must be positive")
@@ -270,7 +318,23 @@ def _apply_env(cluster: Cluster) -> Cluster:
     cluster.backup_dir = (os.environ.get("HA_CONTROL_BACKUP_DIR")
                           or cluster.backup_dir)
     cluster.ssh_key_override = os.environ.get("HA_CONTROL_SSH_KEY")
+    cluster.sslmode = (os.environ.get("HA_CONTROL_PG_SSLMODE", "").strip()
+                       or cluster.sslmode)
+    cluster.ssl_root_cert = (
+        os.environ.get("HA_CONTROL_PG_SSLROOTCERT", "").strip()
+        or cluster.ssl_root_cert)
+    _apply_tls(cluster)
     return cluster
+
+
+def _apply_tls(cluster: Cluster) -> None:
+    """Copy the cluster's TLS policy onto every connection it builds."""
+    for n in cluster.nodes:
+        n.sslmode = cluster.sslmode
+        n.sslrootcert = cluster.ssl_root_cert
+    if cluster.pooler is not None:
+        cluster.pooler.sslmode = cluster.sslmode
+        cluster.pooler.sslrootcert = cluster.ssl_root_cert
 
 
 def load_yaml(path: str | Path | None = None) -> Cluster:
@@ -305,6 +369,12 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
         max_lag_bytes=int(raw.get("max_lag_bytes", 16 * 1024 * 1024)),
         backup_dir=raw.get("backup_dir", "/var/backups/ha-control"),
     )
+    tls = raw.get("tls") or {}
+    if not isinstance(tls, dict):
+        raise ConfigError(f"{p}: 'tls' has to be a mapping")
+    cluster.sslmode = str(tls.get("sslmode") or DEFAULT_SSLMODE).strip()
+    cluster.ssl_root_cert = (str(tls["root_cert"]).strip()
+                             if tls.get("root_cert") else None)
     return _apply_env(cluster)
 
 
@@ -368,6 +438,10 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             if v:
                 entry[k] = v
         doc["nodes"].append(entry)
+    if cluster.sslmode != DEFAULT_SSLMODE or cluster.ssl_root_cert:
+        doc["tls"] = {"sslmode": cluster.sslmode}
+        if cluster.ssl_root_cert:
+            doc["tls"]["root_cert"] = cluster.ssl_root_cert
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

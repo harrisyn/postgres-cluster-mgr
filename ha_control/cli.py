@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, replicas
+from . import ops, pki, replicas, security
+from . import validate as v
 from .config import ConfigError
 
 # ANSI colours, disabled when not a tty.
@@ -303,6 +304,86 @@ def cmd_validate(args) -> int:
     return 0
 
 
+def cmd_tls_init_ca(args) -> int:
+    info = pki.CA().init(force=args.force)
+    print(GREEN(f"\n  CA created: {info.path}"))
+    print(DIM(f"  valid until {info.not_after}; the key stays in "
+              f"{pki.pki_dir()} (0600)"))
+    print(f"  Point the control plane at it with tls.root_cert: {info.path}\n")
+    return 0
+
+
+def cmd_tls_issue(args) -> int:
+    cluster = cfg.load(args.config)
+    names = [n.name for n in cluster.nodes] if args.all else (args.node or [])
+    if not names:
+        print(RED("\n  name a node with --node, or pass --all\n"))
+        return 2
+    ca = pki.CA()
+    for name in names:
+        node = cluster.node(name)
+        info = ca.issue_server(name, pki.node_hosts(node))
+        crt, key = ca.node_paths(name)
+        print(GREEN(f"  {name}: ") + f"{crt}  (valid for {', '.join(info.sans)};"
+              f" until {info.not_after})")
+    print(DIM("\n  Install each .crt/.key on its node (owned by postgres, key "
+              "0600), set ssl_cert_file / ssl_key_file / ssl_ca_file, and "
+              "reload.\n"))
+    return 0
+
+
+def cmd_tls_status(args) -> int:
+    cluster = cfg.load(args.config)
+    st = pki.CA().status([n.name for n in cluster.nodes])
+    print(BOLD(f"\n  PKI in {st['dir']}"))
+    print(f"  client sslmode: {cluster.sslmode}"
+          + (f", root cert {cluster.ssl_root_cert}" if cluster.ssl_root_cert else ""))
+
+    def line(label, info):
+        if not info:
+            return f"  {label:<18} " + YELLOW("none")
+        colour = RED if info["days_left"] <= pki.RENEW_WITHIN_DAYS else GREEN
+        return (f"  {label:<18} " + colour(f"{info['days_left']} days left")
+                + DIM(f"  ({info['not_after']})"))
+    print(line("CA", st["ca"]))
+    for name, info in st["nodes"].items():
+        print(line(name, info))
+    print()
+    return 0
+
+
+def cmd_security_audit(args) -> int:
+    cluster = cfg.load(args.config)
+    findings = security.audit(cluster, now=0)  # never served from the cache
+    if not findings:
+        print(GREEN("\n  No findings.\n"))
+        return 0
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    print()
+    for f in sorted(findings, key=lambda f: order.get(f["level"], 9)):
+        colour = RED if f["level"] in ("critical", "high") else YELLOW
+        print(colour(f"  [{f['level']}] {f['title']}"))
+        print(DIM(f"      {f['detail']}"))
+    print()
+    return 1 if any(f["level"] in ("critical", "high") for f in findings) else 0
+
+
+def cmd_security_roles_sql(args) -> int:
+    print(security.roles_sql(args.monitor, args.admin, args.replicator))
+    return 0
+
+
+def cmd_security_hba(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        print(security.hba_conf(cluster, args.control_cidr, args.app_cidr,
+                                replicator=args.replicator))
+    except v.ValidationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -355,6 +436,37 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("validate", help="check the configuration")
     s.set_defaults(func=cmd_validate)
 
+    tls = sub.add_parser("tls", help="the cluster's certificate authority")
+    tsub = tls.add_subparsers(dest="tls_command", required=True)
+    s = tsub.add_parser("init-ca", help="create the cluster CA")
+    s.add_argument("--force", action="store_true",
+                   help="replace an existing CA (untrusts every certificate)")
+    s.set_defaults(func=cmd_tls_init_ca)
+    s = tsub.add_parser("issue", help="issue node server certificates")
+    s.add_argument("--node", action="append", help="a node (repeatable)")
+    s.add_argument("--all", action="store_true", help="every node")
+    s.set_defaults(func=cmd_tls_issue)
+    s = tsub.add_parser("status", help="the CA, the certificates, expiry")
+    s.set_defaults(func=cmd_tls_status)
+
+    sec = sub.add_parser("security", help="audit and hardened configuration")
+    ssub = sec.add_subparsers(dest="security_command", required=True)
+    s = ssub.add_parser("audit", help="audit TLS, password hashing, pg_hba")
+    s.set_defaults(func=cmd_security_audit)
+    s = ssub.add_parser("roles-sql",
+                        help="print SQL for least-privilege roles")
+    s.add_argument("--monitor", default="ha_monitor")
+    s.add_argument("--admin", default="ha_admin")
+    s.add_argument("--replicator", default="replicator")
+    s.set_defaults(func=cmd_security_roles_sql)
+    s = ssub.add_parser("hba", help="print a hardened pg_hba.conf")
+    s.add_argument("--control-cidr", action="append", required=True,
+                   help="the control plane's address, e.g. 10.0.0.10/32")
+    s.add_argument("--app-cidr", action="append",
+                   help="an application or pooler network (repeatable)")
+    s.add_argument("--replicator", default="replicator")
+    s.set_defaults(func=cmd_security_hba)
+
     return p
 
 
@@ -369,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     except ops.SwitchBlocked as exc:
         print(RED(f"\n  Switch blocked: {exc}\n"))
         return 2
-    except replicas.ReplicaError as exc:
+    except (replicas.ReplicaError, pki.PKIError, v.ValidationError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

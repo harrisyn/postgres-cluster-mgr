@@ -1,0 +1,164 @@
+"""Against a real PostgreSQL: verify-full TLS and the security audit.
+
+Runs when the PostgreSQL server binaries are installed (the GitHub
+runner has them; so does a Debian or Ubuntu host with the postgresql
+package). Skipped otherwise. As root, the server runs as `postgres`,
+because PostgreSQL refuses to run as root.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import pwd
+import shutil
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from ha_control import config as cfg
+from ha_control import pki
+from ha_control import security
+from ha_control import transport as t
+
+
+def _bindir() -> str | None:
+    found = sorted(glob.glob("/usr/lib/postgresql/*/bin/initdb")
+                   + glob.glob("/usr/pgsql-*/bin/initdb"))
+    if found:
+        return str(Path(found[-1]).parent)
+    w = shutil.which("initdb")
+    return str(Path(w).parent) if w else None
+
+
+BIN = _bindir()
+pytestmark = pytest.mark.skipif(
+    BIN is None or shutil.which("psql") is None,
+    reason="the PostgreSQL server binaries are not installed",
+)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _as_server_user(cmd: list[str]) -> list[str]:
+    if os.geteuid() != 0:
+        return cmd
+    try:
+        pwd.getpwnam("postgres")
+    except KeyError:
+        pytest.skip("running as root and there is no postgres user")
+    return ["runuser", "-u", "postgres", "--", *cmd]
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    # pytest's own temp root is 0700; the postgres user could not reach
+    # a directory under it when the tests run as root.
+    root = Path(tempfile.mkdtemp(prefix="ha-control-pg-"))
+    os.chmod(root, 0o755)
+    pkidir = root / "pki"
+    ca = pki.CA(pkidir)
+    ca.init()
+    ca.issue_server("local1", ["127.0.0.1", "localhost"])
+    data = root / "data"
+    port = _free_port()
+    if os.geteuid() == 0:
+        shutil.chown(root, "postgres")
+        for p in [pkidir, *pkidir.rglob("*")]:
+            shutil.chown(p, "postgres")
+    os.chmod(pkidir, 0o711)
+    os.chmod(pkidir / "ca.crt", 0o644)
+
+    subprocess.run(_as_server_user([f"{BIN}/initdb", "-D", str(data), "-A",
+                                    "trust", "-U", "postgres"]),
+                   check=True, capture_output=True)
+    with open(data / "postgresql.conf", "a") as f:
+        f.write(
+            "ssl = on\n"
+            f"ssl_cert_file = '{pkidir}/nodes/local1.crt'\n"
+            f"ssl_key_file = '{pkidir}/nodes/local1.key'\n"
+            f"port = {port}\n"
+            f"unix_socket_directories = '{root}'\n"
+            "listen_addresses = '127.0.0.1'\n"
+            "password_encryption = md5\n"
+        )
+    with open(data / "pg_hba.conf", "a") as f:
+        f.write("hostssl all all 10.0.0.0/8 trust\n"
+                "host all all 192.168.0.0/16 md5\n")
+    subprocess.run(_as_server_user([f"{BIN}/pg_ctl", "-D", str(data), "-l",
+                                    str(root / "log"), "-w", "start"]),
+                   check=True, capture_output=True)
+    yield {"port": port, "ca": str(pkidir / "ca.crt"), "root": root}
+    subprocess.run(_as_server_user([f"{BIN}/pg_ctl", "-D", str(data), "-m",
+                                    "fast", "stop"]), capture_output=True)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _node(server, host="127.0.0.1", rootcert=None, sslmode="verify-full"):
+    return cfg.Node(name="local1", host=host, port=server["port"],
+                    superuser="postgres", admin_user="postgres",
+                    sslmode=sslmode, sslrootcert=rootcert or server["ca"])
+
+
+def test_verify_full_connects_with_the_issued_certificate(server):
+    n = _node(server)
+    r = t.query(n.dsn(), "SELECT ssl, version FROM pg_stat_ssl "
+                         "WHERE pid = pg_backend_pid()")
+    assert r.rows[0][0] == "t"
+    assert r.rows[0][1].startswith("TLSv1.")
+
+
+def test_verify_full_also_accepts_the_dns_name(server):
+    n = _node(server, host="localhost")
+    assert t.scalar(n.dsn(), "SELECT 1") == "1"
+
+
+def test_verify_full_refuses_a_server_signed_by_another_ca(server, tmp_path):
+    other = pki.CA(tmp_path / "other")
+    other.init()
+    n = _node(server, rootcert=str(other.cert_path))
+    with pytest.raises(t.SQLError):
+        t.scalar(n.dsn(), "SELECT 1")
+
+
+def test_the_audit_finds_what_is_wrong_with_a_real_server(server):
+    titles = {f["id"].split("-local1")[0]: f["level"]
+              for f in security.audit_node(_node(server))}
+    assert titles["security-pwenc"] == "high"
+    assert any(k.startswith("security-hba-trust") for k in titles)
+    assert any(k.startswith("security-hba-md5") for k in titles)
+    assert any(k.startswith("security-hba-nossl") for k in titles)
+    # The loopback rules initdb writes are not network exposure.
+    for f in security.audit_node(_node(server)):
+        assert "127.0.0.1" not in f["detail"] and "::1" not in f["detail"]
+
+
+def test_the_generated_roles_apply_twice_and_least_privilege_holds(server):
+    dsn = (f"host={server['root']} port={server['port']} user=postgres "
+           "dbname=postgres")
+    sql = security.roles_sql()
+    for _ in range(2):  # idempotent
+        subprocess.run(["psql", dsn, "-v", "ON_ERROR_STOP=1", "-q", "-f", "-"],
+                       input=sql, text=True, check=True, capture_output=True)
+    r = t.query(dsn, "SELECT rolname, rolsuper, rolreplication FROM pg_roles "
+                     "WHERE rolname IN ('ha_monitor','ha_admin','replicator') "
+                     "ORDER BY rolname")
+    assert r.rows == [("ha_admin", "f", "t"), ("ha_monitor", "f", "f"),
+                      ("replicator", "f", "t")]
+    # The admin role can read pg_hba for the audit; the monitor cannot.
+    admin = cfg.Node(name="local1", host=str(server["root"]),
+                     port=server["port"], superuser="ha_admin",
+                     admin_user="ha_admin", sslmode="prefer")
+    ids = [f["id"] for f in security.audit_node(admin)]
+    assert not any("hba-unreadable" in i for i in ids)
+    monitor = cfg.Node(name="local1", host=str(server["root"]),
+                       port=server["port"], superuser="ha_monitor",
+                       admin_user="ha_monitor", sslmode="prefer")
+    ids = [f["id"] for f in security.audit_node(monitor)]
+    assert any("hba-unreadable" in i for i in ids)

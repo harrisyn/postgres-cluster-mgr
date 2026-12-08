@@ -356,6 +356,77 @@ one truncated key, and it is the safe way round: a key that is not
 shown is better than a key that is.
 
 
+## TLS and the security audit
+
+### Certificate-checked connections
+
+Every connection the control plane makes - to each node and to the
+pooler - uses the cluster's TLS policy:
+
+```yaml
+tls:
+  sslmode: verify-full                         # prefer | require | verify-ca | verify-full
+  root_cert: /etc/ha-control/secrets/pki/ca.crt
+```
+
+`HA_CONTROL_PG_SSLMODE` and `HA_CONTROL_PG_SSLROOTCERT` override it.
+`disable` and `allow` are refused, and `verify-ca` / `verify-full`
+refuse to load without a root certificate. A topology with no `tls:`
+section keeps `prefer` - encrypted when the server offers it, never
+verified - so an existing deployment keeps working, and the console
+shows it as a security finding until it moves to `verify-full`.
+
+### The cluster CA
+
+Nodes are usually reached by private IP, which no public CA signs, so
+the control plane can run its own:
+
+```bash
+ha-control tls init-ca          # once; the key stays in the secrets volume (0600)
+ha-control tls issue --all      # a server certificate per node
+ha-control tls status           # what exists and when it expires
+```
+
+Each certificate names the node's `host`, its `public_host` and its
+name, so `verify-full` succeeds whichever one a client dials. Keys are
+ECDSA P-256; node certificates last 397 days, and the console warns 30
+days before any of them (or the CA) expires. Install each node's
+`.crt`/`.key` (owned by postgres, key 0600), point `ssl_cert_file` /
+`ssl_key_file` at them, reload, then switch the policy to
+`verify-full`. The provisioning step (next on the roadmap) does this
+for you.
+
+### The audit
+
+`ha-control security audit` - and the console's attention panel,
+refreshed every five minutes - checks each reachable node for:
+
+| Finding | Level |
+|---|---|
+| the control plane does not verify certificates | high |
+| `ssl = off` on a node | critical |
+| `ssl_min_protocol_version` below TLSv1.2 | medium |
+| `password_encryption` not `scram-sha-256` | high |
+| a `trust` rule for a network address | critical |
+| a `password` / `md5` rule | critical / high |
+| a `host` (not `hostssl`) rule that accepts logins over the network | high |
+
+Reading `pg_hba_file_rules` needs a superuser or an explicit grant to
+the admin role; `roles-sql` below includes it. The audit is read-only.
+
+### What hardened looks like
+
+```bash
+ha-control security roles-sql      # monitor, admin and replication roles, least privilege
+ha-control security hba --control-cidr 10.0.0.10/32 --app-cidr 10.0.1.0/24
+```
+
+`roles-sql` prints idempotent SQL with no passwords in it - you set
+them with `\password`, which hashes on the client. `hba` prints a
+`pg_hba.conf` that accepts only `scram-sha-256` over `hostssl` from
+the named networks and rejects everything else; it refuses `0.0.0.0/0`.
+Both print for review and change nothing.
+
 ## Design rules
 
 These are deliberate and should not be relaxed casually.
@@ -427,6 +498,8 @@ ha_control/            the application
   bootstrap.py         onboarding a node onto the shared key
   serverstatus.py      disk, memory, the PostgreSQL state and the log
   validate.py          the allow-lists for anything that reaches a shell, a DSN or SQL
+  pki.py               the cluster CA and the node certificates
+  security.py          the security audit, and the hardened roles and pg_hba
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)

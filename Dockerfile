@@ -23,6 +23,12 @@ VOLUME ["/backups", "/etc/ha-control/secrets", "/var/lib/ha-control"]
 
 ENV HA_CONTROL_CONFIG=/etc/ha-control/cluster.yaml
 
+# The commit this image was built from. /healthz reports it, so the
+# deploy check can wait for the new container instead of being
+# answered by the old one.
+ARG GIT_SHA=unknown
+ENV HA_CONTROL_REVISION=${GIT_SHA}
+
 EXPOSE 8080
 
 # The container runs the read-only status API. The CLI is invoked with
