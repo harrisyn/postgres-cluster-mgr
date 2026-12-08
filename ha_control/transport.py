@@ -199,8 +199,13 @@ def ssh_exec(
     timeout: int = 60,
     check: bool = True,
     password: str | None = None,
+    input: str | None = None,
 ) -> SSHResult:
     """Run a shell command on a remote host over SSH.
+
+    `input` is fed to the remote command's stdin. Anything secret - a
+    private key, a password verifier - goes this way, never in
+    `command`, which is visible in `ps` on both ends.
 
     The command must be passed to the remote shell as a **single**
     argument. Passing `["sh", "-c", command]` as separate argv elements
@@ -253,8 +258,10 @@ def ssh_exec(
         env["SSHPASS"] = password
 
     try:
+        extra = {"input": input} if input is not None else {}
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout, env=env,
+            **extra,
         )
     except subprocess.TimeoutExpired as exc:
         raise SSHError(f"ssh to {host} timed out after {timeout}s") from exc

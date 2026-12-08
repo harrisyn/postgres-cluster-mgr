@@ -36,23 +36,39 @@ def ensure_env() -> None:
             pass
 
 
+def _escape(field: str) -> str:
+    """A .pgpass field: ':' and '\\' are escaped with a backslash."""
+    return field.replace("\\", "\\\\").replace(":", "\\:")
+
+
 def write_entry(host: str, port: int, user: str, password: str,
                  path: Path | None = None) -> None:
-    """Add or replace one .pgpass line."""
+    """Add or replace one .pgpass line.
+
+    The file is rewritten through a temporary file created 0600, so the
+    passwords are never readable by anyone else, not even briefly.
+    """
     p = path or passfile_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    line = f"{host}:{port}:*:{user}:{password}"
-    lines = []
-    if p.exists():
-        lines = p.read_text().splitlines()
-    prefix = f"{host}:{port}:*:{user}:"
+    prefix = f"{_escape(host)}:{port}:*:{_escape(user)}:"
+    line = prefix + _escape(password)
+    lines = p.read_text().splitlines() if p.exists() else []
     kept = [ln for ln in lines if not ln.startswith(prefix)]
     kept.append(line)
-    p.write_text("\n".join(kept) + "\n")
+    tmp = p.with_name(p.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
+        os.write(fd, ("\n".join(kept) + "\n").encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+
+
+def writable() -> bool:
+    """Can the passfile be written? (The compose mounts it read-only.)"""
+    p = passfile_path()
+    target = p if p.exists() else p.parent
+    return os.access(target, os.W_OK)
 
 
 def has_entry(host: str, port: int, user: str,

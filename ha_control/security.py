@@ -229,7 +229,8 @@ ALTER ROLE {replicator} NOSUPERUSER NOCREATEDB NOCREATEROLE REPLICATION;
 def hba_conf(cluster: Cluster, control_cidrs: list[str],
              app_cidrs: list[str] | None = None,
              replicator: str = "replicator",
-             app_databases: list[str] | None = None) -> str:
+             app_databases: list[str] | None = None,
+             control_users: list[str] | None = None) -> str:
     """A pg_hba.conf that only accepts scram-sha-256 over TLS."""
     replicator = v.pg_ident(replicator, "replication role")
 
@@ -256,7 +257,8 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
     apps = [cidr(c) for c in app_cidrs or []]
     monitor = {n.superuser for n in cluster.nodes}
     admins = {n.admin_user for n in cluster.nodes if n.admin_user}
-    cp_users = ",".join(sorted(monitor | admins))
+    extra = {v.pg_ident(u, "role") for u in control_users or []}
+    cp_users = ",".join(sorted(monitor | admins | extra))
     dbs = ",".join(v.pg_ident(d, "database") for d in (
         app_databases or sorted({d for n in cluster.nodes for d in n.databases})
     )) or "all"

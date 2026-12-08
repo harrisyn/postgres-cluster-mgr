@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import ops, pki, replicas, security
+from . import ops, pki, provision, replicas, security
 from . import validate as v
 from .config import ConfigError
 
@@ -384,6 +384,24 @@ def cmd_security_hba(args) -> int:
     return 0
 
 
+def cmd_provision(args) -> int:
+    cluster = cfg.load(args.config)
+    p = provision.plan(cluster, args.node, args.version, args.control_cidr,
+                       args.app_cidr, role=args.role)
+    print()
+    for line in p.render().splitlines():
+        print(f"  {line}")
+    if not args.yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    print()
+    result = provision.execute(cluster, p,
+                               log=lambda m: print(DIM(f"  {m}")))
+    print(GREEN(f"\n  {result['node']} is running PostgreSQL "
+                f"{result['version']} as a {result['role']}.\n"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ha-control",
@@ -436,6 +454,20 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("validate", help="check the configuration")
     s.set_defaults(func=cmd_validate)
 
+    s = sub.add_parser("provision",
+                       help="install a PostgreSQL version on a node, hardened")
+    s.add_argument("--node", required=True, help="a node in the topology")
+    s.add_argument("--version", required=True, type=int,
+                   help=f"major version ({', '.join(map(str, provision.SUPPORTED_VERSIONS))})")
+    s.add_argument("--control-cidr", action="append", required=True,
+                   help="the control plane's address, e.g. 10.0.0.10/32")
+    s.add_argument("--app-cidr", action="append",
+                   help="an application or pooler network (repeatable)")
+    s.add_argument("--role", choices=["primary", "replica"],
+                   help="default: primary for the topology's primary")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_provision)
+
     tls = sub.add_parser("tls", help="the cluster's certificate authority")
     tsub = tls.add_subparsers(dest="tls_command", required=True)
     s = tsub.add_parser("init-ca", help="create the cluster CA")
@@ -481,7 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     except ops.SwitchBlocked as exc:
         print(RED(f"\n  Switch blocked: {exc}\n"))
         return 2
-    except (replicas.ReplicaError, pki.PKIError, v.ValidationError) as exc:
+    except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
+            provision.ProvisionError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

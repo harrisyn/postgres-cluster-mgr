@@ -356,6 +356,37 @@ one truncated key, and it is the safe way round: a key that is not
 shown is better than a key that is.
 
 
+## Installing PostgreSQL on a node
+
+```bash
+ha-control tls init-ca                     # once, if there is no CA yet
+ha-control provision --node db-1 --version 17 --control-cidr 10.0.0.10/32 \
+                     --app-cidr 10.0.1.0/24          # the plan
+ha-control provision ... --yes                       # do it
+```
+
+The node has to be in the topology and reachable over SSH as root.
+Debian and Ubuntu are supported; PostgreSQL 14 to 18.
+
+| Step | What happens |
+|---|---|
+| preflight | the OS, the architecture, what is installed already |
+| repository | the PGDG apt repository; its signing key is fetched over HTTPS and refused unless its fingerprint is the pinned `B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8` |
+| packages | `postgresql-<version>`; a primary's cluster is created with data checksums, a replica gets no cluster (add-replica clones one) |
+| tls | the node's certificate from the cluster CA, sent over SSH stdin into `/etc/postgresql-tls` (key 0600, owned by postgres) |
+| configuration | a `conf.d` drop-in (TLS 1.2+, `scram-sha-256`, `wal_log_hints`, replication, connection logging, `listen_addresses` limited to the node) and a `hostssl`-only `pg_hba.conf`; the old one is kept as a timestamped backup |
+| restart | the cluster's unit, enabled |
+| roles | `ha_monitor`, `ha_admin`, `replicator` with least privilege; passwords generated here, sent only as SCRAM verifiers, saved to the pgpass file (0600) |
+| verify | a connection with the cluster's TLS policy, checking TLS, `wal_log_hints`, `password_encryption` and the version |
+
+It stops at the first failed step and says which steps completed;
+every step checks before it changes, so it is safe to run again.
+Running it again also rotates the three role passwords. The pgpass
+file has to be writable for a primary: the compose mounts
+`/etc/ha-control/pgpass` read-only, so point `HA_CONTROL_PGPASSFILE`
+at a file in the secrets volume before provisioning from the
+container.
+
 ## TLS and the security audit
 
 ### Certificate-checked connections
@@ -500,6 +531,7 @@ ha_control/            the application
   validate.py          the allow-lists for anything that reaches a shell, a DSN or SQL
   pki.py               the cluster CA and the node certificates
   security.py          the security audit, and the hardened roles and pg_hba
+  provision.py         installing a PostgreSQL version on a node
   api.py               the HTTP surface: the console, the status API
   cli.py               the command line
   static/              the console itself (no build step, no CDN)

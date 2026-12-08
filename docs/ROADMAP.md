@@ -30,20 +30,20 @@ primary without ever producing two of them.
 
 ## The pull requests
 
-1. **Close the injection paths and fix the add-replica clone.**
+1. ✅ **Close the injection paths and fix the add-replica clone.** (#2)
    Every value that reaches a shell, a DSN or SQL is validated where
    it enters (YAML, store, API, CLI); ssh gets `--` before the
    destination; the add-replica clone runs as `postgres` and lets
    `pg_basebackup -R -S` write the standby config instead of a
    hand-written (and malformed) `postgresql.auto.conf`; `add-database`
    stops trying to `CREATE DATABASE` on a read-only replica.
-2. **TLS and roles everywhere.** A per-cluster internal CA (or a
+2. ✅ **TLS and roles everywhere.** (#3: TLS policy, CA, audit, generated roles and pg_hba) A per-cluster internal CA (or a
    supplied one), certificates per node, `sslmode` configurable with
    `verify-full` as the default for new clusters and a loud attention
    item on clusters still on `prefer`; a dedicated `replicator` role
    with `REPLICATION` only; a generated, hardened `pg_hba.conf`
    (`hostssl` + `scram-sha-256`, explicit CIDRs, no `trust`).
-3. **Install PostgreSQL.** `ha-control provision --version 17` over
+3. 🚧 **Install PostgreSQL.** (`ha-control provision`) `ha-control provision --version 17` over
    SSH: PGDG repo with a pinned signing key, the chosen major version,
    `initdb --data-checksums`, `wal_log_hints = on`,
    `password_encryption = scram-sha-256`, TLS from PR 2, idempotent so

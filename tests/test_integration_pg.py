@@ -162,3 +162,25 @@ def test_the_generated_roles_apply_twice_and_least_privilege_holds(server):
                        admin_user="ha_monitor", sslmode="prefer")
     ids = [f["id"] for f in security.audit_node(monitor)]
     assert any("hba-unreadable" in i for i in ids)
+
+
+def test_our_scram_verifier_matches_what_postgres_computes(server):
+    """PostgreSQL hashes 'pw' itself; ours, with its salt, must be identical."""
+    import base64
+    from ha_control import provision
+    dsn = (f"host={server['root']} port={server['port']} user=postgres "
+           "dbname=postgres")
+    t.execute(dsn, "SET password_encryption = 'scram-sha-256'; "
+                   "DROP ROLE IF EXISTS scram_probe; "
+                   "CREATE ROLE scram_probe LOGIN PASSWORD 'correct horse'")
+    theirs = t.scalar(dsn, "SELECT rolpassword FROM pg_authid "
+                           "WHERE rolname = 'scram_probe'")
+    iters, salt = theirs.split("$")[1].split(":")
+    ours = provision.scram_verifier("correct horse", int(iters),
+                                    base64.b64decode(salt))
+    assert ours == theirs
+    # And a verifier we send is stored as is: the password never travels.
+    mine = provision.scram_verifier("another one")
+    t.execute(dsn, f"ALTER ROLE scram_probe PASSWORD '{mine}'")
+    assert t.scalar(dsn, "SELECT rolpassword FROM pg_authid "
+                         "WHERE rolname = 'scram_probe'") == mine
