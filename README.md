@@ -722,6 +722,42 @@ Verified against real PostgreSQL 16: a copy of one database out of two,
 live inserts arriving, matching row counts per table, a resync, and a
 remove that left no slot behind.
 
+## Credentials
+
+The Credentials page (and `ha-control credentials`) lists every login
+ha-control holds, and never shows a password: each one appears as a
+12-digit fingerprint (the start of its SHA-256), when it was last set,
+and where it is used.
+
+**Control-plane roles** (`ha_monitor`, `ha_admin`, `replicator`, and
+`ha_logical` once there are read copies) can be rotated. A rotation:
+
+1. generates a new 256-bit random password and sets it on the primary
+   as a SCRAM verifier (PostgreSQL never receives the password itself;
+   replication carries the verifier to every replica),
+2. saves it to the control plane's pgpass file for every node,
+3. for `replicator` and `ha_logical`, rewrites the 0600 passfile the
+   servers themselves read (sent base64 on stdin, never on a command
+   line), and
+4. proves it works: a fresh login for the control-plane roles, every
+   replica back to streaming for `replicator`.
+
+Open connections keep working, and replicas reconnect on their own.
+The role's name has to be typed to confirm.
+
+**App logins** are the logins your applications use through PgDog. A
+new login gets CONNECT on one database and nothing else. Its password
+is shown once, in the response to the request that made it (TLS,
+`Cache-Control: no-store`), and never again: not in the job log, the
+activity log or any later page. It is cleared if you leave the page.
+Giving a login a new password, or removing it, needs its name typed.
+Removing revokes the database grants ha-control made and drops the
+role; if it still owns tables, the drop is refused rather than taking
+the data with it.
+
+The SSH key panel below manages the one shared key pair every server
+is reached with (see The credential bootstrap).
+
 ## PgDog
 
 ```bash
@@ -1022,6 +1058,8 @@ ha-control add-replica --name <n> --host <h> [--port p] [--cluster-name c]
 ha-control rejoin <node> [--method rewind|reclone]
 ha-control sync-check [--wait s] [--json]
 ha-control copy list|add|counts|resync|remove   # read copies of chosen databases
+ha-control credentials list     # every database credential, by fingerprint
+ha-control credentials rotate <role> [--yes]    # new password, rolled out everywhere
 ha-control remove-replica --name <n>
 ha-control add-database --name <db>   # check it reached every replica
 ha-control validate             # check the configuration

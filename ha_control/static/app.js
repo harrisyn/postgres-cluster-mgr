@@ -20,6 +20,7 @@ const state = {
   replicaPlan: null,
   job: null,
   poll: null,
+  creds: { data: null, rotate: null, remove: null, shown: null, rekey: null },
 };
 
 /* ----------------------------------------------------------- utilities -- */
@@ -166,6 +167,8 @@ function currentPage() {
 
 function showPage(name) {
   if (!PAGES[name]) name = 'overview';
+  // A password shown once does not survive leaving the page.
+  if (name !== 'credentials' && state.creds.shown) { state.creds.shown = null; renderAppLogins(); }
   $$('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== name; });
   $$('.nav__item[data-nav]').forEach((a) => {
     const on = a.dataset.nav === name;
@@ -673,7 +676,7 @@ function renderJob(kind, job) {
   return `
     <div class="plan">
       <div class="plan__head">
-        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
+        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', rotate: 'Rotating', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
         ${stateChip}
       </div>
       <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
@@ -704,6 +707,8 @@ function renderPanelFor(kind) {
   else if (kind === 'add-replica') renderReplicaPanel(state.status);
   else if (kind === 'rejoin') renderRejoinPanel(state.status);
   else if (kind === 'bootstrap') loadCredentials();
+  else if (kind === 'rotate') renderDbRoles();
+  else if (String(kind).startsWith('read-copy')) { renderCopies(); renderCopyAdd(); }
 }
 
 function pollJob(jobId, kind) {
@@ -1229,7 +1234,149 @@ async function sharedKeyAction(action) {
   }
 }
 
+/* ------------------------------------------------- database credentials -- */
+
+async function loadDbCreds() {
+  try {
+    state.creds.data = await api('/api/credentials/inventory');
+  } catch (err) {
+    const b = $('#dbroles-body');
+    if (b) b.innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+    return;
+  }
+  renderDbRoles(); renderAppLogins();
+}
+
+function setAt(value) {
+  if (!value) return 'unknown';
+  const secs = Date.parse(value) / 1000;
+  return Number.isFinite(secs) ? `${ago(secs)}` : esc(value);
+}
+
+function renderDbRoles() {
+  const body = $('#dbroles-body');
+  const d = state.creds.data;
+  if (!body) return;
+  if (state.job && state.job.action === 'rotate') { body.innerHTML = renderJob('rotate', state.job); return; }
+  if (!d) { body.innerHTML = '<div class="skeleton" style="height:120px"></div>'; return; }
+  const plan = state.creds.rotate;
+  const rows = d.roles.map((r) => `
+    <div class="noderow">
+      <span class="noderow__name">${esc(r.role)}</span>
+      <span class="noderow__addr">${r.stored
+        ? `<span class="chip chip--ok"><i class="chip__dot"></i>stored</span> <code class="fp" title="first 12 hex digits of the SHA-256 of the password">${esc(r.fingerprint)}</code>`
+        : '<span class="chip"><i class="chip__dot"></i>not managed here</span>'}</span>
+      <span class="noderow__meta">${esc(r.used_for)}${r.stored ? ` · set ${setAt(r.set_at)}` : ''}</span>
+      ${!state.readOnly && r.rotatable ? `<button class="btn btn--secondary btn--sm" data-rotate="${esc(r.role)}">Rotate</button>` : '<span></span>'}
+    </div>`).join('');
+  const pooler = d.pooler ? `
+    <div class="noderow">
+      <span class="noderow__name">PgDog admin</span>
+      <span class="noderow__addr">${d.pooler_admin.stored
+        ? `<span class="chip chip--ok"><i class="chip__dot"></i>stored</span> <code class="fp">${esc(d.pooler_admin.fingerprint)}</code>`
+        : '<span class="chip chip--warn"><i class="chip__dot"></i>not set</span>'}</span>
+      <span class="noderow__meta">the pooler's admin console; renewed on every PgDog deploy</span><span></span>
+    </div>` : '';
+  let planBox = '';
+  if (plan) {
+    const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
+    planBox = `
+      <div class="plan" style="margin-top:15px">
+        <div class="plan__head">
+          <span class="plan__title">Rotate ${esc(plan.role)}</span>
+          <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+        </div>
+        <ol class="plan__steps">${stepList(plan.steps)}</ol>
+        ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
+      </div>
+      <div class="confirm">
+        <label class="confirm__label" for="rotate-confirm">A new random password replaces the old one everywhere it is used. Type <b>${esc(plan.role)}</b> to confirm</label>
+        <div class="confirm__row">
+          <input class="field__input" id="rotate-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(plan.role)}">
+          <button class="btn btn--danger" id="btn-rotate-execute" disabled>Rotate</button>
+          <button class="btn btn--ghost btn--sm" data-rotate-cancel="1">Cancel</button>
+        </div>
+      </div>`;
+  }
+  body.innerHTML = `
+    <div class="noderows noderows--creds">${rows}${pooler}</div>
+    ${planBox}
+    <p class="hint">Passwords are 256-bit random values stored on the app host in
+      <code>${esc(d.passfile)}</code> (mode 0600). PostgreSQL only ever receives a
+      SCRAM verifier, and the servers read their copies from passfiles, so no password
+      appears in a command line, a connection string or a log.</p>`;
+}
+
+function renderAppLogins() {
+  const body = $('#applogins-body');
+  const d = state.creds.data;
+  if (!body || !d) return;
+  const shown = state.creds.shown;
+  const shownBox = shown ? `
+    <div class="subpanel subpanel--secret">
+      <p class="micro">${shown.rekeyed ? 'New password for' : 'Password for'} ${esc(shown.name)} — shown once</p>
+      <div class="secretrow">
+        <code class="secret" id="app-secret">${esc(shown.password)}</code>
+        <button class="btn btn--secondary btn--sm" id="btn-secret-copy">Copy</button>
+        <button class="btn btn--ghost btn--sm" id="btn-secret-hide">I have saved it</button>
+      </div>
+      <p class="hint">Connect through PgDog as <code>${esc(shown.name)}</code> to <code>${esc(shown.database)}</code>.
+        This page will not show the password again; it can only be replaced.</p>
+    </div>` : '';
+  const act = state.creds.remove;
+  const rows = d.apps.map((a) => `
+    <div class="noderow">
+      <span class="noderow__name">${esc(a.name)}</span>
+      <span class="noderow__addr"><span class="chip">${esc(a.database)}</span> <code class="fp">${esc(a.fingerprint || '—')}</code></span>
+      <span class="noderow__meta">set ${setAt(a.set_at)}</span>
+      ${state.readOnly ? '<span></span>' : `<span class="actions" style="margin:0">
+        <button class="btn btn--secondary btn--sm" data-app-rekey="${esc(a.name)}" data-app-db="${esc(a.database)}">New password</button>
+        <button class="btn btn--ghost btn--sm" data-app-remove="${esc(a.name)}">Remove</button></span>`}
+    </div>
+    ${act && act.name === a.name ? `
+    <div class="confirm">
+      <label class="confirm__label" for="app-confirm">${act.kind === 'rekey'
+        ? 'A new password stops every app that still uses the old one. Type'
+        : 'Remove drops the login from the database and from PgDog. Type'} <b>${esc(a.name)}</b> to confirm</label>
+      <div class="confirm__row">
+        <input class="field__input" id="app-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(a.name)}">
+        <button class="btn btn--danger" id="btn-app-execute" disabled>${act.kind === 'rekey' ? 'Replace the password' : 'Remove'}</button>
+        <button class="btn btn--ghost btn--sm" data-app-cancel="1">Cancel</button>
+      </div>
+    </div>` : ''}`).join('');
+  const dbs = (d.databases || []).map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
+  body.innerHTML = `
+    ${shownBox}
+    <div class="noderows noderows--creds">${rows || '<p class="hint" style="margin:0">No app logins yet.</p>'}</div>
+    ${state.readOnly ? '' : `
+    <div class="formgrid formgrid--inline" style="margin-top:15px">
+      <label class="field"><span class="field__label">Login name</span>
+        <input class="field__input" id="app-name" type="text" autocomplete="off" spellcheck="false" placeholder="shop_api"></label>
+      <label class="field"><span class="field__label">Database</span>
+        <select class="field__input" id="app-db">${dbs}</select></label>
+      <div class="actions" style="align-self:end"><button class="btn btn--primary btn--sm" id="btn-app-create">Create login</button></div>
+    </div>
+    <p class="hint">A new login gets CONNECT on one database and nothing else; grant table
+      privileges to it as you would for any role. ${d.pooler ? 'PgDog is updated in the same step.' : 'PgDog is not set up yet, so connect straight to the primary.'}</p>`}`;
+}
+
+async function appLogin(payload, btn) {
+  if (btn) busy(btn, true);
+  try {
+    const r = await api('/api/credentials/app', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    state.creds.shown = r;
+    state.creds.remove = null;
+    toast(`${r.name}: ${r.rekeyed ? 'new password set' : 'login created'}`, 'ok');
+    await loadDbCreds();
+  } catch (err) {
+    toast(err.message, 'bad');
+  } finally {
+    if (btn) busy(btn, false);
+  }
+}
+
 async function loadCredentials() {
+  loadDbCreds();
   try {
     const state = await api('/api/credentials');
     state.credentials = state;
@@ -2181,6 +2328,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-copy-create');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
     }
+    if (id === 'rotate-confirm') {
+      const btn = $('#btn-rotate-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== (state.creds.rotate ? state.creds.rotate.role : '');
+    }
+    if (id === 'app-confirm') {
+      const btn = $('#btn-app-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== (state.creds.remove ? state.creds.remove.name : '');
+    }
     if (id === 'copy-confirm') {
       const btn = $('#btn-copy-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.action ? state.copies.action.name : '');
@@ -2201,6 +2356,66 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
     if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('[data-rotate]')) {
+      const b = sb('[data-rotate]'); const role = b.getAttribute('data-rotate');
+      busy(b, true);
+      api('/api/credentials/rotate/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }) })
+        .then((p) => { state.creds.rotate = p; renderDbRoles(); })
+        .catch((err) => { toast(err.message, 'bad'); busy(b, false); });
+      return;
+    }
+    if (sb('[data-rotate-cancel]')) { state.creds.rotate = null; renderDbRoles(); return; }
+    if (sb('#btn-rotate-execute') && state.creds.rotate) {
+      const role = state.creds.rotate.role;
+      const confirm = (($('#rotate-confirm') || {}).value || '').trim();
+      state.creds.rotate = null;
+      api('/api/credentials/rotate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role, confirm }) })
+        .then((job) => {
+          state.job = job; renderDbRoles();
+          if (state.poll) clearInterval(state.poll);
+          state.poll = setInterval(async () => {
+            try { state.job = await api(`/api/jobs/${job.id}`); } catch (_) { clearInterval(state.poll); return; }
+            renderDbRoles();
+            if (state.job.state !== 'running') {
+              clearInterval(state.poll); state.poll = null;
+              toast(state.job.state === 'ok' ? `${role}: new password in use` : (state.job.error || 'the rotation failed'), state.job.state === 'ok' ? 'ok' : 'bad');
+              loadActivity(); loadDbCreds();
+            }
+          }, 1500);
+        })
+        .catch((err) => { toast(err.message, 'bad'); renderDbRoles(); });
+      return;
+    }
+    if (sb('#btn-app-create')) {
+      const name = (($('#app-name') || {}).value || '').trim();
+      const database = ($('#app-db') || {}).value || '';
+      if (!name) { toast('a login name is needed', 'warn'); return; }
+      appLogin({ name, database }, sb('#btn-app-create'));
+      return;
+    }
+    if (sb('[data-app-rekey]')) {
+      const b = sb('[data-app-rekey]');
+      state.creds.remove = { kind: 'rekey', name: b.getAttribute('data-app-rekey'), database: b.getAttribute('data-app-db') };
+      renderAppLogins(); return;
+    }
+    if (sb('[data-app-remove]')) { state.creds.remove = { kind: 'remove', name: sb('[data-app-remove]').getAttribute('data-app-remove') }; renderAppLogins(); return; }
+    if (sb('[data-app-cancel]')) { state.creds.remove = null; renderAppLogins(); return; }
+    if (sb('#btn-app-execute') && state.creds.remove) {
+      const a = state.creds.remove;
+      const confirm = (($('#app-confirm') || {}).value || '').trim();
+      if (a.kind === 'rekey') { appLogin({ name: a.name, database: a.database, confirm }, sb('#btn-app-execute')); return; }
+      busy(sb('#btn-app-execute'), true);
+      api('/api/credentials/app/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: a.name, confirm }) })
+        .then(() => { state.creds.remove = null; toast(`${a.name} removed`, 'ok'); loadDbCreds(); loadActivity(); })
+        .catch((err) => toast(err.message, 'bad'));
+      return;
+    }
+    if (sb('#btn-secret-copy')) {
+      const text = ($('#app-secret') || {}).textContent || '';
+      navigator.clipboard.writeText(text).then(() => toast('copied', 'ok'), () => toast('select the text and copy it', 'warn'));
+      return;
+    }
+    if (sb('#btn-secret-hide')) { state.creds.shown = null; renderAppLogins(); return; }
     if (sb('#btn-copies-refresh')) { loadCopies(); return; }
     if (sb('#btn-copy-preview')) { previewCopy(sb('#btn-copy-preview')); return; }
     if (sb('[data-copy-plan-cancel]')) { state.copies.plan = null; renderCopyAdd(); return; }

@@ -42,6 +42,7 @@ from . import pki as pki_mod
 from . import replicas
 from . import replication
 from . import logical as logical_mod
+from . import credentials as creds_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -912,6 +913,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logical":
             self._api_logical()
             return
+        if path == "/api/credentials/inventory":
+            self._api_cred_inventory()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -962,6 +966,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/logical/remove":
                 self._api_logical_change("remove")
                 return
+            if path == "/api/credentials/rotate/plan":
+                self._api_cred_rotate_plan()
+                return
+            if path == "/api/credentials/rotate":
+                self._api_cred_rotate()
+                return
+            if path == "/api/credentials/app":
+                self._api_cred_app()
+                return
+            if path == "/api/credentials/app/remove":
+                self._api_cred_app_remove()
+                return
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
                 return
@@ -997,7 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
                 replication.ReplicationError, logical_mod.LogicalError,
-                onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
+                creds_mod.CredentialError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1953,6 +1969,107 @@ class Handler(BaseHTTPRequestHandler):
 
         job = self.server.jobs.submit("rejoin", plan.node, run)
         self._json(202, job.view())
+
+    # -- database credentials --------------------------------------------
+
+    def _api_cred_inventory(self) -> None:
+        """Every database credential: stored or not, a fingerprint, when
+        it was set and where it is used. Never a password."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        cluster = cfg.load()
+        out = creds_mod.inventory(cluster)
+        out["databases"] = list(cluster.primary_node.databases)
+        out["pooler"] = bool(cluster.pooler is not None and cluster.pooler.enabled)
+        self._json(200, out)
+
+    def _api_cred_rotate_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        role = str(data.get("role") or "")
+        plan = creds_mod.plan_rotate(cfg.load(), role)
+        self._json(200, {"role": role, "confirm": role,
+                         "used_for": creds_mod.ROLES.get(role),
+                         "steps": [st.view() for st in plan.steps],
+                         "warnings": plan.warnings})
+
+    def _api_cred_rotate(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        role = str(data.get("role") or "")
+        cluster = cfg.load()
+        plan = creds_mod.plan_rotate(cluster, role)
+        if str(data.get("confirm") or "").strip() != role:
+            self._error(400, f"type the role ({role}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"rotating {role}'s password")
+            try:
+                out = creds_mod.rotate(cluster, plan,
+                                       log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"rotate -> {role}", "failed",
+                                         str(exc))
+                raise
+            self.server.activity.add(actor, f"rotate -> {role}", "ok",
+                                     "new password set and verified")
+            return out
+
+        job = self.server.jobs.submit("rotate", role, run)
+        self._json(202, job.view())
+
+    def _api_cred_app(self) -> None:
+        """Create or re-key an application login. The password is in this
+        one response (TLS, no-store) and nowhere else the browser sees:
+        not in the job log, not in the activity log, not in a later GET."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name = str(data.get("name") or "").strip()
+        database = str(data.get("database") or "").strip()
+        from . import pgdog
+        exists = name in pgdog.Credentials().users()
+        if exists and str(data.get("confirm") or "").strip() != name:
+            self._error(400, f"{name} already exists and a new password breaks "
+                             f"every app using the old one: type {name} to "
+                             "confirm")
+            return
+        cluster = cfg.load()
+        try:
+            password = creds_mod.app_login(cluster, name, database)
+        except pgdog.PgDogError as exc:
+            raise creds_mod.CredentialError(str(exc)) from exc
+        self.server.activity.add(sess.username or "operator",
+                                 f"app login {'re-key' if exists else 'create'}"
+                                 f" -> {name}", "ok",
+                                 f"CONNECT on {database}; fingerprint "
+                                 f"{creds_mod.fingerprint(password)}")
+        self._json(200, {"name": name, "database": database,
+                         "password": password,
+                         "fingerprint": creds_mod.fingerprint(password),
+                         "rekeyed": exists})
+
+    def _api_cred_app_remove(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name = str(data.get("name") or "").strip()
+        if str(data.get("confirm") or "").strip() != name or not name:
+            self._error(400, f"type the login ({name}) exactly to confirm")
+            return
+        msg = creds_mod.remove_app_login(cfg.load(), name)
+        self.server.activity.add(sess.username or "operator",
+                                 f"app login remove -> {name}", "ok", msg)
+        self._json(200, {"ok": True, "message": msg})
 
     # -- read copies (logical replication) -----------------------------
 

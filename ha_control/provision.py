@@ -522,7 +522,10 @@ def _clone_script(version: int, port: int, slot: str, conninfo: str,
         "    exit 6",
         "  fi",
         "fi",
-        f"if [ ! -d {etc} ]; then",
+        # A cluster dropped by hand can leave its config directory behind
+        # (backups, the drop-in): create the cluster whenever there is no
+        # postgresql.conf or no data directory.
+        f"if [ ! -f {etc}/postgresql.conf ] || [ ! -d {data} ]; then",
         f"  pg_createcluster -p {int(port)} {version} {cluster_name} >/dev/null",
         "fi",
         f"touch {marker}",
@@ -575,11 +578,12 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
                   f"WHERE slot_name = '{slot}')")
         return f"slot {slot} is on {primary.name}"
 
-    def clone() -> tuple[str, str]:
+    def clone() -> tuple:
         body = _repl_passfile(cluster)
         return (_clone_script(version, node.port, slot, conninfo,
                               node.pg_cluster),
-                base64.b64encode(body.encode()).decode() + "\n")
+                base64.b64encode(body.encode()).decode() + "\n",
+                lambda: copy_logins(primary, node))
 
     def drop_slot() -> None:
         try:
@@ -615,6 +619,21 @@ def _replica_steps(p: Plan, cluster: Cluster, node: Node, version: int,
                                   f"{primary.name}, then check it over TLS",
                         changes=False,
                         local=lambda: _verify_replica(primary, node, version)))
+
+
+def copy_logins(primary: Node, node: Node) -> list[str]:
+    """A replica holds the primary's roles, so the control plane logs in
+    to it with the same passwords: copy the primary's pgpass entries to
+    the replica's address. Without this, every check of a new replica
+    fails for want of a password."""
+    copied = []
+    for role in (*ROLE_NAMES.values(), "ha_logical"):
+        pw = pgpass.read_entry(primary.host, primary.port, role)
+        if pw and not pgpass.read_entry(node.host, node.port, role):
+            pgpass.write_entry(node.host, node.port, role, pw)
+            copied.append(role)
+    pgpass.ensure_env()
+    return copied
 
 
 def _hba_reload_script(version: int, hba: str,

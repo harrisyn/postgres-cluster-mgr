@@ -62,14 +62,17 @@ def _psql(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
     value, and `--csv` for the header so the column names survive.
     """
     cmd = [
-        "psql", dsn,
+        # -w: never prompt for a password. A missing pgpass entry is an
+        # error to report, not a prompt that hangs until the timeout.
+        "psql", "-w", dsn,
         "-v", "ON_ERROR_STOP=1",
         "--csv",
         "-c", sql,
     ]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd, capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
         raise SQLError("psql is not installed on this host") from exc
@@ -101,10 +104,11 @@ def scalar(dsn: str, sql: str, timeout: int = 30):
 
 def execute(dsn: str, sql: str, timeout: int = 60) -> str:
     """Run a statement that returns nothing. Returns stdout."""
-    cmd = ["psql", dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql]
+    cmd = ["psql", "-w", dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd, capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         raise SQLError(f"statement timed out after {timeout}s") from exc

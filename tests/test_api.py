@@ -637,3 +637,66 @@ def test_read_copies_list_and_refuse_unknown(client, cluster_file, fake_cluster)
     status, body = client.post("/api/logical/plan", {
         "name": "reports", "host": "10.1.0.9", "databases": ["appdb"]})
     assert status == 409 and "version" in body["error"]
+
+
+def test_credential_endpoints_need_a_session_and_the_csrf_token(client, cluster_file,
+                                                                fake_cluster):
+    assert client.get("/api/credentials/inventory")[0] == 401
+    paths = ("/api/credentials/rotate/plan", "/api/credentials/rotate",
+             "/api/credentials/app", "/api/credentials/app/remove")
+    for path in paths:
+        assert client.post(path, {"role": "replicator"})[0] == 401, path
+    client.login()
+    client.csrf = "wrong"
+    for path in paths:
+        assert client.post(path, {"role": "replicator"})[0] == 403, path
+
+
+def test_the_credential_inventory_shows_fingerprints_only(client, cluster_file,
+                                                          fake_cluster, monkeypatch,
+                                                          tmp_path):
+    from ha_control import secrets as pgpass
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    pgpass.write_entry("10.1.0.3", 5432, "replicator", "very-secret-value")
+    client.login()
+    status, body = client.get("/api/credentials/inventory")
+    assert status == 200
+    assert "very-secret-value" not in json.dumps(body)
+    roles = {r["role"]: r for r in body["roles"]}
+    assert roles["replicator"]["fingerprint"] and roles["replicator"]["rotatable"]
+    assert body["databases"] == ["appdb"]
+
+
+def test_rotation_needs_the_typed_role(client, cluster_file, fake_cluster,
+                                       monkeypatch, tmp_path):
+    from ha_control import secrets as pgpass
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    pgpass.write_entry("10.1.0.3", 5432, "replicator", "very-secret-value")
+    client.login()
+    status, body = client.post("/api/credentials/rotate/plan", {"role": "replicator"})
+    assert status == 200 and body["confirm"] == "replicator"
+    assert [s["name"] for s in body["steps"]][0] == "set"
+    status, body = client.post("/api/credentials/rotate",
+                               {"role": "replicator", "confirm": "nope"})
+    assert status == 400
+    status, body = client.post("/api/credentials/rotate/plan", {"role": "postgres"})
+    assert status == 409 and "not a role" in body["error"]
+
+
+def test_rekeying_an_app_login_needs_the_typed_name(client, cluster_file,
+                                                    fake_cluster, monkeypatch,
+                                                    tmp_path):
+    from ha_control import pgdog
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    pgdog.Credentials().set_user("shop", "appdb", "old")
+    client.login()
+    status, body = client.post("/api/credentials/app",
+                               {"name": "shop", "database": "appdb"})
+    assert status == 400 and "type shop" in body["error"]
+    status, body = client.post("/api/credentials/app",
+                               {"name": "ha_admin", "database": "appdb"})
+    assert status == 409 and "reserved" in body["error"]
+    status, body = client.post("/api/credentials/app/remove", {"name": "shop"})
+    assert status == 400

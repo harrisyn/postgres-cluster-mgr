@@ -234,6 +234,20 @@
     </div>
 
     <div class="page" data-page="credentials" hidden>
+      <section class="panel" id="panel-dbroles">
+        <div class="panel__head">
+          <h2 class="panel__title">Database roles</h2>
+          <p class="panel__note">The logins the control plane and the servers use. Fingerprints only, never passwords</p>
+        </div>
+        <div class="panel__body" id="dbroles-body"></div>
+      </section>
+      <section class="panel" id="panel-applogins">
+        <div class="panel__head">
+          <h2 class="panel__title">App logins</h2>
+          <p class="panel__note">Logins for your applications, routed by PgDog</p>
+        </div>
+        <div class="panel__body" id="applogins-body"></div>
+      </section>
       <section class="panel" id="panel-credentials">
         <div class="panel__head">
           <h2 class="panel__title">SSH key</h2>

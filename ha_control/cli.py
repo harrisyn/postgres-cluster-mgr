@@ -346,6 +346,45 @@ def cmd_copy(args) -> int:
         return 2
 
 
+def cmd_credentials(args) -> int:
+    from . import credentials as creds
+    cluster = cfg.load(args.config)
+    try:
+        if args.cred_cmd == "list":
+            inv = creds.inventory(cluster)
+            if args.json:
+                print(json.dumps(inv, indent=2))
+                return 0
+            print(BOLD("\n  Database roles") + DIM("  (fingerprints, never passwords)"))
+            for r in inv["roles"]:
+                state = (GREEN("stored ") + r["fingerprint"]) if r["stored"] \
+                    else DIM("not managed here")
+                print(f"    {r['role']:<12} {state}  {DIM(r['used_for'])}"
+                      + (DIM(f"  set {r['set_at']}") if r.get("set_at") else ""))
+            print(BOLD("\n  App logins"))
+            for a in inv["apps"] or []:
+                print(f"    {a['name']:<12} {a['database']}  {a['fingerprint']}")
+            if not inv["apps"]:
+                print(DIM("    none"))
+            print()
+            return 0
+        p = creds.plan_rotate(cluster, args.role)
+        print(BOLD(f"\n  Rotate {args.role}'s password"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(p.steps, 1):
+            print(f"  {i}. {st.name} - {st.description}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        creds.rotate(cluster, p, log=lambda m: print(DIM(f"    {m}")))
+        print(GREEN(f"\n  {args.role} has a new password, in use everywhere.\n"))
+        return 0
+    except creds.CredentialError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
 def cmd_sync_check(args) -> int:
     cluster = cfg.load(args.config)
     try:
@@ -888,6 +927,18 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "counts":
             c.add_argument("--yes", action="store_true")
     s.set_defaults(func=cmd_copy)
+
+    s = sub.add_parser("credentials", help="database credentials: fingerprints "
+                       "and rotation")
+    crsub = s.add_subparsers(dest="cred_cmd", required=True)
+    c = crsub.add_parser("list", help="every credential, by fingerprint")
+    c.add_argument("--json", action="store_true")
+    c = crsub.add_parser("rotate", help="new password for a control-plane role, "
+                         "rolled out everywhere it is used")
+    c.add_argument("role", choices=["ha_monitor", "ha_admin", "replicator",
+                                    "ha_logical"])
+    c.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_credentials)
 
     s = sub.add_parser("sync-check", help="prove every replica is a complete, "
                        "current copy of the primary")
