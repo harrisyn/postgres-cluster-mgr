@@ -46,8 +46,14 @@ from . import credentials as creds_mod
 from . import mesh as mesh_mod
 from . import failover as failover_mod
 from . import autofail as autofail_mod
+from . import discover as discover_mod
+from . import pgdog as pgdog_mod
+from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
+from . import serveraccess as serveraccess_mod
+from .api_access import AccessRoutes
+from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
@@ -59,13 +65,17 @@ from .config import Node
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 64 * 1024
-SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
-SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
+SNAPSHOT_TTL = 5.0      # HA_CONTROL_STATUS_TTL, a setting
+SERVER_TTL = 30.0       # HA_CONTROL_SERVER_TTL, a setting
 # The whole per-server status has a deadline. Without one, a node that
 # never answers holds the request open for as long as its commands
 # take, and the operator gets nothing.
-SERVER_TIMEOUT = float(os.environ.get("HA_CONTROL_SERVER_TIMEOUT", "45"))
-SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
+SERVER_TIMEOUT = 45.0   # HA_CONTROL_SERVER_TIMEOUT, a setting
+SSH_PROBE_TTL = 60.0    # HA_CONTROL_SSH_PROBE_TTL, a setting
+
+
+def _server_timeout() -> float:
+    return settings_mod.number("HA_CONTROL_SERVER_TIMEOUT", SERVER_TIMEOUT)
 
 # Anything that looks like a credential is scrubbed out of an error
 # message before it leaves the process. libpq and ssh do not put
@@ -138,7 +148,29 @@ def node_view(node) -> dict:
         "databases": list(node.databases),
         "allowed_roles": list(node.allowed_roles),
         "pg_cluster": node.pg_cluster,
+        "network": node.network or "auto",
+        "runtime": node.runtime_kind,
     }
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'")
+
+
+def _without(cluster, name: str):
+    """The cluster without one node - so a node is not compared with
+    itself when its networking is re-read."""
+    import copy
+    c = copy.copy(cluster)
+    c.nodes = [n for n in cluster.nodes if n.name != name]
+    return c
+
+
+def pgpass_mod():
+    from . import secrets
+    return secrets
 
 
 def node_fields(data: dict, current: dict) -> dict:
@@ -191,6 +223,20 @@ def node_fields(data: dict, current: dict) -> dict:
         out["process_name"] = (str(data["process_name"] or "").strip()
                                or "postgres")
 
+    if "network" in data:
+        out["network"] = _v.network(data["network"])
+
+    if "runtime" in data:
+        rt = _v.runtime(data["runtime"])
+        out["runtime"] = rt
+        if rt == "host":
+            out["service"] = None
+
+    if "mesh_ip" in data:
+        # The tailnet address, as read from the server by discovery.
+        raw = str(data["mesh_ip"] or "").strip()
+        out["mesh_ip"] = _v.mesh_ip(raw) if raw else None
+
     if "databases" in data:
         dbs = data["databases"]
         if isinstance(dbs, str):
@@ -228,6 +274,9 @@ def node_fields(data: dict, current: dict) -> dict:
 def snapshot() -> dict:
     """The cluster as it is right now."""
     cluster = cfg.load()
+    if cluster.is_empty:
+        return {"primary": "", "actual_primary": None, "nodes": [],
+                "pooler": None, "generated_at": ops.now_iso(), "empty": True}
     st = ops.inspect_cluster(cluster)
     nodes = []
     for ns in st.nodes:
@@ -299,6 +348,10 @@ def fencing_state(cluster) -> dict:
     """
     from . import transport as t
 
+    if cluster.is_empty:
+        return {"node": None, "host": None, "reachable": False,
+                "error": "there are no servers yet", "empty": True,
+                "checked_at": ops.now_iso()}
     primary = cluster.primary_node
     # The probe uses the same key an ordinary connection would: the
     # shared key, when the node has been onboarded with it, and the
@@ -316,7 +369,7 @@ def fencing_state(cluster) -> dict:
     key = (primary.name, primary.host, primary.ssh_user, key_path)
     now = time.time()
     cached = _SSH_CACHE.get("key")
-    if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
+    if cached and cached[0] == key and now - cached[1] < settings_mod.number("HA_CONTROL_SSH_PROBE_TTL", SSH_PROBE_TTL):
         return cached[2]
 
     reachable = False
@@ -362,6 +415,14 @@ def assessments(cluster, snap: dict) -> list[dict]:
     """
     out: list[dict] = []
     primary_name = cluster.primary
+    if cluster.is_empty:
+        return [{
+            "id": "no-servers", "severity": "info",
+            "title": "No servers yet",
+            "detail": ("This is a fresh install. Add your first server - "
+                       "it becomes the primary - from the Architecture "
+                       "page or Setup."),
+        }]
 
     fence = fencing_state(cluster)
     if not fence["reachable"]:
@@ -620,7 +681,8 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._snapshot_lock:
             if (not force and self._snapshot_cache
-                    and now - self._snapshot_cache[0] < SNAPSHOT_TTL):
+                    and now - self._snapshot_cache[0]
+                    < settings_mod.number("HA_CONTROL_STATUS_TTL", SNAPSHOT_TTL)):
                 return self._snapshot_cache[1]
         snap = snapshot()
         with self._snapshot_lock:
@@ -641,11 +703,12 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._server_lock:
             if (not force and self._server_cache
-                    and now - self._server_cache[0] < SERVER_TTL):
+                    and now - self._server_cache[0]
+                    < settings_mod.number("HA_CONTROL_SERVER_TTL", SERVER_TTL)):
                 return self._server_cache[1]
         # The deadline is taken *before* the cluster snapshot is read,
         # so the snapshot is inside it.
-        deadline = time.monotonic() + SERVER_TIMEOUT
+        deadline = time.monotonic() + _server_timeout()
         cluster = cfg.load()
         sql_by_node = {}
         try:
@@ -662,7 +725,7 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(AccessRoutes, BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
 
@@ -689,6 +752,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        # Scripts and styles only from this origin; no inline script,
+        # no framing, nothing loaded from anywhere else.
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("Cache-Control", "no-store")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -868,6 +934,29 @@ class Handler(BaseHTTPRequestHandler):
     # -- routing ---------------------------------------------------------
 
     def do_GET(self):  # noqa: N802
+        """Route a GET, and never drop the connection on an error.
+
+        A fresh install has no servers yet; a view that needs one says
+        so with code `no_servers`, which the console turns into the
+        "add your first server" screen.
+        """
+        try:
+            self._do_get()
+        except AuthError as exc:
+            self._auth_error(exc)
+        except cfg.ConfigError as exc:
+            try:
+                empty = cfg.load().is_empty
+            except Exception:  # noqa: BLE001
+                empty = False
+            if empty:
+                self._error(409, str(exc), code="no_servers")
+            else:
+                self._error(500, redact(str(exc)))
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+
+    def _do_get(self) -> None:
         path = self.path.split("?")[0].rstrip("/") or "/"
         query = self.path.split("?")[1] if "?" in self.path else ""
 
@@ -908,6 +997,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/servers":
             self._api_servers()
             return
+        if path in ("/api/servers/access", "/api/settings"):
+            try:
+                if path == "/api/settings":
+                    self._api_settings()
+                else:
+                    self._api_access_state()
+            except AuthError as exc:
+                self._auth_error(exc)
+            return
         if path == "/api/setup":
             self._api_setup()
             return
@@ -929,6 +1027,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/failover/auto":
             self._api_autofail()
             return
+        if path == "/api/topology":
+            self._api_topology(query)
+            return
+        if path == "/api/tls/ca.crt":
+            self._api_ca_cert()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -948,6 +1052,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/switch/plan":
                 self._api_switch_plan()
+                return
+            access = {
+                "/api/servers/keys": self._api_key_upload,
+                "/api/servers/keys/remove": self._api_key_remove,
+                "/api/servers/check": self._api_access_check,
+                "/api/servers/access/plan": self._api_access_plan,
+                "/api/servers/access": self._api_access_bootstrap,
+                "/api/servers/exec": self._api_exec,
+                "/api/settings": self._api_settings_save,
+            }.get(path)
+            if access is not None:
+                access()
                 return
             if path == "/api/switch":
                 self._api_switch()
@@ -1018,6 +1134,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/nodes":
                 self._api_node_add()
                 return
+            if path == "/api/discover":
+                self._api_discover()
+                return
+            if path == "/api/pooler":
+                self._api_pooler_register()
+                return
+            if path == "/api/pooler/remove":
+                self._api_pooler_remove()
+                return
+            if path == "/api/pooler/plan":
+                self._api_pooler_plan()
+                return
+            if path == "/api/pooler/deploy":
+                self._api_pooler_deploy()
+                return
             if path == "/api/monitor/test":
                 self._api_monitor_test()
                 return
@@ -1048,7 +1179,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ops.SwitchBlocked, replicas.ReplicaError,
                 replication.ReplicationError, logical_mod.LogicalError,
                 creds_mod.CredentialError, mesh_mod.MeshError,
-                failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
+                failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError,
+                discover_mod.DiscoverError, pgdog_mod.PgDogError,
+                serveraccess_mod.AccessError, sshkeys.CredentialError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1212,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, redact(str(exc)))
             return
         store = sshkeys.get_store()
-        self._json(200, store.state([n.name for n in cluster.nodes]))
+        self._json(200, store.state(list(cluster.nodes)))
 
     def _api_servers(self) -> None:
         """Disk, memory, the PostgreSQL state and the logs, per node."""
@@ -1232,7 +1365,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {
             "servers": servers,
             "timed_out": timed_out,
-            "timeout_seconds": SERVER_TIMEOUT,
+            "timeout_seconds": _server_timeout(),
         })
 
     def _api_shared_key(self) -> None:
@@ -1448,7 +1581,14 @@ class Handler(BaseHTTPRequestHandler):
         def change(cluster):
             if cluster.has_node(name):
                 raise ValueError(f"there is already a node named {name!r}")
-            cluster.nodes.append(Node(name=name, **fields))
+            first = cluster.is_empty
+            node = Node(name=name, **fields)
+            if first:
+                # A fresh install: the first server is the primary.
+                cluster.primary = name
+                if "primary" not in node.allowed_roles:
+                    node.allowed_roles = ["primary", "replica"]
+            cluster.nodes.append(node)
 
         try:
             cluster = store.mutate(change)
@@ -1577,6 +1717,227 @@ class Handler(BaseHTTPRequestHandler):
         self.server.activity.add(actor, f"node removed -> {name}", "ok",
                                  f"{name} was taken out of the topology")
         self._json(200, {"removed": name, "primary": cluster.primary})
+
+    # -- the architecture ------------------------------------------------
+
+    def _api_topology(self, query: str) -> None:
+        """The whole architecture as one tree: the control plane, PgDog,
+        the databases and the read copies, with the traffic between
+        them. Addresses and login names only - never a secret."""
+        try:
+            sess = self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        del sess
+        try:
+            cluster = cfg.load()
+            snap = self.server.cached_snapshot("refresh=1" in query)
+            try:
+                mesh_state = mesh_mod.state(cluster)
+            except Exception:  # noqa: BLE001
+                mesh_state = {}
+            try:
+                logins = sorted(pgdog_mod.Credentials().users().keys())
+            except Exception:  # noqa: BLE001
+                logins = []
+            try:
+                ca = pki_mod.CA().exists()
+            except Exception:  # noqa: BLE001
+                ca = False
+            out = topology_mod.build(
+                cluster, snap, mesh_state=mesh_state, app_logins=logins,
+                fencing=fencing_state(cluster), revision=REVISION,
+                read_only=self.server.read_only, ca_available=ca)
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+            return
+        out["editable"] = store_mod.store_path() is not None
+        self._json(200, out)
+
+    def _api_ca_cert(self) -> None:
+        """The cluster CA's certificate - public by nature, it is what a
+        client needs for sslmode=verify-full. Never the CA's key."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        ca = pki_mod.CA()
+        if not ca.exists():
+            self._error(404, "there is no cluster CA yet")
+            return
+        body = ca.cert_path.read_bytes()
+        if b"PRIVATE KEY" in body:      # a second wall; never sent
+            self._error(500, "the CA certificate file is not a certificate")
+            return
+        self._send(200, body, "application/x-pem-file", {
+            "Content-Disposition":
+                f'attachment; filename="{topology_mod.CA_FILE}"'})
+
+    def _api_discover(self) -> None:
+        """Read a server's networking over SSH (read-only)."""
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        cluster = cfg.load()
+        name = str(data.get("node") or "").strip()
+        if name:
+            node = cluster.node(_v.node_name(name)) if cluster.has_node(name) else None
+            if node is None:
+                self._error(404, f"there is no node named {name!r}")
+                return
+            host, user, key = node.host, node.ssh_user, transport_mod._key_for(node)
+        else:
+            host = _v.host(str(data.get("host") or "").strip())
+            user = _v.unix_user(str(data.get("ssh_user") or "root").strip())
+            store = sshkeys.get_store()
+            key = (str(store.shared_key_path) if store.has_shared_key()
+                   else cluster.ssh_key_override)
+        out = discover_mod.run(host, user, key,
+                               cluster if not name else _without(cluster, name))
+        self.server.activity.add(sess.username or "operator",
+                                 f"discover -> {host}", "ok",
+                                 "read the server's addresses (read-only)")
+        self._json(200, out)
+
+    def _pooler_fields(self, data: dict, cluster) -> dict:
+        host = _v.host(str(data.get("host") or "").strip())
+        try:
+            port = int(data.get("port") or onboarding.DEFAULT_POOLER_PORT)
+        except (TypeError, ValueError):
+            raise ValueError("the port has to be a number") from None
+        _v.port(port)
+        for n in cluster.nodes:
+            if port == n.port and host in (n.host, n.public_host, n.mesh_ip):
+                raise ValueError(f"{n.name} already uses {host}:{port}")
+        return {
+            "name": _v.node_name(str(data.get("name") or "pgdog").strip()),
+            "host": host, "port": port,
+            "admin_db": _v.pg_ident(str(data.get("admin_db") or "pgdog_admin").strip(),
+                                    "the admin database"),
+            "admin_user": _v.pg_ident(str(data.get("admin_user") or "pgdog_admin").strip(),
+                                      "the admin user"),
+        }
+
+    def _api_pooler_register(self) -> None:
+        """Point the control plane at a PgDog that already runs. The
+        admin password, if given, goes to the pgpass file and nowhere
+        else: not the topology, not the log, not the answer."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        store = self._editable_store()
+        if store is None:
+            return
+        cluster = cfg.load()
+        f = self._pooler_fields(data, cluster)
+        password = str(data.get("admin_password") or "")
+        if password:
+            if "\n" in password or "\r" in password or len(password) > 1024:
+                raise ValueError("the admin password cannot hold a line break")
+            if not pgpass_mod().writable():
+                raise ValueError("the pgpass file is not writable, so the "
+                                 "password cannot be kept")
+            pgpass_mod().write_entry(f["host"], f["port"], f["admin_user"], password)
+            pgpass_mod().ensure_env()
+        password = ""
+
+        def change(c):
+            c.pooler = cfg.Pooler(enabled=True, **f)
+        cluster = store.mutate(change)
+        self.server.cached_snapshot(force=True)
+        try:
+            reach = ops.inspect_pooler(cluster)
+        except Exception as exc:  # noqa: BLE001
+            reach = {"reachable": False, "error": redact(str(exc))}
+        self.server.activity.add(sess.username or "operator",
+                                 f"pooler -> {f['host']}:{f['port']}", "ok",
+                                 "an existing PgDog was connected"
+                                 + (" (admin password stored)" if data.get("admin_password") else ""))
+        self._json(200, {"pooler": {k: f[k] for k in ("name", "host", "port")},
+                         "reachable": bool(reach.get("reachable")),
+                         "error": reach.get("error")})
+
+    def _api_pooler_remove(self) -> None:
+        """Take PgDog out of the topology. Nothing on its server changes."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        store = self._editable_store()
+        if store is None:
+            return
+        cluster = cfg.load()
+        if cluster.pooler is None:
+            self._error(404, "there is no pooler in the topology")
+            return
+        name = cluster.pooler.name
+        if str(data.get("confirm") or "").strip() != name:
+            self._error(400, f"type the pooler's name ({name}) to confirm")
+            return
+
+        def change(c):
+            c.pooler = None
+        store.mutate(change)
+        self.server.cached_snapshot(force=True)
+        self.server.activity.add(sess.username or "operator",
+                                 f"pooler removed -> {name}", "ok",
+                                 "taken out of the topology; the server is untouched")
+        self._json(200, {"removed": name})
+
+    def _pooler_trial(self, data: dict):
+        import copy
+        cluster = cfg.load()
+        f = self._pooler_fields(data, cluster)
+        image = pgdog_mod.check_image(str(data.get("image") or "").strip())
+        trial = copy.deepcopy(cluster)
+        trial.pooler = cfg.Pooler(enabled=True, sslmode=cluster.sslmode,
+                                  sslrootcert=cluster.ssl_root_cert, **f)
+        return trial, f, image
+
+    def _api_pooler_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        trial, f, image = self._pooler_trial(data)
+        p = pgdog_mod.plan_deploy(trial, image)
+        self._json(200, {"name": f["name"], "host": f["host"], "port": f["port"],
+                         "image": image, "steps": [s.view() for s in p.steps],
+                         "warnings": p.warnings, "confirm": "pgdog"})
+
+    def _api_pooler_deploy(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        trial, f, image = self._pooler_trial(data)
+        p = pgdog_mod.plan_deploy(trial, image)
+        if str(data.get("confirm") or "").strip() != "pgdog":
+            self._error(400, "type pgdog to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"installing PgDog on {f['host']}:{f['port']}")
+            try:
+                out = pgdog_mod.execute(trial, p,
+                                        log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, "pooler install", "failed", str(exc))
+                raise
+
+            def change(c):
+                c.pooler = cfg.Pooler(enabled=True, **f)
+            store_mod.get_store().mutate(change)
+            self.server.cached_snapshot(force=True)
+            self.server.activity.add(actor, f"pooler install -> {f['host']}", "ok",
+                                     f"PgDog {image} runs on {f['host']}:{f['port']}")
+            return out
+
+        job = self.server.jobs.submit("pooler", f["name"], run)
+        self._json(202, job.view())
 
     # -- first-run setup -------------------------------------------------
 
@@ -1708,7 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
         endpoint has a separate, read-only credential. Without one
         configured it does not exist.
         """
-        token = os.environ.get("HA_CONTROL_METRICS_TOKEN", "").strip()
+        token = settings_mod.raw("HA_CONTROL_METRICS_TOKEN").strip()
         if not token or self.server.monitor is None:
             self._error(404, "not found")
             return
@@ -1906,6 +2267,8 @@ class Handler(BaseHTTPRequestHandler):
             "name": node.name, "host": node.host, "port": node.port,
             "pg_cluster": node.pg_cluster, "version": trial.pg_version,
             "allowed_roles": node.allowed_roles,
+            "public_host": node.public_host, "mesh_ip": node.mesh_ip,
+            "network": node.network or "auto",
             "same_server": any(n.host == node.host for n in cluster.nodes),
             "steps": [st.view() for st in plan.steps],
             "warnings": plan.warnings, "plan": plan.render(),
@@ -2487,6 +2850,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, result)
 
 def serve() -> None:
+    # The node store is seeded from the configuration file the first
+    # time the app starts with one configured. The seed file stays
+    # read-only; the store is what the console edits.
+    try:
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            seeded = Path(cfg.DEFAULT_CONFIG_PATH).is_file()
+            print(f"ha-control: created the node store {store.path} "
+                  + (f"from {cfg.DEFAULT_CONFIG_PATH}" if seeded else
+                     "with no servers yet - add the first one in the console"),
+                  flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: the node store could not be seeded: "
+              f"{redact(str(exc))}", flush=True)
+    from . import vault as vault_mod
+    vault_mod.cleanup_stale()
     authenticator = auth_mod.Authenticator()
     for warning in authenticator.config.warnings:
         print(f"ha-control: {warning}", flush=True)
@@ -2496,19 +2875,8 @@ def serve() -> None:
             "configured. /healthz still answers.",
             flush=True,
         )
-    # The node store is seeded from the configuration file the first
-    # time the app starts with one configured. The seed file stays
-    # read-only; the store is what the console edits.
-    try:
-        store = store_mod.get_store()
-        if store is not None and store.seed_if_missing():
-            print(f"ha-control: seeded the node store {store.path} from "
-                  f"{cfg.DEFAULT_CONFIG_PATH}", flush=True)
-    except Exception as exc:  # noqa: BLE001
-        print(f"ha-control: the node store could not be seeded: "
-              f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
-    interval = float(os.environ.get("HA_CONTROL_MONITOR_INTERVAL", "30") or 0)
+    interval = settings_mod.number("HA_CONTROL_MONITOR_INTERVAL", 30.0)
     if interval > 0:
         try:
             notifier = monitor_mod.Webhook.from_env()

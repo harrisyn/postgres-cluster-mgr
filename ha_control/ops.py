@@ -567,7 +567,10 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
                     f"pg_ctlcluster <version> <cluster on port {current.port}> "
                     "stop -m fast; echo manual > start.conf"
                     if not current.is_service
-                    else "docker service update --replicas 0 " + (current.service or ""),
+                    else ("docker service update --replicas 0 " + (current.service or "")
+                          if current.runtime_kind == "swarm" else
+                          f"docker update --restart=no {current.service}; "
+                          f"docker stop {current.service}"),
                 )
             ],
             destructive=True,
@@ -742,16 +745,12 @@ def _run_switch(cluster, plan, target, current, steps_run, result, pg) -> dict:
     pg.start("fence", f"stop {current.name} and set it to manual start")
 
     try:
-        if current.is_service:
-            t.ssh_exec(
-                current.host,
-                f"docker service update --replicas 0 {current.service}",
-                user=current.ssh_user, key=_key_for(current), timeout=120,
-            )
-        else:
-            out = replication.run_on(current, replication.fence_script(current))
-            for line in out.splitlines()[-2:]:
-                steps_run.append(f"  {line}")
+        # One fence for every runtime: the Debian cluster on the port, a
+        # plain container (restart policy off, then stopped) or a Swarm
+        # service (scaled to 0).
+        out = replication.run_on(current, replication.fence_script(current))
+        for line in out.splitlines()[-2:]:
+            steps_run.append(f"  {line}")
         steps_run.append(f"fenced {current.name}")
         pg.done(f"{current.name} is stopped")
     except t.SSHError as exc:

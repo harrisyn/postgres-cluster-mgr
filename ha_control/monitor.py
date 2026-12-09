@@ -56,7 +56,10 @@ from .config import Cluster, Node
 
 
 def _env_num(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
+    """A threshold: the environment, the Settings page, the default."""
+    from . import settings
+
+    raw = settings.raw(name, "").strip()
     if not raw:
         return default
     try:
@@ -394,10 +397,12 @@ class Webhook:
 
     @classmethod
     def from_env(cls) -> "Webhook | None":
-        url = os.environ.get("HA_CONTROL_ALERT_WEBHOOK", "").strip()
+        from . import settings
+
+        url = settings.raw("HA_CONTROL_ALERT_WEBHOOK", "").strip()
         if not url:
             return None
-        secret = os.environ.get("HA_CONTROL_ALERT_WEBHOOK_SECRET", "")
+        secret = settings.raw("HA_CONTROL_ALERT_WEBHOOK_SECRET", "")
         path = os.environ.get("HA_CONTROL_ALERT_WEBHOOK_SECRET_FILE", "").strip()
         if not secret and path:
             try:

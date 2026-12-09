@@ -261,8 +261,10 @@ def plan(cluster: Cluster, data: dict, save) -> pv.Plan:
     elif restart:
         p.warnings.append(
             "only replicas restart, one at a time; the primary keeps serving")
-    fp = os.environ.get("HA_CONTROL_TAILSCALE_FINGERPRINT",
-                        TS_FINGERPRINT).replace(" ", "").upper()
+    from . import settings
+
+    fp = settings.raw("HA_CONTROL_TAILSCALE_FINGERPRINT",
+                      TS_FINGERPRINT).replace(" ", "").upper()
     tag_list = list(tags)
 
     # 1. Join.

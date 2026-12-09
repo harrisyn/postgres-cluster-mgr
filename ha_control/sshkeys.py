@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -73,7 +74,9 @@ def ephemeral_initial() -> bool:
     On by default: the initial credential is used for one connection
     and then forgotten.
     """
-    return _env_flag("HA_CONTROL_SSH_INITIAL_EPHEMERAL", True)
+    from . import settings
+
+    return settings.flag("HA_CONTROL_SSH_INITIAL_EPHEMERAL", True)
 
 
 def public_key_fingerprint(public_key: str | None) -> str | None:
@@ -447,6 +450,62 @@ class CredentialStore:
 
     # -- the key to use for a connection ---------------------------------
 
+    # -- servers onboarded by address -------------------------------------
+
+    @property
+    def accounts_path(self) -> Path:
+        return self.dir / "accounts.json"
+
+    def accounts(self) -> dict:
+        """`{"user@host": {"mode", "sudo", "at"}}` - which account on
+        which server holds the shared key. Not a secret, but it decides
+        what runs as root, so it lives in the 0700 directory."""
+        try:
+            data = json.loads(self.accounts_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def record_account(self, host: str, user: str, mode: str,
+                       sudo: bool) -> None:
+        d = self._writable()
+        data = self.accounts()
+        data[f"{user}@{host}"] = {
+            "mode": mode, "sudo": bool(sudo),
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        tmp = d / ".accounts.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+        os.replace(tmp, self.accounts_path)
+
+    def forget_account(self, host: str, user: str) -> None:
+        data = self.accounts()
+        if data.pop(f"{user}@{host}", None) is not None:
+            d = self._writable()
+            tmp = d / ".accounts.json.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=1, sort_keys=True)
+            os.replace(tmp, self.accounts_path)
+
+    def account(self, user: str, host: str) -> dict | None:
+        return self.accounts().get(f"{user}@{host}")
+
+    def account_for_host(self, host: str) -> str | None:
+        for key in self.accounts():
+            u, _, h = key.partition("@")
+            if h == host:
+                return u
+        return None
+
+    def elevates(self, user: str, host: str) -> bool:
+        """Do commands for this account run through `sudo -n`?"""
+        if user == "root":
+            return False
+        rec = self.account(user, host)
+        return bool(rec and rec.get("sudo"))
+
     def resolve_key(self, node) -> str | None:
         """The private key to use for an ordinary connection to a node.
 
@@ -455,6 +514,14 @@ class CredentialStore:
         its configuration names.
         """
         name = getattr(node, "name", node)
+        host = getattr(node, "host", None)
+        user = getattr(node, "ssh_user", None)
+        if host and user and self.account(str(user), str(host)):
+            if not self.has_shared_key():
+                raise CredentialError(
+                    f"{user}@{host} is onboarded with the shared key, but "
+                    "the shared key is not in the credential store any more")
+            return str(self.shared_key_path)
         if self.is_onboarded(str(name)):
             if not self.has_shared_key():
                 raise CredentialError(
@@ -476,11 +543,18 @@ class CredentialStore:
             "ephemeral_initial": self.ephemeral,
         }
         nodes = []
-        for name in node_names:
+        for item in node_names:
+            # A name, or a node: a node also counts as onboarded when its
+            # account on its server holds the shared key (serveraccess).
+            name = str(getattr(item, "name", item))
+            host = getattr(item, "host", None)
+            user = getattr(item, "ssh_user", None)
+            by_account = bool(host and user and self.account(str(user),
+                                                             str(host)))
             initial = self.read_initial_credential(name)
             nodes.append({
                 "name": name,
-                "onboarded": self.is_onboarded(name),
+                "onboarded": self.is_onboarded(name) or by_account,
                 "initial_credential": "set" if initial else "not set",
                 "initial_kind": initial[0] if initial else None,
             })
@@ -500,3 +574,137 @@ def resolve_key(node) -> str | None:
 def quote_public_key(public_key: str) -> str:
     """A public key, quoted for a remote shell."""
     return shlex.quote(normalise_public_key(public_key))
+
+
+# ---------------------------------------------------------------------------
+# An uploaded private key
+# ---------------------------------------------------------------------------
+
+# Larger than any real private key file (an RSA 16384 key is ~12 KiB),
+# small enough that a pasted file cannot be used to fill memory.
+MAX_PRIVATE_KEY_BYTES = 32 * 1024
+MIN_RSA_BITS = 2048
+
+
+class ParsedKey:
+    """A validated private key, re-encoded without a passphrase.
+
+    `private_openssh` is the key in OpenSSH format, unencrypted: it is
+    what goes into the vault (encrypted there) and what ssh reads for
+    the one connection. It is never returned by the API, never logged,
+    and `__repr__` leaves it out.
+    """
+
+    __slots__ = ("private_openssh", "public_key", "fingerprint", "kind",
+                 "bits")
+
+    def __init__(self, private_openssh: bytes, public_key: str,
+                 fingerprint: str, kind: str, bits: int | None) -> None:
+        self.private_openssh = private_openssh
+        self.public_key = public_key
+        self.fingerprint = fingerprint
+        self.kind = kind
+        self.bits = bits
+
+    def __repr__(self) -> str:  # never the key itself
+        return f"<ParsedKey {self.kind} {self.fingerprint}>"
+
+    def view(self) -> dict:
+        return {"type": self.kind, "bits": self.bits,
+                "fingerprint": self.fingerprint,
+                "public_key": self.public_key}
+
+
+def parse_private_key(text: str | bytes,
+                      passphrase: str | None = None) -> ParsedKey:
+    """Parse, check and normalise an uploaded private key.
+
+    Accepts the OpenSSH format and PEM (PKCS#1, PKCS#8, SEC1), with or
+    without a passphrase. The passphrase is used to open the key here,
+    once, and is not kept: the key is re-encoded unencrypted and the
+    *vault* encrypts it from then on, so nothing has to remember the
+    passphrase and nothing can leak it later.
+
+    Refused: anything that is not a private key, DSA (broken), RSA
+    under 2048 bits, and a key that needs a passphrase none was given
+    for (the error says so, without echoing anything).
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import (dsa, ec, ed25519,
+                                                           rsa)
+
+    raw = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+    if len(raw) > MAX_PRIVATE_KEY_BYTES:
+        raise CredentialError("that file is too large to be a private key")
+    raw = raw.replace(b"\r\n", b"\n").strip() + b"\n"
+    if b"PRIVATE KEY" not in raw:
+        if raw.startswith((b"ssh-", b"ecdsa-", b"sk-")):
+            raise CredentialError(
+                "that is a public key. Upload the private key - the file "
+                "without .pub - so the control plane can sign in with it")
+        if b"PuTTY-User-Key-File" in raw:
+            raise CredentialError(
+                "that is a PuTTY .ppk key. Export it in OpenSSH format "
+                "(PuTTYgen: Conversions > Export OpenSSH key) and upload "
+                "that")
+        raise CredentialError(
+            "that is not a private key - it should start with "
+            "'-----BEGIN OPENSSH PRIVATE KEY-----' or "
+            "'-----BEGIN ... PRIVATE KEY-----'")
+    pw = passphrase.encode("utf-8") if passphrase else None
+    loader = (serialization.load_ssh_private_key
+              if b"OPENSSH PRIVATE KEY" in raw
+              else serialization.load_pem_private_key)
+    try:
+        key = loader(raw, password=pw)
+    except TypeError as exc:
+        msg = str(exc).lower()
+        if pw is None and ("encrypted" in msg or "protected" in msg):
+            raise CredentialError(
+                "that key is protected by a passphrase. Enter the "
+                "passphrase to unlock it; it is used once here and never "
+                "stored") from None
+        if pw is not None and "not encrypted" in msg:
+            # A passphrase for a key that has none: harmless, use it as is.
+            return parse_private_key(raw, None)
+        raise CredentialError("that private key could not be read") from None
+    except ValueError as exc:
+        if pw is not None:
+            raise CredentialError(
+                "the key could not be unlocked - the passphrase is wrong, "
+                "or the file is damaged") from None
+        raise CredentialError(
+            "that private key could not be read - the file may be "
+            "damaged or in a format that is not supported") from None
+    except Exception:  # noqa: BLE001 - never leak parser internals
+        raise CredentialError("that private key could not be read") from None
+
+    bits = None
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        kind = "ed25519"
+    elif isinstance(key, ec.EllipticCurvePrivateKey):
+        kind = f"ecdsa-{key.curve.name}"
+        bits = key.curve.key_size
+    elif isinstance(key, rsa.RSAPrivateKey):
+        kind = "rsa"
+        bits = key.key_size
+        if bits < MIN_RSA_BITS:
+            raise CredentialError(
+                f"that RSA key is {bits} bits; {MIN_RSA_BITS} is the "
+                "minimum. Generate an ed25519 key instead")
+    elif isinstance(key, dsa.DSAPrivateKey):
+        raise CredentialError(
+            "DSA keys are broken and OpenSSH no longer accepts them. Use "
+            "an ed25519 key")
+    else:
+        raise CredentialError("that key type is not supported")
+
+    private = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=serialization.NoEncryption())
+    public = key.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH).decode("ascii")
+    return ParsedKey(private, normalise_public_key(public),
+                     public_key_fingerprint(public) or "", kind, bits)

@@ -73,6 +73,15 @@ class Node:
     # joined. Server-to-server traffic - replication, pg_rewind, read
     # copies, PgDog - uses it; the control plane keeps using `host`.
     mesh_ip: str | None = None
+    # How the other servers reach this one: "lan" (host), "tailnet"
+    # (mesh_ip) or "public" (public_host). None is automatic: the mesh
+    # once both ends have joined it, the host otherwise.
+    network: str | None = None
+    # How PostgreSQL runs: "host" (bare metal or a VM, Debian layout),
+    # "container" (a plain Docker container named by `service`) or
+    # "swarm" (a Swarm service named by `service`). None: swarm when a
+    # service is set, host otherwise - what older topologies meant.
+    runtime: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -86,7 +95,23 @@ class Node:
 
     @property
     def is_service(self) -> bool:
+        """PostgreSQL runs in Docker (a container or a Swarm service)."""
         return self.service is not None
+
+    @property
+    def runtime_kind(self) -> str:
+        if self.runtime:
+            return self.runtime
+        return "swarm" if self.service else "host"
+
+    def container_query(self) -> str:
+        """A shell snippet printing the running container's name."""
+        name = v.service(self.service or "")
+        if self.runtime_kind == "swarm":
+            return (f"docker ps --filter label=com.docker.swarm.service.name={name} "
+                    "--format '{{.Names}}' | head -1")
+        return (f"docker ps --filter name=^/{name}$ "
+                "--format '{{.Names}}' | head -1")
 
     @property
     def address(self) -> str:
@@ -95,6 +120,10 @@ class Node:
     @property
     def peer(self) -> str:
         """The address other servers use to reach this one."""
+        if self.network == "public" and self.public_host:
+            return self.public_host
+        if self.network == "lan":
+            return self.host
         return self.mesh_ip or self.host
 
     def dsn(self, database: str = "postgres") -> str:
@@ -249,6 +278,9 @@ class Cluster:
 
     @property
     def primary_node(self) -> Node:
+        if self.is_empty:
+            raise ConfigError("there are no servers yet - add the first one "
+                              "in Setup")
         return self.node(self.primary)
 
     @property
@@ -258,7 +290,16 @@ class Cluster:
     def node_for_role(self, role: str) -> list[Node]:
         return [n for n in self.nodes if n.can_be(role)]
 
+    @property
+    def is_empty(self) -> bool:
+        """A fresh install: no servers yet. Setup adds the first one."""
+        return not self.nodes and not self.primary
+
     def validate(self) -> None:
+        if self.is_empty and not self.logical and (
+                self.pooler is None or not self.pooler.enabled):
+            # Nothing to check yet, and nothing that could split.
+            return
         if not self.nodes:
             raise ConfigError("no nodes are configured")
 
@@ -416,6 +457,21 @@ def _check_node_fields(n: "Node") -> None:
             v.host(n.public_host)
         if n.mesh_ip:
             v.mesh_ip(n.mesh_ip)
+        n.network = v.network(n.network)
+        n.runtime = v.runtime(n.runtime)
+        if n.runtime in ("container", "swarm") and not n.service:
+            raise v.ValidationError(
+                "it runs in Docker, so it needs the container or service "
+                "name (service)")
+        if n.runtime == "host" and n.service:
+            raise v.ValidationError("it runs on the host, so it has no "
+                                    "container or service name")
+        if n.network == "public" and not n.public_host:
+            raise v.ValidationError("it talks to the others over public "
+                                    "addresses, so it needs a public_host")
+        if n.network == "tailnet" and not n.mesh_ip:
+            raise v.ValidationError("it talks to the others over the tailnet, "
+                                    "so it needs its tailnet address (mesh_ip)")
         v.port(n.port)
         v.unix_user(n.ssh_user)
         if n.ssh_key:
@@ -442,11 +498,13 @@ def _env_int(name: str, default: int) -> int:
     taking the process down - a typo in a limit must not make the
     status endpoint fail.
     """
-    raw = os.environ.get(name, "").strip()
+    from . import settings
+
+    raw = settings.raw(name, "").strip()
     if not raw:
         return int(default)
     try:
-        return int(raw)
+        return int(float(raw))
     except ValueError:
         return int(default)
 
@@ -470,6 +528,8 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         admin_user=d.get("admin_user"),
         pg_cluster=str(d.get("pg_cluster") or "main"),
         mesh_ip=d.get("mesh_ip"),
+        network=d.get("network") or None,
+        runtime=d.get("runtime") or None,
     )
 
 
@@ -481,7 +541,9 @@ def _apply_env(cluster: Cluster) -> Cluster:
     """
     cluster.max_lag_bytes = _env_int("HA_CONTROL_MAX_LAG_BYTES",
                                      cluster.max_lag_bytes)
-    cluster.backup_dir = (os.environ.get("HA_CONTROL_BACKUP_DIR")
+    from . import settings
+
+    cluster.backup_dir = (settings.raw("HA_CONTROL_BACKUP_DIR", "").strip()
                           or cluster.backup_dir)
     cluster.ssh_key_override = os.environ.get("HA_CONTROL_SSH_KEY")
     cluster.sslmode = (os.environ.get("HA_CONTROL_PG_SSLMODE", "").strip()
@@ -620,7 +682,7 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user", "mesh_ip"):
+                  "admin_user", "mesh_ip", "network", "runtime"):
             v = getattr(n, k)
             if v:
                 entry[k] = v

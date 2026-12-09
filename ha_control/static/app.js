@@ -57,6 +57,9 @@ function clock(iso) {
 }
 
 function toast(message, kind) {
+  // A fresh install has no servers: the views say so themselves, so the
+  // "no servers yet" answers of the background loaders are not news.
+  if (/^there are no servers yet/.test(String(message || ''))) return;
   const box = document.createElement('div');
   box.className = `toast${kind ? ` toast--${kind}` : ''}`;
   box.textContent = message;
@@ -153,6 +156,7 @@ function showConsole() {
 
 const PAGES = {
   overview: ['Cluster', 'Overview'],
+  architecture: ['Cluster', 'Architecture'],
   servers: ['Cluster', 'Servers'],
   replication: ['Cluster', 'Replication'],
   copies: ['Cluster', 'Read copies'],
@@ -161,6 +165,7 @@ const PAGES = {
   network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
   activity: ['Manage', 'Activity'],
+  settings: ['Manage', 'Settings'],
 };
 
 function currentPage() {
@@ -290,6 +295,7 @@ function renderStats(d) {
 
 function renderRail(d) {
   const rail = $('#rail');
+  if (!rail || rail.dataset.retired) return;
   if (!d.nodes.length) {
     rail.innerHTML = '<p class="hint">No nodes are configured.</p>';
     return;
@@ -347,6 +353,9 @@ function renderRail(d) {
 
 function renderPooler(d) {
   const box = $('#pooler');
+  // The architecture tree draws PgDog now; this strip is kept for
+  // pages that still carry it.
+  if (!box || box.dataset.retired) return;
   const p = d.pooler;
   if (!p) { box.hidden = true; return; }
   box.hidden = false;
@@ -372,7 +381,7 @@ function renderNotices(d) {
   $('#notices').innerHTML = list.map((n) => {
     const blocked = n.severity === 'blocked';
     const icon = blocked ? '✕' : '!';
-    const label = blocked ? 'Blocked' : 'Warning';
+    const label = blocked ? 'Blocked' : (n.severity === 'info' ? 'Next step' : 'Warning');
     return `
       <div class="notice notice--${blocked ? 'blocked' : 'warning'}">
         <div class="notice__icon">${icon}</div>

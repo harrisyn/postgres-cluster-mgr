@@ -69,6 +69,32 @@ def _locate(port: int) -> list[str]:
 # Fencing
 # ---------------------------------------------------------------------------
 
+def container_fence_script(node: Node) -> str:
+    """Stop PostgreSQL that runs in Docker, so it cannot come back.
+
+    A Swarm service is scaled to 0. A plain container first loses its
+    restart policy - otherwise Docker (or `restart: always` in Compose)
+    would start the old primary again - and is then stopped. Stopping a
+    container that is already down is the goal reached, not a failure.
+    """
+    name = v.service(node.service or "")
+    if node.runtime_kind == "swarm":
+        return pv._script(
+            f"docker service update --replicas 0 {name} >/dev/null",
+            f"echo 'scaled the service {name} to 0'")
+    return pv._script(
+        f"c={name}",
+        'if ! docker inspect "$c" >/dev/null 2>&1; then',
+        '  echo "there is no container $c; nothing to stop"; exit 0',
+        "fi",
+        'docker update --restart=no "$c" >/dev/null',
+        'docker stop -t 30 "$c" >/dev/null 2>&1 || docker kill "$c" >/dev/null 2>&1 || true',
+        'if [ -n "$(docker ps -q --filter "name=^/${c}$")" ]; then',
+        '  echo "the container $c is still running" >&2; exit 3',
+        "fi",
+        'echo "stopped the container $c and turned its restart policy off"')
+
+
 def fence_script(node: Node) -> str:
     """Stop the cluster on the node's port and keep it from auto-starting.
 
@@ -77,6 +103,8 @@ def fence_script(node: Node) -> str:
     stopped. A server without postgresql-common falls back to the
     service-wide stop, which is all it has.
     """
+    if node.is_service:
+        return container_fence_script(node)
     port = v.port(node.port)
     return pv._script(
         "if command -v pg_lsclusters >/dev/null; then",
@@ -560,8 +588,21 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
         pg_cluster = (v.pg_cluster(raw_cluster) if raw_cluster
                       else _default_cluster_name(cluster, host, name))
         ssh_user = v.unix_user(str(data.get("ssh_user") or primary.ssh_user))
+        # Read from the server by discovery, or typed: how the others
+        # reach it (LAN, tailnet or public addresses).
+        public_host = (v.host(str(data["public_host"]).strip())
+                       if str(data.get("public_host") or "").strip() else None)
+        mesh_ip = (v.mesh_ip(str(data["mesh_ip"]).strip())
+                   if str(data.get("mesh_ip") or "").strip() else None)
+        network = v.network(data.get("network"))
     except v.ValidationError as exc:
         raise ReplicationError(str(exc)) from None
+    if network == "public" and not public_host:
+        raise ReplicationError("it talks to the others over public addresses, "
+                               "so give its public address")
+    if network == "tailnet" and not mesh_ip:
+        raise ReplicationError("it is not on the tailnet yet; join it from the "
+                               "Network page, or pick LAN or public")
     same_server = host == primary.host
     roles = ["replica"] if same_server else ["replica", "primary"]
     if "promotable" in data:
@@ -570,7 +611,8 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
                 superuser=primary.superuser, admin_user=primary.admin_user,
                 databases=list(primary.databases), allowed_roles=roles,
                 pg_cluster=pg_cluster, sslmode=cluster.sslmode,
-                sslrootcert=cluster.ssl_root_cert)
+                sslrootcert=cluster.ssl_root_cert, public_host=public_host,
+                mesh_ip=mesh_ip, network=network)
 
 
 def plan_add(cluster: Cluster, data: dict) -> tuple[Cluster, Node, pv.Plan]:

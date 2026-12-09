@@ -137,6 +137,12 @@ def render_conf(node: Node, version: int) -> str:
         else f"localhost,{node.host}"
     if node.mesh_ip and node.mesh_ip != node.host:
         listen += f",{node.mesh_ip}"
+    # Peers come in over the internet: listen on the public address too
+    # when it is bound here. PostgreSQL only warns about an address it
+    # cannot bind (behind NAT the traffic arrives on `host` anyway).
+    if getattr(node, "network", None) == "public" and node.public_host \
+            and node.public_host not in (node.host, node.mesh_ip):
+        listen += f",{node.public_host}"
     tls = tls_dir(node)
     return f"""# Managed by ha-control. Changes here are overwritten by
 # 'ha-control provision'; put local overrides in a later file.
@@ -429,8 +435,10 @@ def plan(cluster: Cluster, node_name: str, version: int,
             "once every node has its certificate, set tls.sslmode: "
             f"verify-full and tls.root_cert: {ca.cert_path}")
 
-    fingerprint = os.environ.get("HA_CONTROL_PGDG_FINGERPRINT",
-                                 PGDG_FINGERPRINT).replace(" ", "").upper()
+    from . import settings
+
+    fingerprint = settings.raw("HA_CONTROL_PGDG_FINGERPRINT",
+                               PGDG_FINGERPRINT).replace(" ", "").upper()
 
     p.steps.append(Step("preflight", "check the OS and what is installed",
                         _preflight_script(), changes=False, timeout=60))
@@ -482,8 +490,17 @@ REPL_PASSFILE = "/var/lib/postgresql/.ha-control-replication.pgpass"
 
 
 def peer_address(target, client) -> str:
-    """The address `client` uses to reach `target`: the mesh when both
-    have joined it, otherwise the servers' own addresses."""
+    """The address `client` uses to reach `target`.
+
+    The target's chosen network wins: its public address over the
+    internet, its own host on the LAN. Otherwise (and for the tailnet)
+    the mesh when both have joined it, else the servers' own addresses.
+    """
+    network = getattr(target, "network", None)
+    if network == "public" and getattr(target, "public_host", None):
+        return target.public_host
+    if network == "lan":
+        return target.host
     if getattr(target, "mesh_ip", None) and getattr(client, "mesh_ip", None):
         return target.mesh_ip
     return target.host
