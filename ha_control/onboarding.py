@@ -68,6 +68,27 @@ class Check:
                 "detail": self.detail, "blocking": self.blocking}
 
 
+def _store_hint() -> str:
+    """Why the topology cannot be saved, in terms the operator can act on.
+
+    The usual cause is not a missing path - the compose sets one - but a
+    missing key: without a key the store is ignored on purpose.
+    """
+    from . import store as st
+    why = ("so the setup can record the version, the roles and the TLS "
+           "policy it configures")
+    if st.store_path() is None:
+        return f"set HA_CONTROL_STORE (and HA_CONTROL_STORE_KEY) {why}"
+    try:
+        has_key = bool(st.store_passphrase())
+    except st.StoreError:
+        has_key = False
+    if not has_key:
+        return (f"HA_CONTROL_STORE is set but HA_CONTROL_STORE_KEY (or "
+                f"HA_CONTROL_STORE_KEY_FILE) is empty; set a key {why}")
+    return f"the node store at {st.store_path()} cannot be opened"
+
+
 def readiness(cluster: Cluster | None, editable: bool) -> list[Check]:
     """What has to be true before the setup can run."""
     checks: list[Check] = []
@@ -81,8 +102,7 @@ def readiness(cluster: Cluster | None, editable: bool) -> list[Check]:
     checks.append(Check(
         "editable", "The topology can be saved", editable,
         "the setup's changes are saved to the topology" if editable else
-        "set HA_CONTROL_STORE so the setup can record the version, the "
-        "roles and the TLS policy it configures"))
+        _store_hint()))
     missing = [n.name for n in cluster.nodes if not sshkeys.resolve_key(n)]
     checks.append(Check(
         "ssh", "The control plane has an SSH key for every node", not missing,
