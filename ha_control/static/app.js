@@ -22,6 +22,7 @@ const state = {
   poll: null,
   creds: { data: null, rotate: null, remove: null, shown: null, rekey: null },
   mesh: { data: null, plan: null, payload: null },
+  autofail: { data: null, editing: false },
 };
 
 /* ----------------------------------------------------------- utilities -- */
@@ -120,7 +121,7 @@ async function boot() {
     state.user = session.username;
     showConsole();
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                       loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies()]);
+                       loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies(), loadAutofail()]);
     startActivityPoll();
     startMonitorPoll();
   } else {
@@ -226,6 +227,7 @@ async function loadStatus(force) {
     renderSwitchPanel(data);
     renderReplicaPanel(data);
     renderRejoinPanel(data);
+    loadAutofail();
     const t = new Date(data.generated_at);
     stamp.textContent = `updated ${isNaN(t.getTime()) ? '' : clock(data.generated_at)}`;
   } catch (err) {
@@ -1337,6 +1339,72 @@ async function sharedKeyAction(action) {
   }
 }
 
+/* -------------------------------------------------- automatic failover -- */
+
+async function loadAutofail(polled) {
+  const before = state.autofail.data;
+  try { state.autofail.data = await api('/api/failover/auto'); } catch (err) {
+    const b = $('#autofail-body'); if (b) b.innerHTML = `<p class="hint">${esc(err.message)}</p>`; return;
+  }
+  renderAutofail();
+  // An automatic failover changed the topology: redraw everything else.
+  const d = state.autofail.data;
+  if (polled && before && d.last_decision !== before.last_decision
+      && /the primary is now/.test(d.last_decision || '')) loadStatus(true);
+}
+
+function renderAutofail() {
+  const body = $('#autofail-body');
+  const d = state.autofail.data;
+  if (!body || !d) return;
+  if (state.autofail.editing && document.activeElement && body.contains(document.activeElement)) return;
+  const status = !d.enabled
+    ? '<span class="chip"><i class="chip__dot"></i>off</span>'
+    : (d.running ? '<span class="chip chip--bad"><i class="chip__dot"></i>failing over</span>'
+      : (d.down_for != null ? `<span class="chip chip--warn"><i class="chip__dot"></i>primary down ${esc(Math.round(d.down_for))}s of ${esc(d.grace)}s</span>`
+        : '<span class="chip chip--ok"><i class="chip__dot"></i>watching</span>'));
+  body.innerHTML = `
+    <div class="kvrow">
+      <div><span class="kv__k">State</span>${status}</div>
+      <div><span class="kv__k">Grace period</span><span class="kv__v">${esc(d.grace)}s</span></div>
+      <div><span class="kv__k">Old server unreachable</span><span class="kv__v">${d.unfenced_ok ? 'fail over anyway' : 'wait for a person'}</span></div>
+    </div>
+    ${d.last_decision ? `<p class="hint"><b>Last decision:</b> ${esc(d.last_decision)}</p>` : ''}
+    ${d.cooldown_left ? `<p class="hint">An automatic failover happened recently; the next one can run in ${esc(d.cooldown_left)}s.</p>` : ''}
+    ${!d.monitoring ? '<p class="hint">Monitoring is off on this control plane, so nothing watches the primary.</p>' : ''}
+    ${state.readOnly ? '' : `
+    <div class="formgrid formgrid--inline" style="margin-top:12px">
+      <label class="field"><span class="field__label">Grace period (seconds)</span>
+        <input class="field__input" id="af-grace" type="number" min="15" max="3600" value="${esc(d.grace)}"></label>
+      <label class="check" style="align-self:end;padding-bottom:9px"><input type="checkbox" id="af-unfenced" ${d.unfenced_ok ? 'checked' : ''}> Fail over even if the old server can't be reached to stop it</label>
+      <div class="actions" style="align-self:end;margin:0">
+        ${d.enabled ? '<button class="btn btn--secondary btn--sm" id="btn-af-save">Save</button><button class="btn btn--ghost btn--sm" id="btn-af-off">Turn off</button>' : ''}
+      </div>
+    </div>
+    ${d.enabled ? '' : `
+    <div class="confirm">
+      <label class="confirm__label" for="af-confirm">When it is on, a replica is promoted without asking once the primary has been unreachable for the grace period, every replica server agrees, and no replica still streams from it. Type <b>automatic</b> to turn it on</label>
+      <div class="confirm__row">
+        <input class="field__input" id="af-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="automatic">
+        <button class="btn btn--danger" id="btn-af-on" disabled>Turn on</button>
+      </div>
+    </div>`}
+    <p class="hint">Without the box ticked, a server that is completely gone still needs one click (Switch primary, emergency failover).
+      With it ticked, the replicas' agreement is the safeguard: in a network split where the old primary is alive but cut off,
+      writes it takes in that time are lost when it is rejoined.</p>`}`;
+}
+
+async function saveAutofail(enabled, confirm) {
+  const payload = { enabled, grace: Number(($('#af-grace') || {}).value || 30),
+                    unfenced_ok: !!(($('#af-unfenced') || {}).checked), confirm };
+  try {
+    await api('/api/failover/auto', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    toast(enabled ? 'automatic failover is on' : 'automatic failover is off', enabled ? 'warn' : 'ok');
+    state.autofail.editing = false;
+    await loadAutofail(); loadActivity();
+  } catch (err) { toast(err.message, 'bad'); }
+}
+
 /* ------------------------------------------------------ private network -- */
 
 async function loadMesh() {
@@ -1660,6 +1728,12 @@ function renderActivity() {
 
 function startActivityPoll() {
   setInterval(loadActivity, 5000);
+  // While automatic failover is on, keep its state live: a countdown is
+  // only useful if it moves.
+  setInterval(() => {
+    const d = state.autofail.data;
+    if (d && d.enabled && !document.hidden) loadAutofail(true);
+  }, 5000);
 }
 
 
@@ -2451,7 +2525,7 @@ document.addEventListener('DOMContentLoaded', () => {
       $('#login-password').value = '';
       showConsole();
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
-                         loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies()]);
+                         loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies(), loadAutofail()]);
       startActivityPoll();
       startMonitorPoll();
     } catch (err) {
@@ -2502,6 +2576,11 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-copy-create');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
     }
+    if (id === 'af-confirm') {
+      const btn = $('#btn-af-on');
+      if (btn) btn.disabled = ev.target.value.trim() !== 'automatic';
+    }
+    if (id === 'af-grace' || id === 'af-unfenced' || id === 'af-confirm') state.autofail.editing = true;
     if (id === 'failover-confirm') {
       const btn = $('#btn-failover-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.failover ? state.failover.confirm : '');
@@ -2538,6 +2617,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
     if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('#btn-af-on')) { saveAutofail(true, (($('#af-confirm') || {}).value || '').trim()); return; }
+    if (sb('#btn-af-save')) { saveAutofail(true, 'automatic'); return; }
+    if (sb('#btn-af-off')) { saveAutofail(false, ''); return; }
     if (sb('#btn-failover-preview')) {
       const b = sb('#btn-failover-preview'); busy(b, true);
       api('/api/failover/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })

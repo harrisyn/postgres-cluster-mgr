@@ -703,6 +703,37 @@ Either way, the old primary is then **fenced** in the topology:
 - Rejoining it as a replica clears the mark, and PgDog sends it reads
   again.
 
+### Automatic failover (opt-in, with witnesses)
+
+Off by default. On the Replication page, the Automatic failover panel
+turns it on (you type `automatic` to confirm), sets the grace period
+(30 seconds by default, never under 15) and one choice: what to do when
+the old primary's server can't be reached to stop it.
+
+When it is on, it promotes a replica by itself only when every one of
+these holds:
+
+1. The primary failed every monitor check for the whole grace period.
+2. The **witnesses agree**: each replica's own server is asked over SSH
+   whether it can reach the primary's port (`pg_isready`), and a
+   majority of those that answer must say no. The control plane alone
+   never decides, so a broken link between the control plane and the
+   primary does nothing while the replicas still see it.
+3. The emergency failover's own checks pass (no replica still
+   streaming, the most advanced replica is chosen).
+4. The old primary was stopped over SSH, unless you ticked "fail over
+   even if the old server can't be reached". Without the tick, a server
+   that is completely gone still waits for your one click.
+5. No automatic attempt in the last 10 minutes, successful or not. A
+   cluster that keeps failing needs a person, not a loop.
+
+Every decision, including "not now, because...", goes to the activity
+log once, and a failover goes to the alert webhook with the witness
+votes. On a real test (PostgreSQL 16, primary killed with
+`stop -m immediate`, grace 15s) the replica was primary 27 seconds after
+the crash, the promotion itself took 0.45s, and the old primary was left
+stopped and set to manual start.
+
 ## Read copies of chosen databases (logical replication)
 
 ```bash

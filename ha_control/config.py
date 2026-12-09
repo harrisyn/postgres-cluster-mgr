@@ -234,6 +234,9 @@ class Cluster:
     # rejoined. PgDog never routes to them, and the monitor fences one
     # that comes back up writable.
     fenced: list[str] = field(default_factory=list)
+    # Automatic failover, off unless turned on:
+    # {"enabled": bool, "grace": seconds, "unfenced_ok": bool}
+    auto_failover: dict = field(default_factory=dict)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -555,6 +558,10 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     cluster.mesh = {"tags": [str(x) for x in mesh.get("tags") or []],
                     "moved": [str(x) for x in mesh.get("moved") or []]}
     cluster.fenced = [str(x) for x in raw.get("fenced") or []]
+    af = raw.get("auto_failover") or {}
+    if not isinstance(af, dict):
+        raise ConfigError(f"{p}: 'auto_failover' has to be a mapping")
+    cluster.auto_failover = dict(af)
     return _apply_env(cluster)
 
 
@@ -635,6 +642,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["mesh"] = dict(cluster.mesh)
     if cluster.fenced:
         doc["fenced"] = list(cluster.fenced)
+    if cluster.auto_failover:
+        doc["auto_failover"] = dict(cluster.auto_failover)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

@@ -138,6 +138,8 @@ def test_fencing_stops_only_the_cluster_on_the_port():
     assert "$3 == p" in script and "p=5433" in script
     assert 'pg_ctlcluster "$1" "$2" stop' in script
     assert "echo manual >" in script
+    # A primary that already crashed counts as fenced, not as a failure.
+    assert 'pg_ctlcluster "$1" "$2" status' in script and "already stopped" in script
     # The service-wide stop is only the fallback without postgresql-common.
     before, after = script.split("else", 1)
     assert "systemctl stop postgresql" not in before

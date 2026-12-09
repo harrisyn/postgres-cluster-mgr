@@ -446,7 +446,10 @@ class Monitor:
                  disk_every: int = 10,
                  sampler: Callable = sample,
                  activity: Callable[[str, str, str], None] | None = None,
-                 guard: Callable | None = None) -> None:
+                 guard: Callable | None = None,
+                 on_sample: Callable | None = None) -> None:
+        # on_sample(cluster, sample): automatic failover watches here.
+        self.on_sample = on_sample
         # guard(cluster, writers): fences an old primary that came back.
         self.guard = guard
         self.load = load
@@ -489,6 +492,11 @@ class Monitor:
                 self.guard(cluster, s.writers())
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"the fencing guard failed: {exc}"
+        if self.on_sample is not None:
+            try:
+                self.on_sample(cluster, s)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"automatic failover check failed: {exc}"
         if with_disk:
             self._last_disk = dict(s.disk)
         else:
