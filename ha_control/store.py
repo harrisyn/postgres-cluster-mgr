@@ -45,7 +45,7 @@ from typing import Callable
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .config import Cluster, Node, Pooler
+from .config import Cluster, LogicalCopy, Node, Pooler
 
 DEFAULT_STORE_PATH = "/var/lib/ha-control/cluster.db.enc"
 SCHEMA_VERSION = "1"
@@ -255,7 +255,19 @@ class Store:
             conn.deserialize(plain)
         else:
             self._schema(conn)
+        self._migrate(conn)
         return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        # Columns added after the first release. A store written by an
+        # older version gets them, with the value it implied.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(nodes)")}
+        if "pg_cluster" not in cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN pg_cluster TEXT "
+                         "NOT NULL DEFAULT 'main'")
+        if "mesh_ip" not in cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN mesh_ip TEXT")
 
     def _cluster_from(self, conn: sqlite3.Connection) -> Cluster:
         meta = {k: v for k, v in conn.execute(
@@ -264,11 +276,11 @@ class Store:
         for row in conn.execute(
             "SELECT name, host, port, public_host, ssh_user, ssh_key, "
             "superuser, admin_user, service, process_name, databases, "
-            "allowed_roles FROM nodes ORDER BY position, name"
+            "allowed_roles, pg_cluster, mesh_ip FROM nodes ORDER BY position, name"
         ):
             (name, host, port, public_host, ssh_user, ssh_key, superuser,
              admin_user, service, process_name, databases,
-             allowed_roles) = row
+             allowed_roles, pg_cluster, mesh_ip) = row
             nodes.append(Node(
                 name=name,
                 host=host,
@@ -282,6 +294,8 @@ class Store:
                 process_name=process_name,
                 databases=json.loads(databases or "[]"),
                 allowed_roles=json.loads(allowed_roles or '["replica"]'),
+                pg_cluster=pg_cluster or "main",
+                mesh_ip=mesh_ip or None,
             ))
         pooler = None
         row = conn.execute(
@@ -302,6 +316,12 @@ class Store:
             sslmode=meta.get("tls_sslmode") or "prefer",
             ssl_root_cert=meta.get("tls_root_cert") or None,
             pg_version=int(meta["pg_version"]) if meta.get("pg_version") else None,
+            control_cidrs=json.loads(meta.get("control_cidrs") or "[]"),
+            app_cidrs=json.loads(meta.get("app_cidrs") or "[]"),
+            logical=[LogicalCopy.from_dict(d)
+                     for d in json.loads(meta.get("logical") or "[]")],
+            mesh=json.loads(meta.get("mesh") or "{}"),
+            fenced=json.loads(meta.get("fenced") or "[]"),
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -319,6 +339,11 @@ class Store:
                 ("tls_sslmode", cluster.sslmode),
                 ("tls_root_cert", cluster.ssl_root_cert or ""),
                 ("pg_version", str(cluster.pg_version or "")),
+                ("control_cidrs", json.dumps(list(cluster.control_cidrs))),
+                ("app_cidrs", json.dumps(list(cluster.app_cidrs))),
+                ("logical", json.dumps([lc.view() for lc in cluster.logical])),
+                ("mesh", json.dumps(cluster.mesh or {})),
+                ("fenced", json.dumps(list(cluster.fenced or []))),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],
@@ -331,12 +356,14 @@ class Store:
                 json.dumps(n.databases), json.dumps(n.allowed_roles),
                 position,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                n.pg_cluster or "main", n.mesh_ip,
             ))
         conn.executemany(
             "INSERT INTO nodes (name, host, port, public_host, ssh_user, "
             "ssh_key, superuser, admin_user, service, process_name, "
-            "databases, allowed_roles, position, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            "databases, allowed_roles, position, updated_at, pg_cluster, "
+            "mesh_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows)
         if cluster.pooler:
             conn.execute(
                 "INSERT INTO pooler (id, name, host, port, admin_db, "

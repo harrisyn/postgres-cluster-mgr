@@ -19,6 +19,7 @@ control plane even if it can make the browser send the cookie.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import os
@@ -34,10 +35,16 @@ from pathlib import Path
 from . import auth as auth_mod
 from . import bootstrap as bootstrap_mod
 from . import config as cfg
+from . import monitor as monitor_mod
 from . import onboarding
 from . import ops
 from . import pki as pki_mod
 from . import replicas
+from . import replication
+from . import logical as logical_mod
+from . import credentials as creds_mod
+from . import mesh as mesh_mod
+from . import failover as failover_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -120,6 +127,7 @@ def node_view(node) -> dict:
         "host": node.host,
         "port": node.port,
         "public_host": node.public_host,
+        "mesh_ip": node.mesh_ip,
         "ssh_user": node.ssh_user,
         "ssh_key": node.ssh_key,
         "superuser": node.superuser,
@@ -128,6 +136,7 @@ def node_view(node) -> dict:
         "process_name": node.process_name,
         "databases": list(node.databases),
         "allowed_roles": list(node.allowed_roles),
+        "pg_cluster": node.pg_cluster,
     }
 
 
@@ -172,6 +181,10 @@ def node_fields(data: dict, current: dict) -> dict:
         if not superuser:
             raise ValueError("the superuser is required")
         out["superuser"] = _v.pg_ident(superuser, "the superuser")
+
+    if "pg_cluster" in data:
+        out["pg_cluster"] = _v.pg_cluster(str(data["pg_cluster"] or "").strip()
+                                          or "main")
 
     if "process_name" in data:
         out["process_name"] = (str(data["process_name"] or "").strip()
@@ -223,6 +236,7 @@ def snapshot() -> dict:
             "host": node.host,
             "port": node.port,
             "public_host": node.public_host,
+            "mesh_ip": node.mesh_ip,
             "reachable": ns.reachable,
             "in_recovery": ns.in_recovery,
             "role": "primary" if ns.writable else (
@@ -498,6 +512,7 @@ class Job:
         self.error: str | None = None
         self.started = ops.now_iso()
         self.finished: str | None = None
+        self.steps: list[dict] = []
 
     def view(self) -> dict:
         return {
@@ -506,6 +521,7 @@ class Job:
             "target": self.target,
             "state": self.state,
             "log": list(self.log),
+            "steps": [dict(s) for s in self.steps],
             "result": self.result,
             "error": self.error,
             "started": self.started,
@@ -590,6 +606,7 @@ class Server(ThreadingHTTPServer):
         self.auth = auth or auth_mod.Authenticator()
         self.jobs = JobRegistry()
         self.activity = ActivityLog()
+        self.monitor: monitor_mod.Monitor | None = None
         self.read_only = os.environ.get(
             "HA_CONTROL_UI_READ_ONLY", ""
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -893,6 +910,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/setup":
             self._api_setup()
             return
+        if path == "/api/monitor":
+            self._api_monitor(query)
+            return
+        if path == "/api/replication/sync":
+            self._api_sync()
+            return
+        if path == "/api/logical":
+            self._api_logical()
+            return
+        if path == "/api/credentials/inventory":
+            self._api_cred_inventory()
+            return
+        if path == "/api/mesh":
+            self._api_mesh()
+            return
+        if path == "/metrics":
+            self._metrics()
+            return
         if path.startswith("/api/jobs/"):
             self._api_job(path[len("/api/jobs/"):])
             return
@@ -919,11 +954,65 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/replicas":
                 self._api_replica()
                 return
+            if path == "/api/rejoin/plan":
+                self._api_rejoin_plan()
+                return
+            if path == "/api/rejoin":
+                self._api_rejoin()
+                return
+            if path == "/api/logical/plan":
+                self._api_logical_plan()
+                return
+            if path == "/api/logical":
+                self._api_logical_create()
+                return
+            if path == "/api/logical/counts":
+                self._api_logical_counts()
+                return
+            if path == "/api/logical/resync":
+                self._api_logical_change("resync")
+                return
+            if path == "/api/logical/remove":
+                self._api_logical_change("remove")
+                return
+            if path == "/api/failover/plan":
+                self._api_failover_plan()
+                return
+            if path == "/api/failover":
+                self._api_failover()
+                return
+            if path == "/api/mesh/key":
+                self._api_mesh_key()
+                return
+            if path == "/api/mesh/key/remove":
+                self._api_mesh_key_remove()
+                return
+            if path == "/api/mesh/plan":
+                self._api_mesh_plan()
+                return
+            if path == "/api/mesh/run":
+                self._api_mesh_run()
+                return
+            if path == "/api/credentials/rotate/plan":
+                self._api_cred_rotate_plan()
+                return
+            if path == "/api/credentials/rotate":
+                self._api_cred_rotate()
+                return
+            if path == "/api/credentials/app":
+                self._api_cred_app()
+                return
+            if path == "/api/credentials/app/remove":
+                self._api_cred_app_remove()
+                return
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
                 return
             if path == "/api/nodes":
                 self._api_node_add()
+                return
+            if path == "/api/monitor/test":
+                self._api_monitor_test()
                 return
             if path == "/api/setup/detect":
                 self._api_setup_detect()
@@ -950,7 +1039,9 @@ class Handler(BaseHTTPRequestHandler):
             self._auth_error(exc)
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
-                onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
+                replication.ReplicationError, logical_mod.LogicalError,
+                creds_mod.CredentialError, mesh_mod.MeshError,
+                failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1581,6 +1672,68 @@ class Handler(BaseHTTPRequestHandler):
         job = self.server.jobs.submit("setup", cluster.primary, run)
         self._json(202, job.view())
 
+    # -- monitoring ------------------------------------------------------
+
+    def _api_monitor(self, query: str) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        mon = self.server.monitor
+        if mon is None:
+            self._json(200, {"enabled": False, "firing": [], "events": [],
+                             "lag_series": {}, "webhook": False})
+            return
+        window = 3600
+        for part in query.split("&"):
+            if part.startswith("window="):
+                try:
+                    window = min(max(int(part[7:]), 300), 7 * 24 * 3600)
+                except ValueError:
+                    pass
+        self._json(200, mon.view(window=window))
+
+    def _metrics(self) -> None:
+        """Prometheus exposition, behind its own bearer token.
+
+        Scrapers cannot do the console's cookie and CSRF dance, so the
+        endpoint has a separate, read-only credential. Without one
+        configured it does not exist.
+        """
+        token = os.environ.get("HA_CONTROL_METRICS_TOKEN", "").strip()
+        if not token or self.server.monitor is None:
+            self._error(404, "not found")
+            return
+        got = self.headers.get("Authorization", "")
+        want = f"Bearer {token}"
+        if not hmac.compare_digest(got.encode(), want.encode()):
+            self._send(401, b"unauthorized\n", "text/plain",
+                       {"WWW-Authenticate": 'Bearer realm="metrics"'})
+            return
+        body = monitor_mod.metrics_text(self.server.monitor).encode()
+        self._send(200, body, "text/plain; version=0.0.4")
+
+    def _api_monitor_test(self) -> None:
+        sess = self._require_session_and_csrf()
+        mon = self.server.monitor
+        if mon is None or mon.notifier is None:
+            self._error(409, "no alert webhook is configured (set "
+                             "HA_CONTROL_ALERT_WEBHOOK)", code="not_configured")
+            return
+        ok = mon.notifier.send({
+            "source": "ha-control", "event": "test", "at": ops.now_iso(),
+            "alert": {"id": "test", "severity": "warning",
+                      "title": "Test notification",
+                      "detail": f"sent from the console by "
+                                f"{sess.username or 'operator'}"}}, attempts=1)
+        self.server.activity.add(sess.username or "operator",
+                                 "alert webhook test", "ok" if ok else "failed")
+        if not ok:
+            self._error(502, "the webhook did not accept the test notification")
+            return
+        self._json(200, {"sent": True})
+
     def _editable_store(self):
         """The node store, or an error when the topology cannot be edited.
 
@@ -1685,12 +1838,31 @@ class Handler(BaseHTTPRequestHandler):
 
         actor = sess.username or "operator"
 
+        old = cluster.primary
+
         def run(job):
-            job.log.append(f"switching the primary to {target}")
+            job.log.append(f"switching the primary from {old} to {target}")
+            job.steps = [{"name": n, "state": "pending"} for n in ops.SWITCH_STEPS]
             result = ops.execute_switch(
                 cluster, target, dry_run=False,
-                log=lambda m: job.log.append(str(m)),
+                log=lambda m: None,
+                progress=self._progress(job),
             )
+            # The topology follows reality: from here on the app treats
+            # the promoted node as the primary.
+            if store_mod.get_store() is not None:
+                def set_primary(c):
+                    c.primary = target
+                    c.fenced = sorted((set(c.fenced or []) | {old}) - {target})
+                store_mod.get_store().mutate(set_primary)
+                job.log.append(f"saved {target} as the primary; {old} waits "
+                               "to be rejoined")
+                self._reapply_pooler(job, result)
+            if cluster.logical:
+                result.setdefault("warnings", []).append(
+                    "read copies were fed by the old primary; resync each one "
+                    "(Read copies > Resync) so it follows " + target)
+            self.server.cached_snapshot(force=True)
             self.server.activity.add(
                 actor, f"switch -> {target}", "ok",
                 f"the primary is now {result.get('new_primary', target)}",
@@ -1700,101 +1872,561 @@ class Handler(BaseHTTPRequestHandler):
         job = self.server.jobs.submit("switch", target, run)
         self._json(202, job.view())
 
-    def _api_replica_plan(self) -> None:
-        try:
-            sess = self._require_session_and_csrf()
-            data = self._read_json()
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        except AuthError as exc:
-            self._auth_error(exc)
-            return
+    # -- replicas: add, rejoin, in sync ----------------------------------
 
-        name = str(data.get("name") or "").strip()
-        host = str(data.get("host") or "").strip()
-        try:
-            port = int(data.get("port") or 5432)
-        except (TypeError, ValueError):
-            self._error(400, "the port must be a number")
-            return
-        if not name or not host:
-            self._error(400, "a node name and a host are required")
-            return
-        try:
-            cluster = cfg.load()
-            plan = replicas.plan_add_replica(cluster, name, host, port)
-        except (replicas.ReplicaError, cfg.ConfigError) as exc:
-            self.server.activity.add(sess.username or "operator",
-                                     f"add replica preview -> {name}",
-                                     "blocked", str(exc))
-            self._error(409, str(exc), code="blocked", name=name)
-            return
-        self._json(200, {
-            "name": plan.name,
-            "host": plan.host,
-            "port": plan.port,
-            "steps": plan.steps,
-            "warnings": plan.warnings,
-            "plan": plan.render(),
-        })
-
-    def _api_replica(self) -> None:
-        try:
-            sess = self._require_session_and_csrf()
-            data = self._read_json()
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        except AuthError as exc:
-            self._auth_error(exc)
-            return
-
+    def _mutating(self):
+        """Session + CSRF, refused in read-only mode. The session, or None."""
+        sess = self._require_session_and_csrf()
         if self.server.read_only:
             self._error(403, "the control plane is in read-only mode",
                         code="read_only")
-            return
+            return None
+        return sess
 
-        name = str(data.get("name") or "").strip()
-        host = str(data.get("host") or "").strip()
-        try:
-            port = int(data.get("port") or 5432)
-        except (TypeError, ValueError):
-            self._error(400, "the port must be a number")
-            return
-        confirm = str(data.get("confirm") or "").strip()
-        if not name or not host:
-            self._error(400, "a node name and a host are required")
-            return
-        if confirm != name:
-            self._error(400, f"type the node name ({name}) exactly to confirm")
-            return
-
+    def _api_replica_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
         try:
             cluster = cfg.load()
-            replicas.plan_add_replica(cluster, name, host, port)
-        except (replicas.ReplicaError, cfg.ConfigError) as exc:
+            trial, node, plan = replication.plan_add(cluster, data)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
             self.server.activity.add(sess.username or "operator",
-                                     f"add replica -> {name}", "blocked",
-                                     str(exc))
-            self._error(409, str(exc), code="blocked", name=name)
+                                     f"add replica preview -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
             return
+        self._json(200, {
+            "name": node.name, "host": node.host, "port": node.port,
+            "pg_cluster": node.pg_cluster, "version": trial.pg_version,
+            "allowed_roles": node.allowed_roles,
+            "same_server": any(n.host == node.host for n in cluster.nodes),
+            "steps": [st.view() for st in plan.steps],
+            "warnings": plan.warnings, "plan": plan.render(),
+            "confirm": node.name,
+        })
 
+    def _api_replica(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        try:
+            cluster = cfg.load()
+            trial, node, plan = replication.plan_add(cluster, data)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"add replica -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != node.name:
+            self._error(400, f"type the node name ({node.name}) exactly to confirm")
+            return
         actor = sess.username or "operator"
 
         def run(job):
-            job.log.append(f"adding the replica {name} at {host}:{port}")
-            result = replicas.execute_add_replica(
-                cluster, name, host, port, dry_run=False,
-                log=lambda m: job.log.append(str(m)),
-            )
-            self.server.activity.add(actor, f"add replica -> {name}", "ok",
-                                     f"{name} is streaming")
+            job.log.append(f"adding {node.name} at {node.host}:{node.port} as "
+                           f"cluster {trial.pg_version}/{node.pg_cluster}")
+            try:
+                def save(_trial):
+                    store_mod.get_store().mutate(
+                        lambda c: c.nodes.append(node)
+                        if not c.has_node(node.name) else None)
+                result = replication.execute_add(
+                    trial, node, plan, save,
+                    log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"add replica -> {node.name}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"add replica -> {node.name}", "ok",
+                                     f"{node.name} is streaming")
+            self.server.cached_snapshot(force=True)
             return result
 
-        job = self.server.jobs.submit("add-replica", name, run)
+        job = self.server.jobs.submit("add-replica", node.name, run)
         self._json(202, job.view())
 
+    def _rejoin_args(self, data: dict) -> tuple[str, str]:
+        name = str(data.get("name") or "").strip()
+        method = str(data.get("method") or "rewind").strip()
+        if not name:
+            raise ValueError("name the node to rejoin")
+        return name, method
+
+    def _api_rejoin_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        name, method = self._rejoin_args(self._read_json())
+        try:
+            plan = replication.plan_rejoin(cfg.load(), name, method)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"rejoin preview -> {name}", "blocked",
+                                     str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, plan.view())
+
+    def _api_rejoin(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name, method = self._rejoin_args(data)
+        try:
+            cluster = cfg.load()
+            plan = replication.plan_rejoin(cluster, name, method)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"rejoin -> {name}", "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != plan.node:
+            self._error(400, f"type the node name ({plan.node}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"rejoining {plan.node} to {plan.primary} ({method})")
+            try:
+                result = replication.execute_rejoin(
+                    cluster, plan, log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"rejoin -> {plan.node}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"rejoin -> {plan.node}", "ok",
+                                     f"streaming from {plan.primary} ({method})")
+            store = store_mod.get_store()
+            if store is not None and plan.node in (cluster.fenced or []):
+                def unfence(c):
+                    c.fenced = [f for f in c.fenced if f != plan.node]
+                store.mutate(unfence)
+                job.log.append(f"{plan.node} is no longer fenced")
+                fresh = cfg.load()
+                if fresh.pooler is not None and fresh.pooler.enabled:
+                    try:
+                        from . import pgdog
+                        pgdog.execute(fresh, pgdog.plan_apply(fresh),
+                                      log=lambda m: None)
+                        job.log.append("PgDog routes reads to it again")
+                    except Exception as exc:  # noqa: BLE001
+                        result.setdefault("warnings", []).append(
+                            f"PgDog was not updated: {exc}")
+            self.server.cached_snapshot(force=True)
+            return result
+
+        job = self.server.jobs.submit("rejoin", plan.node, run)
+        self._json(202, job.view())
+
+    # -- step progress, shared by the switch and the failover -------------
+
+    @staticmethod
+    def _progress(job):
+        def cb(name, state, detail, seconds):
+            for st in job.steps:
+                if st["name"] == name:
+                    st.update(state=state, detail=redact(str(detail or "")))
+                    if seconds is not None:
+                        st["seconds"] = seconds
+                    break
+            else:
+                job.steps.append({"name": name, "state": state,
+                                  "detail": redact(str(detail or "")),
+                                  **({"seconds": seconds} if seconds is not None
+                                     else {})})
+            if state != "running":
+                job.log.append(f"{name}: {state}"
+                               + (f" ({seconds}s)" if seconds is not None else "")
+                               + (f" - {redact(str(detail))}" if detail else ""))
+        return cb
+
+    def _reapply_pooler(self, job, result) -> None:
+        fresh = cfg.load()
+        if fresh.pooler is None or not fresh.pooler.enabled:
+            return
+        try:
+            from . import pgdog
+            pgdog.execute(fresh, pgdog.plan_apply(fresh), log=lambda m: None)
+            job.log.append("PgDog no longer routes to the old primary")
+        except Exception as exc:  # noqa: BLE001
+            result.setdefault("warnings", []).append(
+                f"PgDog was not re-applied ({exc}); it still finds the new "
+                "primary on its own, but lists the old one")
+
+    # -- emergency failover --------------------------------------------------
+
+    def _api_failover_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        p = failover_mod.plan(cfg.load(), str(data.get("target") or "") or None)
+        self._json(200, p.view())
+
+    def _api_failover(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        cluster = cfg.load()
+        p = failover_mod.plan(cluster, str(data.get("target") or "") or None)
+        if str(data.get("confirm") or "").strip() != p.confirm:
+            self._error(400, f"type '{p.confirm}' exactly to confirm")
+            return
+        actor = sess.username or "operator"
+        self.server.activity.add(
+            actor, f"failover -> {p.target}", "started",
+            f"{p.old_primary} unreachable"
+            + ("" if p.ssh_fence else f"; operator confirmed '{p.confirm}'"))
+
+        def run(job):
+            job.log.append(f"failing over from {p.old_primary} to {p.target}")
+            job.steps = [{"name": s["name"], "state": "pending"}
+                         for s in failover_mod.steps_view(p)]
+            try:
+                result = failover_mod.execute(cluster, p, progress=self._progress(job),
+                                              log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"failover -> {p.target}",
+                                         "failed", str(exc))
+                raise
+            def save(c):
+                c.primary = p.target
+                c.fenced = sorted((set(c.fenced or []) | {p.old_primary}) - {p.target})
+            store_mod.get_store().mutate(save)
+            self._reapply_pooler(job, result)
+            if cluster.logical:
+                result.setdefault("warnings", []).append(
+                    "read copies were fed by the old primary; resync each one")
+            self.server.cached_snapshot(force=True)
+            self.server.activity.add(actor, f"failover -> {p.target}", "ok",
+                                     f"the primary is now {p.target} "
+                                     f"({result.get('seconds')}s)")
+            return result
+
+        job = self.server.jobs.submit("failover", p.target, run)
+        self._json(202, job.view())
+
+    # -- the private network (Tailscale) ---------------------------------
+
+    def _api_mesh(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        self._json(200, mesh_mod.state(cfg.load()))
+
+    def _api_mesh_key(self) -> None:
+        """Store the auth key. Write-only: only its fingerprint comes back."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        fp = mesh_mod.set_auth_key(str(data.get("key") or ""))
+        self.server.activity.add(sess.username or "operator", "mesh key -> stored",
+                                 "ok", f"fingerprint {fp}")
+        self._json(200, {"stored": True, "fingerprint": fp})
+
+    def _api_mesh_key_remove(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        removed = mesh_mod.clear_auth_key()
+        self.server.activity.add(sess.username or "operator", "mesh key -> removed",
+                                 "ok", "servers already joined stay joined")
+        self._json(200, {"removed": removed})
+
+    def _mesh_plan(self, data: dict):
+        return mesh_mod.plan(cfg.load(), data, lambda f: None)
+
+    def _api_mesh_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        p = self._mesh_plan(data)
+        self._json(200, {"steps": [st.view() for st in p.steps],
+                         "warnings": p.warnings, "confirm": "mesh"})
+
+    def _api_mesh_run(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        cluster = cfg.load()
+
+        def save(fn):
+            store_mod.get_store().mutate(fn)
+        p = mesh_mod.plan(cluster, data, save)
+        if str(data.get("confirm") or "").strip() != "mesh":
+            self._error(400, "type mesh to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append("building the private network")
+            try:
+                out = mesh_mod.execute(cluster, p,
+                                       log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, "mesh -> cluster", "failed", str(exc))
+                raise
+            self.server.activity.add(actor, "mesh -> cluster", "ok",
+                                     "servers talk over the private network")
+            return out
+
+        job = self.server.jobs.submit("mesh", "network", run)
+        self._json(202, job.view())
+
+    # -- database credentials --------------------------------------------
+
+    def _api_cred_inventory(self) -> None:
+        """Every database credential: stored or not, a fingerprint, when
+        it was set and where it is used. Never a password."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        cluster = cfg.load()
+        out = creds_mod.inventory(cluster)
+        out["databases"] = list(cluster.primary_node.databases)
+        out["pooler"] = bool(cluster.pooler is not None and cluster.pooler.enabled)
+        self._json(200, out)
+
+    def _api_cred_rotate_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        role = str(data.get("role") or "")
+        plan = creds_mod.plan_rotate(cfg.load(), role)
+        self._json(200, {"role": role, "confirm": role,
+                         "used_for": creds_mod.ROLES.get(role),
+                         "steps": [st.view() for st in plan.steps],
+                         "warnings": plan.warnings})
+
+    def _api_cred_rotate(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        role = str(data.get("role") or "")
+        cluster = cfg.load()
+        plan = creds_mod.plan_rotate(cluster, role)
+        if str(data.get("confirm") or "").strip() != role:
+            self._error(400, f"type the role ({role}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def run(job):
+            job.log.append(f"rotating {role}'s password")
+            try:
+                out = creds_mod.rotate(cluster, plan,
+                                       log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"rotate -> {role}", "failed",
+                                         str(exc))
+                raise
+            self.server.activity.add(actor, f"rotate -> {role}", "ok",
+                                     "new password set and verified")
+            return out
+
+        job = self.server.jobs.submit("rotate", role, run)
+        self._json(202, job.view())
+
+    def _api_cred_app(self) -> None:
+        """Create or re-key an application login. The password is in this
+        one response (TLS, no-store) and nowhere else the browser sees:
+        not in the job log, not in the activity log, not in a later GET."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name = str(data.get("name") or "").strip()
+        database = str(data.get("database") or "").strip()
+        from . import pgdog
+        exists = name in pgdog.Credentials().users()
+        if exists and str(data.get("confirm") or "").strip() != name:
+            self._error(400, f"{name} already exists and a new password breaks "
+                             f"every app using the old one: type {name} to "
+                             "confirm")
+            return
+        cluster = cfg.load()
+        try:
+            password = creds_mod.app_login(cluster, name, database)
+        except pgdog.PgDogError as exc:
+            raise creds_mod.CredentialError(str(exc)) from exc
+        self.server.activity.add(sess.username or "operator",
+                                 f"app login {'re-key' if exists else 'create'}"
+                                 f" -> {name}", "ok",
+                                 f"CONNECT on {database}; fingerprint "
+                                 f"{creds_mod.fingerprint(password)}")
+        self._json(200, {"name": name, "database": database,
+                         "password": password,
+                         "fingerprint": creds_mod.fingerprint(password),
+                         "rekeyed": exists})
+
+    def _api_cred_app_remove(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name = str(data.get("name") or "").strip()
+        if str(data.get("confirm") or "").strip() != name or not name:
+            self._error(400, f"type the login ({name}) exactly to confirm")
+            return
+        msg = creds_mod.remove_app_login(cfg.load(), name)
+        self.server.activity.add(sess.username or "operator",
+                                 f"app login remove -> {name}", "ok", msg)
+        self._json(200, {"ok": True, "message": msg})
+
+    # -- read copies (logical replication) -----------------------------
+
+    def _api_logical(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        cluster = cfg.load()
+        primary = cluster.primary_node
+        self._json(200, {"copies": logical_mod.status(cluster),
+                         "databases": list(primary.databases),
+                         "primary": primary.name,
+                         "pg_version": cluster.pg_version})
+
+    def _api_logical_plan(self) -> None:
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        try:
+            _trial, lc, _solo, plan = logical_mod.plan_create(cfg.load(), data)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self.server.activity.add(sess.username or "operator",
+                                     f"read copy preview -> {data.get('name')}",
+                                     "blocked", str(exc))
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, {**lc.view(), "steps": [st.view() for st in plan.steps],
+                         "warnings": plan.warnings, "confirm": lc.name,
+                         "restart": any(st.name.startswith("logical decoding")
+                                        for st in plan.steps)})
+
+    def _api_logical_create(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        try:
+            trial, lc, solo, plan = logical_mod.plan_create(cfg.load(), data)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != lc.name:
+            self._error(400, f"type the name ({lc.name}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+
+        def save(_trial):
+            store_mod.get_store().mutate(
+                lambda c: c.logical.append(lc)
+                if not any(x.name == lc.name for x in c.logical) else None)
+
+        def run(job):
+            job.log.append(f"creating the read copy {lc.name} of "
+                           f"{', '.join(lc.databases)} on {lc.host}:{lc.port}")
+            try:
+                out = logical_mod.execute_create(
+                    trial, lc, solo, plan, save,
+                    log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"read copy -> {lc.name}",
+                                         "failed", str(exc))
+                raise
+            self.server.activity.add(actor, f"read copy -> {lc.name}", "ok",
+                                     f"{', '.join(lc.databases)} streaming")
+            return out
+
+        job = self.server.jobs.submit("read-copy", lc.name, run)
+        self._json(202, job.view())
+
+    def _api_logical_counts(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        try:
+            out = logical_mod.compare_counts(cfg.load(),
+                                             str(data.get("name") or ""), wait=20)
+        except (logical_mod.LogicalError, cfg.ConfigError, transport_mod.SQLError,
+                transport_mod.SSHError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, out)
+
+    def _api_logical_change(self, action: str) -> None:
+        """Resync or remove a copy: typed name, then a job."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        name = str(data.get("name") or "").strip()
+        try:
+            cluster = cfg.load()
+            lc = logical_mod.find(cluster, name)
+            plan = (logical_mod.plan_resync if action == "resync"
+                    else logical_mod.plan_remove)(cluster, name)
+        except (logical_mod.LogicalError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        if str(data.get("confirm") or "").strip() != lc.name:
+            self._error(400, f"type the name ({lc.name}) exactly to confirm")
+            return
+        actor = sess.username or "operator"
+        primary = cluster.primary
+
+        def after_resync(c):
+            for x in c.logical:
+                if x.name == lc.name:
+                    x.source = primary
+
+        def after_remove(c):
+            c.logical = [x for x in c.logical if x.name != lc.name]
+
+        def run(job):
+            try:
+                out = logical_mod.run(cluster, lc, plan,
+                                      log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"read copy {action} -> {lc.name}",
+                                         "failed", str(exc))
+                raise
+            store_mod.get_store().mutate(
+                after_resync if action == "resync" else after_remove)
+            self.server.activity.add(actor, f"read copy {action} -> {lc.name}", "ok",
+                                     "fed by " + primary if action == "resync"
+                                     else "no longer fed; its data stays on its server")
+            return out
+
+        job = self.server.jobs.submit(f"read-copy-{action}", lc.name, run)
+        self._json(202, job.view())
+
+    def _api_sync(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            result = replication.sync_check(cfg.load(), wait=5.0)
+        except (replication.ReplicationError, cfg.ConfigError) as exc:
+            self._error(409, str(exc), code="blocked")
+            return
+        self._json(200, result)
 
 def serve() -> None:
     authenticator = auth_mod.Authenticator()
@@ -1818,6 +2450,27 @@ def serve() -> None:
         print(f"ha-control: the node store could not be seeded: "
               f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
+    interval = float(os.environ.get("HA_CONTROL_MONITOR_INTERVAL", "30") or 0)
+    if interval > 0:
+        try:
+            notifier = monitor_mod.Webhook.from_env()
+        except ValueError as exc:
+            print(f"ha-control: alert webhook disabled: {exc}", flush=True)
+            notifier = None
+        def guard(cluster, writers):
+            # An old primary that comes back writable is stopped again.
+            if srv.read_only:
+                return
+            failover_mod.fence_strays(
+                cluster, writers,
+                log=lambda name, st, msg: srv.activity.add(
+                    "monitor", f"fence -> {name}", st, msg))
+        srv.monitor = monitor_mod.Monitor(
+            cfg.load, interval=interval, notifier=notifier,
+            activity=srv.activity.add, guard=guard)
+        srv.monitor.start()
+        print(f"ha-control: monitoring every {interval:g}s"
+              + (", alerts to the webhook" if notifier else ""), flush=True)
     print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 

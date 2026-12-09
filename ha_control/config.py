@@ -65,6 +65,14 @@ class Node:
     # this one. If it is not set, the app refuses to perform any
     # mutating operation on this node.
     admin_user: str | None = None
+    # The Debian cluster name (/etc/postgresql/<major>/<pg_cluster>).
+    # Two nodes can share a server as long as each has its own port and
+    # its own cluster name - a same-server replica is one of these.
+    pg_cluster: str = "main"
+    # The node's address on the private mesh (Tailscale), once it has
+    # joined. Server-to-server traffic - replication, pg_rewind, read
+    # copies, PgDog - uses it; the control plane keeps using `host`.
+    mesh_ip: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -83,6 +91,11 @@ class Node:
     @property
     def address(self) -> str:
         return f"{self.host}:{self.port}"
+
+    @property
+    def peer(self) -> str:
+        """The address other servers use to reach this one."""
+        return self.mesh_ip or self.host
 
     def dsn(self, database: str = "postgres") -> str:
         # libpq keyword/value DSN: no URL-encoding surprises.
@@ -108,6 +121,61 @@ class Node:
 
     def can_be(self, role: str) -> bool:
         return role in self.allowed_roles
+
+
+@dataclass
+class LogicalCopy:
+    """A read copy of chosen databases, fed by logical replication.
+
+    It is its own PostgreSQL cluster, subscribed to publications on the
+    primary. It is never a failover target and never part of the
+    physical topology: it accepts writes as far as PostgreSQL is
+    concerned, so nothing that looks for "the node that is not in
+    recovery" may ever see it. That is why it lives outside `nodes`.
+    """
+    name: str
+    host: str
+    port: int = 5432
+    databases: list[str] = field(default_factory=list)
+    pg_cluster: str = "main"
+    ssh_user: str = "root"
+    version: int | None = None
+    # The node its subscriptions point at. After a switch it is no
+    # longer the primary, and the copy needs a resync.
+    source: str | None = None
+    mesh_ip: str | None = None
+    sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
+    sslrootcert: str | None = field(default=None, repr=False, compare=False)
+
+    def as_node(self) -> "Node":
+        """The copy as a node, for the code that installs and reaches one."""
+        return Node(name=self.name, host=self.host, port=self.port,
+                    ssh_user=self.ssh_user, superuser="ha_monitor",
+                    admin_user="ha_admin", databases=list(self.databases),
+                    allowed_roles=[ROLE_REPLICA], pg_cluster=self.pg_cluster,
+                    mesh_ip=self.mesh_ip,
+                    sslmode=self.sslmode, sslrootcert=self.sslrootcert)
+
+    @property
+    def peer(self) -> str:
+        return self.mesh_ip or self.host
+
+    def view(self) -> dict:
+        return {"name": self.name, "host": self.host, "port": self.port,
+                "databases": list(self.databases), "pg_cluster": self.pg_cluster,
+                "ssh_user": self.ssh_user, "version": self.version,
+                "source": self.source, "mesh_ip": self.mesh_ip}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LogicalCopy":
+        return cls(name=str(d["name"]), host=str(d["host"]),
+                   port=int(d.get("port") or 5432),
+                   databases=[str(x) for x in d.get("databases") or []],
+                   pg_cluster=str(d.get("pg_cluster") or "main"),
+                   ssh_user=str(d.get("ssh_user") or "root"),
+                   version=int(d["version"]) if d.get("version") else None,
+                   source=str(d["source"]) if d.get("source") else None,
+                   mesh_ip=str(d["mesh_ip"]) if d.get("mesh_ip") else None)
 
 
 @dataclass
@@ -150,6 +218,22 @@ class Cluster:
     # provisioned or upgraded). Streaming replicas must run the same
     # major as their primary, so provisioning uses it.
     pg_version: int | None = None
+    # Who may connect: the control plane's networks, and the
+    # applications' (and the pooler's). The setup saves them, so every
+    # later pg_hba.conf - a new replica, a rejoin - is rendered from the
+    # same answer instead of asking again.
+    control_cidrs: list[str] = field(default_factory=list)
+    app_cidrs: list[str] = field(default_factory=list)
+    # Read copies of chosen databases (logical replication).
+    logical: list[LogicalCopy] = field(default_factory=list)
+    # The private mesh (Tailscale): {"tags": [...], "moved": [names]}.
+    # "moved" lists the servers whose PostgreSQL already listens on, and
+    # is certified for, its mesh address.
+    mesh: dict = field(default_factory=dict)
+    # Old primaries taken out by a switch or a failover and not yet
+    # rejoined. PgDog never routes to them, and the monitor fences one
+    # that comes back up writable.
+    fenced: list[str] = field(default_factory=list)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -186,6 +270,12 @@ class Cluster:
                 f"({names})"
             )
 
+        if self.primary in (self.fenced or []):
+            raise ConfigError(f"the primary {self.primary!r} cannot also be "
+                              "marked fenced")
+        # A node removed from the topology is no longer fenced by name.
+        self.fenced = [f for f in (self.fenced or []) if f in names]
+
         primary = self.primary_node
         if not primary.can_be(ROLE_PRIMARY):
             raise ConfigError(
@@ -211,6 +301,66 @@ class Cluster:
                 # A replica that may never be promoted is fine, but it must
                 # not claim to be a replica it cannot be.
                 pass
+
+        seen: dict[tuple[str, int], str] = {}
+        clusters: dict[tuple[str, str], str] = {}
+        for n in self.nodes:
+            other = seen.get((n.host, n.port))
+            if other:
+                raise ConfigError(
+                    f"{n.name!r} and {other!r} both use {n.host}:{n.port}; two "
+                    "nodes on one server need different ports")
+            seen[(n.host, n.port)] = n.name
+            other = clusters.get((n.host, n.pg_cluster))
+            if other and not n.service:
+                raise ConfigError(
+                    f"{n.name!r} and {other!r} are both cluster "
+                    f"{n.pg_cluster!r} on {n.host}; give the second one its "
+                    "own cluster name (pg_cluster)")
+            if not n.service:
+                clusters[(n.host, n.pg_cluster)] = n.name
+
+        names = {n.name for n in self.nodes}
+        try:
+            for tag in (self.mesh or {}).get("tags") or []:
+                v.tailscale_tag(tag)
+        except v.ValidationError as exc:
+            raise ConfigError(f"mesh: {exc}") from None
+        for lc in self.logical:
+            try:
+                v.node_name(lc.name)
+                v.host(lc.host)
+                v.port(lc.port)
+                v.pg_cluster(lc.pg_cluster)
+                v.unix_user(lc.ssh_user)
+                if lc.mesh_ip:
+                    v.mesh_ip(lc.mesh_ip)
+                if not lc.databases:
+                    raise v.ValidationError("name at least one database to copy")
+                for db in lc.databases:
+                    v.pg_ident(db, "database")
+            except v.ValidationError as exc:
+                raise ConfigError(f"read copy {lc.name!r}: {exc}") from None
+            if lc.name in names:
+                raise ConfigError(f"{lc.name!r} is used twice; read copies and "
+                                  "nodes need different names")
+            names.add(lc.name)
+            other = seen.get((lc.host, lc.port))
+            if other:
+                raise ConfigError(f"{lc.name!r} and {other!r} both use "
+                                  f"{lc.host}:{lc.port}")
+            seen[(lc.host, lc.port)] = lc.name
+            other = clusters.get((lc.host, lc.pg_cluster))
+            if other:
+                raise ConfigError(f"{lc.name!r} and {other!r} are both cluster "
+                                  f"{lc.pg_cluster!r} on {lc.host}")
+            clusters[(lc.host, lc.pg_cluster)] = lc.name
+
+        for c in self.control_cidrs + self.app_cidrs:
+            try:
+                v.cidr(c)
+            except v.ValidationError as exc:
+                raise ConfigError(f"network: {exc}") from None
 
         if self.pooler is not None and self.pooler.enabled:
             if not self.pooler.host:
@@ -261,6 +411,8 @@ def _check_node_fields(n: "Node") -> None:
         v.host(n.host)
         if n.public_host:
             v.host(n.public_host)
+        if n.mesh_ip:
+            v.mesh_ip(n.mesh_ip)
         v.port(n.port)
         v.unix_user(n.ssh_user)
         if n.ssh_key:
@@ -273,6 +425,7 @@ def _check_node_fields(n: "Node") -> None:
         v.service(n.process_name)
         for db in n.databases:
             v.pg_ident(db, "database")
+        v.pg_cluster(n.pg_cluster)
     except v.ValidationError as exc:
         raise ConfigError(f"node {n.name!r}: {exc}") from None
 
@@ -312,6 +465,8 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         service=d.get("service"),
         process_name=d.get("process_name", "postgres"),
         admin_user=d.get("admin_user"),
+        pg_cluster=str(d.get("pg_cluster") or "main"),
+        mesh_ip=d.get("mesh_ip"),
     )
 
 
@@ -343,6 +498,9 @@ def _apply_tls(cluster: Cluster) -> None:
     if cluster.pooler is not None:
         cluster.pooler.sslmode = cluster.sslmode
         cluster.pooler.sslrootcert = cluster.ssl_root_cert
+    for lc in cluster.logical:
+        lc.sslmode = cluster.sslmode
+        lc.sslrootcert = cluster.ssl_root_cert
 
 
 def load_yaml(path: str | Path | None = None) -> Cluster:
@@ -385,6 +543,18 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     cluster.sslmode = str(tls.get("sslmode") or DEFAULT_SSLMODE).strip()
     cluster.ssl_root_cert = (str(tls["root_cert"]).strip()
                              if tls.get("root_cert") else None)
+    net = raw.get("network") or {}
+    if not isinstance(net, dict):
+        raise ConfigError(f"{p}: 'network' has to be a mapping")
+    cluster.control_cidrs = [str(c) for c in net.get("control_cidrs") or []]
+    cluster.app_cidrs = [str(c) for c in net.get("app_cidrs") or []]
+    cluster.logical = [LogicalCopy.from_dict(d) for d in raw.get("logical") or []]
+    mesh = raw.get("mesh") or {}
+    if not isinstance(mesh, dict):
+        raise ConfigError(f"{p}: 'mesh' has to be a mapping")
+    cluster.mesh = {"tags": [str(x) for x in mesh.get("tags") or []],
+                    "moved": [str(x) for x in mesh.get("moved") or []]}
+    cluster.fenced = [str(x) for x in raw.get("fenced") or []]
     return _apply_env(cluster)
 
 
@@ -443,10 +613,12 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user"):
+                  "admin_user", "mesh_ip"):
             v = getattr(n, k)
             if v:
                 entry[k] = v
+        if n.pg_cluster != "main":
+            entry["pg_cluster"] = n.pg_cluster
         doc["nodes"].append(entry)
     if cluster.pg_version:
         doc["postgres_version"] = cluster.pg_version
@@ -454,6 +626,15 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["tls"] = {"sslmode": cluster.sslmode}
         if cluster.ssl_root_cert:
             doc["tls"]["root_cert"] = cluster.ssl_root_cert
+    if cluster.control_cidrs or cluster.app_cidrs:
+        doc["network"] = {"control_cidrs": list(cluster.control_cidrs),
+                          "app_cidrs": list(cluster.app_cidrs)}
+    if cluster.logical:
+        doc["logical"] = [lc.view() for lc in cluster.logical]
+    if cluster.mesh:
+        doc["mesh"] = dict(cluster.mesh)
+    if cluster.fenced:
+        doc["fenced"] = list(cluster.fenced)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

@@ -239,4 +239,5 @@ class CA:
 
 def node_hosts(node) -> list[str]:
     """Every address a client may use to reach a node."""
-    return [h for h in (node.host, node.public_host) if h]
+    return [h for h in dict.fromkeys((node.host, node.public_host,
+                                      getattr(node, "mesh_ip", None))) if h]

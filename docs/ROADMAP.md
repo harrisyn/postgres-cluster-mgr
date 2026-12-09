@@ -43,17 +43,17 @@ primary without ever producing two of them.
    item on clusters still on `prefer`; a dedicated `replicator` role
    with `REPLICATION` only; a generated, hardened `pg_hba.conf`
    (`hostssl` + `scram-sha-256`, explicit CIDRs, no `trust`).
-3. 🚧 **Install PostgreSQL.** (`ha-control provision`) `ha-control provision --version 17` over
+3. ✅ **Install PostgreSQL.** (#4) (`ha-control provision`) `ha-control provision --version 17` over
    SSH: PGDG repo with a pinned signing key, the chosen major version,
    `initdb --data-checksums`, `wal_log_hints = on`,
    `password_encryption = scram-sha-256`, TLS from PR 2, idempotent so
    it can be re-run. Debian/Ubuntu first, RHEL-family next.
-4. 🚧 **Install and configure PgDog.** (`ha-control pgdog`) Generate `pgdog.toml` and
+4. ✅ **Install and configure PgDog.** (#4) (`ha-control pgdog`) Generate `pgdog.toml` and
    `users.toml` from the topology (`role = "auto"`, `tls_verify =
    "verify_full"`, `tls_client_required = true`), install as a systemd
    unit running as its own user, secrets in 0600 files, reload on
    topology change, verify routing through the admin database.
-5. 🚧 **Adopt an existing database, or upgrade it.** (`ha-control adopt`, `ha-control upgrade`) (Requested
+5. ✅ **Adopt an existing database, or upgrade it.** (#4) (`ha-control adopt`, `ha-control upgrade`) (Requested
    2026-12-08.) Connect to an existing primary, detect its version and
    how far it is behind the latest release, then either:
    - **maintain** it: every new node is provisioned with that same
@@ -67,20 +67,25 @@ primary without ever producing two of them.
      dropped is: stop the new one, swap the ports back, start the old
      one. Logical replication as the low-downtime alternative for large
      databases.
-6. 🚧 **Guided onboarding.** (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
+6. ✅ **Guided onboarding.** (#4) (Setup view, `ha-control init`; replicas are now cloned by `provision` itself) A first-run wizard in the console (and
    `ha-control init` in the terminal): hosts, SSH bootstrap, version,
    pooler, then a plan with every step, a typed confirmation, and a
    live job log. Its first question is whether a primary already
    exists (item 5). Ends on a green cluster or a precise "stopped at step
    N, here is the state".
-7. **Monitoring and alerting.** `/metrics` (Prometheus), a status
+7. ✅ **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email and a persisted history are follow-ups) `/metrics` (Prometheus), a status
    history so lag and health have a trend, alert rules (primary down,
    lag over threshold, slot retaining too much WAL, disk, certificate
    expiry, no backup), and notifications to a webhook / email.
-8. **Expand and rejoin.** Add a node end to end (provision, clone,
-   register in the store and in PgDog); remove a node cleanly
-   (slot, pooler, store); `rejoin` the old primary with `pg_rewind`
-   after a switchover instead of leaving it stopped.
+8. ✅ **Expand and rejoin.** (add a replica on another server or the
+   same one, re-applied to PgDog; fencing that stops one cluster and
+   sets manual start; the switch repoints over verify-full on slots and
+   saves the new primary; `rejoin` with `pg_rewind` or a kept-aside
+   reclone; `sync-check`. Removing a node cleanly is still to do.) Add a
+   node end to end (provision, clone, register in the store and in
+   PgDog); remove a node cleanly (slot, pooler, store); `rejoin` the old
+   primary with `pg_rewind` after a switchover instead of leaving it
+   stopped.
 9. **Automatic failover, opt-in.** A monitor with a witness and a
    lease: only promotes when a quorum agrees the primary is gone *and*
    it has been fenced (or its lease has expired), picks the most
@@ -89,10 +94,21 @@ primary without ever producing two of them.
 10. **Durable audit and backups.** Audit log in the encrypted store so
    it survives restarts; pgBackRest integration with a restore test.
 
+## Since the December 2026 audit
+
+- Credentials page: every login by fingerprint, one-step rotation of
+  the control-plane roles, app logins for PgDog. Done.
+- Private network: Tailscale between the servers, with server-to-server
+  traffic moved onto it and pg_hba/certificates following. Done.
+- Still open: remove a node cleanly, synchronous replication as an
+  option, monitoring rules for read copies.
+
 ## Security rules that every PR keeps
 
 - No plaintext secret in a file in the repo, a log line, a URL, an
-  argv, or a response to the browser.
+  argv, or a response to the browser. The one exception is a newly
+  generated app-login password, which goes once, in the response to the
+  request that made it, to the operator who asked for it (no-store).
 - TLS on every connection the tool makes or configures; certificate
   verification on by default for anything new.
 - `scram-sha-256` only; no `trust`, no `md5`.

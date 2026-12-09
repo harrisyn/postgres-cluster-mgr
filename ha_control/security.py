@@ -177,6 +177,20 @@ def audit(cluster: Cluster, reachable: set[str] | None = None,
 # What a hardened setup looks like
 # ---------------------------------------------------------------------------
 
+REWIND_FUNCTIONS = (
+    "pg_ls_dir(text, boolean, boolean)",
+    "pg_stat_file(text, boolean)",
+    "pg_read_binary_file(text)",
+    "pg_read_binary_file(text, bigint, bigint, boolean)",
+)
+
+
+def rewind_grants(role: str) -> str:
+    role = v.pg_ident(role, "role")
+    return "\n".join(f"GRANT EXECUTE ON FUNCTION pg_catalog.{f} TO {role};"
+                     for f in REWIND_FUNCTIONS)
+
+
 def roles_sql(monitor: str = "ha_monitor", admin: str = "ha_admin",
               replicator: str = "replicator") -> str:
     """Three roles, each with only what it needs. No passwords inside:
@@ -213,9 +227,16 @@ ALTER ROLE {admin} REPLICATION;          -- create and drop replication slots
 GRANT SELECT ON pg_hba_file_rules TO {admin};   -- lets the audit read pg_hba
 GRANT EXECUTE ON FUNCTION pg_hba_file_rules() TO {admin};
 
--- Replication: streaming and base backups only. Not a superuser,
--- cannot read tables, cannot log in to a database.
+-- Replication: streaming and base backups only. Not a superuser and
+-- cannot read tables through SQL.
 ALTER ROLE {replicator} NOSUPERUSER NOCREATEDB NOCREATEROLE REPLICATION;
+
+-- Rejoining an old primary with pg_rewind: it reads data files from
+-- the new primary through these four functions (the set the pg_rewind
+-- documentation lists). REPLICATION already lets this role copy every
+-- data file with a base backup, so this adds no access to data; it
+-- only lets a rewind copy the changed blocks instead of everything.
+{rewind_grants(replicator)}
 
 -- Now set each password from psql (hashed on the client, never sent
 -- or logged in the clear):
@@ -244,12 +265,20 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
                 f"{c} matches every address; name the networks instead")
         return str(net)
 
-    def node_net(n: Node) -> str:
+    def one(h: str) -> str:
         try:
-            ip = ipaddress.ip_address(n.host)
+            ip = ipaddress.ip_address(h)
             return f"{ip}/{32 if ip.version == 4 else 128}"
         except ValueError:
-            return n.host  # pg_hba accepts a host name
+            return h  # pg_hba accepts a host name
+
+    def node_nets(n) -> list[str]:
+        # The node's own address, and its mesh address once it has one,
+        # so traffic is admitted on either while a cluster moves.
+        out = [one(n.host)]
+        if getattr(n, "mesh_ip", None):
+            out.append(one(n.mesh_ip))
+        return out
 
     if not control_cidrs:
         raise v.ValidationError("name the control plane's address (CIDR)")
@@ -275,15 +304,36 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
         "# Streaming replication and base backups, between the nodes only.",
     ]
     for n in cluster.nodes:
-        lines.append(w.format("hostssl", "replication", replicator,
-                              node_net(n), "scram-sha-256"))
+        for net in node_nets(n):
+            lines.append(w.format("hostssl", "replication", replicator,
+                                  net, "scram-sha-256"))
+    lines += ["", "# pg_rewind, when an old primary rejoins: the same role, the",
+              "# postgres database only, from the nodes only."]
+    for n in cluster.nodes:
+        for net in node_nets(n):
+            lines.append(w.format("hostssl", "postgres", replicator,
+                                  net, "scram-sha-256"))
+    if getattr(cluster, "logical", None):
+        lines += ["", "# Read copies: logical replication of the copied databases",
+                  "# only, from each copy's address only."]
+        for lc in cluster.logical:
+            lc_dbs = ",".join(v.pg_ident(d, "database") for d in lc.databases)
+            for net in node_nets(lc):
+                lines.append(w.format("hostssl", lc_dbs, "ha_logical", net,
+                                      "scram-sha-256"))
     lines += ["", "# The control plane."]
     for c in control:
         lines.append(w.format("hostssl", "all", cp_users, c, "scram-sha-256"))
-    if apps:
+    pooler = getattr(cluster, "pooler", None)
+    mesh_pooler = [n for n in cluster.nodes if pooler is not None and n.mesh_ip
+                   and pooler.host in (n.host, n.public_host)]
+    if apps or mesh_pooler:
         lines += ["", "# Applications (and the pooler)."]
         for c in apps:
             lines.append(w.format("hostssl", dbs, "all", c, "scram-sha-256"))
+        for n in mesh_pooler:
+            lines.append(w.format("hostssl", dbs, "all", one(n.mesh_ip),
+                                  "scram-sha-256"))
     lines += [
         "",
         "# Everything else is refused, and nothing is accepted without TLS.",

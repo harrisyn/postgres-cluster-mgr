@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import onboarding, ops, pgdog, pki, provision, replicas, security, upgrade
+from . import logical, onboarding, ops, pgdog, pki, provision, replicas, replication, security, upgrade
 from . import validate as v
 from .config import ConfigError
 
@@ -189,30 +189,298 @@ def cmd_switch(args) -> int:
     return 0
 
 
+def _save_new_node(node):
+    """Add a node to wherever the topology lives."""
+    from . import store as store_mod
+    store = store_mod.get_store()
+    if store is None:
+        raise replication.ReplicationError(
+            "the topology is in cluster.yaml; add the node there (or configure "
+            "HA_CONTROL_STORE) and run 'ha-control provision' for it")
+    store.mutate(lambda c: c.nodes.append(node)
+                 if not c.has_node(node.name) else None)
+
+
 def cmd_add_replica(args) -> int:
     cluster = cfg.load(args.config)
+    data = {"name": args.name, "host": args.host, "port": args.port}
+    if args.cluster_name:
+        data["pg_cluster"] = args.cluster_name
+    if args.ssh_user:
+        data["ssh_user"] = args.ssh_user
     try:
-        result = replicas.execute_add_replica(
-            cluster, args.name, args.host, args.port,
-            databases=args.database or None,
-            dry_run=not args.yes,
-            log=lambda m: print(DIM(f"    {m}")),
-        )
-    except (replicas.ReplicaError, ops.SwitchBlocked) as exc:
+        trial, node, plan = replication.plan_add(cluster, data)
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print()
+    print(plan.render())
+    print()
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    try:
+        result = replication.execute_add(
+            trial, node, plan, lambda _c: _save_new_node(node),
+            log=lambda m: print(DIM(f"    {m}")))
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    for w in result.get("warnings", []):
+        print(YELLOW(f"  ! {w}"))
+    print(GREEN(f"\n  {node.name} is streaming as a replica "
+                f"({trial.pg_version}/{node.pg_cluster}).\n"))
+    return 0
+
+
+def cmd_rejoin(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        plan = replication.plan_rejoin(cluster, args.name, args.method)
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(BOLD(f"\n  Rejoin {plan.node} as a replica of {plan.primary} "
+               f"({plan.method})\n"))
+    for w in plan.warnings:
+        print(YELLOW(f"  ! {w}"))
+    for i, st in enumerate(plan.steps, 1):
+        print(f"  {i}. {st.name} - {st.description}")
+    print()
+    if not args.yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    try:
+        replication.execute_rejoin(cluster, plan,
+                                   log=lambda m: print(DIM(f"    {m}")))
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    print(GREEN(f"\n  {plan.node} is streaming from {plan.primary}.\n"))
+    return 0
+
+
+def _store_or_fail():
+    from . import store as store_mod
+    store = store_mod.get_store()
+    if store is None:
+        raise logical.LogicalError("read copies are kept in the encrypted node "
+                                   "store; configure HA_CONTROL_STORE")
+    return store
+
+
+def _print_plan(p, yes: bool) -> bool:
+    print()
+    print(p.render())
+    print()
+    if not yes:
+        print(BOLD("  Dry run. Re-run with --yes to do it.\n"))
+    return yes
+
+
+def cmd_copy(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        if args.copy_cmd == "list":
+            rows = logical.status(cluster)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not rows:
+                print(DIM("\n  No read copies.\n"))
+            for r in rows:
+                head = GREEN("current") if r["in_sync"] else RED("needs attention")
+                print(f"\n  {BOLD(r['name'])}  {r['host']}:{r['port']}  fed by "
+                      f"{r['source']}  {head}")
+                for d in r["databases"]:
+                    lag = "" if d.get("lag_bytes") is None else f", {d['lag_bytes']} bytes behind"
+                    print(f"    {d['database']}: {d['state']}{lag}")
+                for prob in r["problems"]:
+                    print(YELLOW(f"    ! {prob}"))
+            print()
+            return 0 if all(r["in_sync"] for r in rows) else 1
+        if args.copy_cmd == "counts":
+            r = logical.compare_counts(cluster, args.name)
+            for db in r["databases"]:
+                for tb in db["tables"]:
+                    line = f"    {db['database']}.{tb['table']}: {tb['primary']} / {tb['copy']}"
+                    print(GREEN(line) if tb["match"] else RED(line))
+            return 0 if r["match"] else 1
+        if args.copy_cmd == "add":
+            data = {"name": args.name, "host": args.host, "port": args.port,
+                    "databases": args.database, "restart_ok": args.restart_ok}
+            if args.cluster_name:
+                data["pg_cluster"] = args.cluster_name
+            trial, lc, solo, p = logical.plan_create(cluster, data)
+            if not _print_plan(p, args.yes):
+                return 0
+            store = _store_or_fail()
+            logical.execute_create(
+                trial, lc, solo, p,
+                lambda _t: store.mutate(lambda c: c.logical.append(lc)
+                                        if not any(x.name == lc.name for x in c.logical)
+                                        else None),
+                log=lambda m: print(DIM(f"    {m}")))
+            print(GREEN(f"\n  {lc.name} holds {', '.join(lc.databases)} and is streaming.\n"))
+            return 0
+        lc = logical.find(cluster, args.name)
+        p = (logical.plan_resync if args.copy_cmd == "resync"
+             else logical.plan_remove)(cluster, args.name)
+        if not _print_plan(p, args.yes):
+            return 0
+        store = _store_or_fail()
+        logical.run(cluster, lc, p, log=lambda m: print(DIM(f"    {m}")))
+        if args.copy_cmd == "resync":
+            def fix(c):
+                for x in c.logical:
+                    if x.name == lc.name:
+                        x.source = cluster.primary
+            store.mutate(fix)
+        else:
+            store.mutate(lambda c: setattr(c, "logical",
+                                           [x for x in c.logical if x.name != lc.name]))
+        print(GREEN(f"\n  {args.copy_cmd} of {lc.name}: done.\n"))
+        return 0
+    except logical.LogicalError as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
 
-    if result["status"] == "dry-run":
-        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+
+def cmd_failover(args) -> int:
+    from . import failover
+    cluster = cfg.load(args.config)
+    try:
+        p = failover.plan(cluster, args.to)
+        print(BOLD(f"\n  Emergency failover: {p.old_primary} -> {p.target}"))
+        for c in p.candidates:
+            print(f"    {c.name:<14} " + (f"received {c.received_lsn}, receiver "
+                                          f"{c.receiver or 'stopped'}" if c.reachable
+                                          else "unreachable"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(failover.steps_view(p), 1):
+            print(f"  {i}. {st['name']} - {st['description']}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        typed = input(f"\n  Type '{p.confirm}' to confirm: ").strip()
+        if typed != p.confirm:
+            print(RED("  not confirmed; nothing changed\n"))
+            return 2
+        store = _store_or_fail()
+        r = failover.execute(cluster, p, progress=lambda n, s, d, sec: print(
+            DIM(f"    {n}: {s}" + (f" ({sec}s)" if sec is not None else "")
+                + (f" - {d}" if d and s != "running" else ""))))
+        store.mutate(lambda c: (setattr(c, "primary", p.target),
+                                setattr(c, "fenced", sorted((set(c.fenced) | {p.old_primary})
+                                                            - {p.target}))))
+        print(GREEN(f"\n  {p.target} is the primary ({r['seconds']}s). {r['note']}.\n"))
         return 0
-    for s in result["steps"]:
-        print(GREEN(f"    ok  {s}"))
+    except failover.FailoverError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
+def cmd_mesh(args) -> int:
+    from . import mesh
+    cluster = cfg.load(args.config)
+    try:
+        if args.mesh_cmd == "status":
+            st = mesh.state(cluster)
+            print(BOLD("\n  Private network (Tailscale)"))
+            print(f"    auth key: " + (GREEN("stored ") + st["key"]["fingerprint"]
+                                      if st["key"]["stored"] else YELLOW("not set")))
+            print(f"    tags: {', '.join(st['tags'])}")
+            for m in st["members"]:
+                print(f"    {m['name']:<14} {m['host']:<16} {m['mesh_ip'] or '-':<16} {m['state']}")
+            print()
+            return 0
+        if args.mesh_cmd == "key":
+            # Never from argv: read it from stdin, or a hidden prompt.
+            if sys.stdin.isatty():
+                import getpass
+                key = getpass.getpass("  Tailscale auth key: ")
+            else:
+                key = sys.stdin.readline()
+            print(GREEN(f"\n  stored, fingerprint {mesh.set_auth_key(key)}\n"))
+            return 0
+        store = _store_or_fail() if args.yes else None
+        save = (lambda f: store.mutate(f)) if store else (lambda f: None)
+        p = mesh.plan(cluster, {"tags": args.tag or None,
+                                "restart_ok": args.restart_ok}, save)
+        print(BOLD("\n  Build the private network"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(p.steps, 1):
+            print(f"  {i}. {st.name} - {st.description}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        mesh.execute(cluster, p, log=lambda m: print(DIM(f"    {m}")))
+        print(GREEN("\n  The servers talk over the private network.\n"))
+        return 0
+    except mesh.MeshError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
+def cmd_credentials(args) -> int:
+    from . import credentials as creds
+    cluster = cfg.load(args.config)
+    try:
+        if args.cred_cmd == "list":
+            inv = creds.inventory(cluster)
+            if args.json:
+                print(json.dumps(inv, indent=2))
+                return 0
+            print(BOLD("\n  Database roles") + DIM("  (fingerprints, never passwords)"))
+            for r in inv["roles"]:
+                state = (GREEN("stored ") + r["fingerprint"]) if r["stored"] \
+                    else DIM("not managed here")
+                print(f"    {r['role']:<12} {state}  {DIM(r['used_for'])}"
+                      + (DIM(f"  set {r['set_at']}") if r.get("set_at") else ""))
+            print(BOLD("\n  App logins"))
+            for a in inv["apps"] or []:
+                print(f"    {a['name']:<12} {a['database']}  {a['fingerprint']}")
+            if not inv["apps"]:
+                print(DIM("    none"))
+            print()
+            return 0
+        p = creds.plan_rotate(cluster, args.role)
+        print(BOLD(f"\n  Rotate {args.role}'s password"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(p.steps, 1):
+            print(f"  {i}. {st.name} - {st.description}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        creds.rotate(cluster, p, log=lambda m: print(DIM(f"    {m}")))
+        print(GREEN(f"\n  {args.role} has a new password, in use everywhere.\n"))
+        return 0
+    except creds.CredentialError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
+def cmd_sync_check(args) -> int:
+    cluster = cfg.load(args.config)
+    try:
+        r = replication.sync_check(cluster, wait=args.wait)
+    except replication.ReplicationError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0 if r["all_in_sync"] else 1
+    print(BOLD(f"\n  {r['primary']} at {r['lsn']} (timeline {r['timeline']})\n"))
+    for row in r["replicas"]:
+        if row["in_sync"]:
+            print(GREEN(f"    in sync   {row['name']}  ({row.get('sync_state') or 'async'})"))
+        else:
+            print(RED(f"    behind    {row['name']}: " + "; ".join(row["problems"])))
     print()
-    print(GREEN(f"  {args.name} is now streaming as a replica."))
-    if result.get("note"):
-        print(DIM(f"  {result['note']}"))
-    print()
-    return 0
+    return 0 if r["all_in_sync"] else 1
 
 
 def cmd_remove_replica(args) -> int:
@@ -699,10 +967,80 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name", required=True)
     s.add_argument("--host", required=True)
     s.add_argument("--port", type=int, default=5432)
-    s.add_argument("--database", action="append",
-                   help="limit to these databases (repeatable)")
+    s.add_argument("--cluster-name", help="Debian cluster name; defaults to "
+                   "main, or r_<name> on a server that already runs one")
+    s.add_argument("--ssh-user", help="defaults to the primary's SSH user")
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_add_replica)
+
+    s = sub.add_parser("rejoin", help="turn an old primary (or a broken "
+                       "replica) back into a replica of the primary")
+    s.add_argument("name")
+    s.add_argument("--method", choices=replication.REJOIN_METHODS,
+                   default="rewind", help="pg_rewind (default), or set the "
+                   "data aside and clone afresh")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_rejoin)
+
+    s = sub.add_parser("copy", help="read copies of chosen databases "
+                       "(logical replication; never promoted)")
+    csub = s.add_subparsers(dest="copy_cmd", required=True)
+    c = csub.add_parser("list", help="every copy, per database: state and lag")
+    c.add_argument("--json", action="store_true")
+    c = csub.add_parser("add", help="create a read copy")
+    c.add_argument("--name", required=True)
+    c.add_argument("--host", required=True)
+    c.add_argument("--port", type=int, default=5432)
+    c.add_argument("--database", action="append", required=True,
+                   help="a database to copy (repeatable)")
+    c.add_argument("--cluster-name")
+    c.add_argument("--restart-ok", action="store_true",
+                   help="allow restarting every node once to turn on logical decoding")
+    c.add_argument("--yes", action="store_true")
+    for name, text in (("counts", "compare exact row counts, table by table"),
+                       ("resync", "follow the current primary and copy afresh"),
+                       ("remove", "stop feeding a copy (its data stays)")):
+        c = csub.add_parser(name, help=text)
+        c.add_argument("name")
+        if name != "counts":
+            c.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_copy)
+
+    s = sub.add_parser("failover", help="the primary's server is dead: promote "
+                       "the most up-to-date replica")
+    s.add_argument("--to", help="a specific replica (default: the most advanced)")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_failover)
+
+    s = sub.add_parser("mesh", help="a private Tailscale network between the servers")
+    msub = s.add_subparsers(dest="mesh_cmd", required=True)
+    msub.add_parser("status", help="the auth key and each server's mesh address")
+    msub.add_parser("key", help="store the auth key (read from stdin, never argv)")
+    c = msub.add_parser("up", help="join every server and move the cluster onto the mesh")
+    c.add_argument("--tag", action="append", help="tailnet tag (default tag:ha-control)")
+    c.add_argument("--restart-ok", action="store_true",
+                   help="allow one PostgreSQL restart per server")
+    c.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_mesh)
+
+    s = sub.add_parser("credentials", help="database credentials: fingerprints "
+                       "and rotation")
+    crsub = s.add_subparsers(dest="cred_cmd", required=True)
+    c = crsub.add_parser("list", help="every credential, by fingerprint")
+    c.add_argument("--json", action="store_true")
+    c = crsub.add_parser("rotate", help="new password for a control-plane role, "
+                         "rolled out everywhere it is used")
+    c.add_argument("role", choices=["ha_monitor", "ha_admin", "replicator",
+                                    "ha_logical"])
+    c.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_credentials)
+
+    s = sub.add_parser("sync-check", help="prove every replica is a complete, "
+                       "current copy of the primary")
+    s.add_argument("--wait", type=float, default=10.0,
+                   help="seconds each replica gets to catch up (default 10)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_sync_check)
 
     s = sub.add_parser("remove-replica", help="stop managing a replica")
     s.add_argument("--name", required=True)

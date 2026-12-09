@@ -6,11 +6,9 @@
 <meta name="robots" content="noindex, nofollow">
 <title>HA Control — PostgreSQL HA control plane</title>
 <link rel="stylesheet" href="/static/app.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230e131a'/><path d='M9 22V10h6a4 4 0 0 1 0 8h-3l5 4' stroke='%23f2b544' stroke-width='2.4' fill='none' stroke-linecap='square'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%235a57ff'/><path d='M9 22V10h6a4 4 0 0 1 0 8h-3l5 4' stroke='%23ffffff' stroke-width='2.4' fill='none' stroke-linecap='square'/></svg>">
 </head>
 <body>
-
-<div class="canvas" aria-hidden="true"></div>
 
 <!-- ─────────────────────────  SIGN IN  ───────────────────────── -->
 <section id="login" class="login" hidden>
@@ -26,7 +24,7 @@
           <circle cx="24" cy="24" r="2.6" fill="currentColor" opacity=".65"/>
         </svg>
         <div>
-          <h1 class="mark__name">HA CONTROL</h1>
+          <h1 class="mark__name">HA Control</h1>
           <p class="mark__sub">PostgreSQL HA control plane</p>
         </div>
       </div>
@@ -72,82 +70,98 @@
 </section>
 
 <!-- ─────────────────────────  CONSOLE  ───────────────────────── -->
-<section id="console" hidden>
+<section id="console" class="shell" hidden>
 
-  <header class="topbar">
-    <div class="topbar__brand">
+  <aside class="sidebar" aria-label="Sections">
+    <div class="sidebar__brand">
       <svg class="mark__glyph" viewBox="0 0 32 32" aria-hidden="true">
-        <path d="M16 10.6v4.8M16 15.4 9.8 21.2M16 15.4l6.2 5.8"
-              stroke="currentColor" stroke-width="2" fill="none"
-              stroke-linecap="round"/>
+        <path d="M16 10.6v4.8M16 15.4 9.8 21.2M16 15.4l6.2 5.8" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
         <circle cx="16" cy="7" r="3.2" fill="currentColor"/>
         <circle cx="8" cy="24" r="2.6" fill="currentColor" opacity=".65"/>
         <circle cx="24" cy="24" r="2.6" fill="currentColor" opacity=".65"/>
       </svg>
       <div>
-        <p class="topbar__name">HA CONTROL</p>
-        <p class="topbar__cluster" id="tb-cluster">cluster</p>
+        <p class="sidebar__name">HA Control</p>
+        <p class="sidebar__cluster" id="tb-cluster">cluster</p>
       </div>
     </div>
-
-    <div class="topbar__state" id="tb-state"></div>
-
-    <div class="topbar__right">
-      <span class="stamp" id="tb-updated">—</span>
+    <nav class="nav">
+      <p class="nav__group">Cluster</p>
+      <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
+      <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
+      <a class="nav__item" href="#/replication" data-nav="replication"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M4 6v2a4 4 0 0 0 4 4h2"/></svg><span>Replication</span><span class="nav__badge" id="badge-replication" hidden></span></a>
+      <a class="nav__item" href="#/copies" data-nav="copies"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6" cy="4" rx="4" ry="1.75"/><path d="M2 4v6c0 1 1.8 1.75 4 1.75"/><path d="M10 7.5 14 7.5M12 5.5l2 2-2 2"/><path d="M10 4v2"/></svg><span>Read copies</span><span class="nav__badge" id="badge-copies" hidden></span></a>
+      <a class="nav__item" href="#/monitoring" data-nav="monitoring"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg><span>Monitoring</span><span class="nav__badge" id="badge-monitoring" hidden></span></a>
+      <p class="nav__group">Manage</p>
+      <a class="nav__item" href="#/setup" data-nav="setup"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span>Setup</span><span class="nav__badge" id="badge-setup" hidden></span></a>
+      <a class="nav__item" href="#/network" data-nav="network"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3" r="1.75"/><circle cx="3" cy="12.5" r="1.75"/><circle cx="13" cy="12.5" r="1.75"/><path d="M7 4.5 4 11M9 4.5l3 6.5M4.75 12.5h6.5"/></svg><span>Network</span><span class="nav__badge" id="badge-network" hidden></span></a>
+      <a class="nav__item" href="#/credentials" data-nav="credentials"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4 13.5 2.5M11 5l2 2"/></svg><span>Credentials</span><span class="nav__badge" id="badge-credentials" hidden></span></a>
+      <a class="nav__item" href="#/activity" data-nav="activity"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Activity</span><span class="nav__badge" id="badge-activity" hidden></span></a>
+    </nav>
+    <div class="sidebar__foot">
       <div class="who">
         <span class="who__dot" aria-hidden="true"></span>
         <span class="who__name" id="tb-user">—</span>
       </div>
-      <button class="btn btn--ghost btn--sm" id="btn-refresh" type="button"
-              title="Re-read the cluster">Refresh</button>
-      <button class="btn btn--ghost btn--sm" id="btn-logout" type="button">Sign out</button>
+      <button class="btn btn--ghost btn--sm btn--block" id="btn-logout" type="button">Sign out</button>
     </div>
-  </header>
+  </aside>
 
-  <main class="canvas-main">
-
-    <!-- first-run setup -->
-    <section class="panel" id="panel-setup" hidden>
-      <div class="panel__head">
-        <h2 class="panel__title">Setup</h2>
-        <p class="panel__note" id="setup-note">Build the cluster: install or adopt PostgreSQL, harden it, add replicas and the pooler</p>
-        <button class="btn btn--ghost btn--sm" id="btn-setup-toggle" type="button">Hide</button>
+  <div class="main">
+    <header class="pagehead">
+      <div>
+        <p class="crumbs" id="page-crumbs">Cluster</p>
+        <h1 class="pagehead__title" id="page-title">Overview</h1>
       </div>
-      <div class="panel__body" id="setup-body"></div>
-    </section>
-
-    <!-- cluster rail -->
-    <section class="panel" id="panel-cluster">
-      <div class="panel__head">
-        <h2 class="panel__title">Topology</h2>
-        <p class="panel__note" id="cluster-note"></p>
+      <div class="pagehead__state" id="tb-state"></div>
+      <div class="pagehead__right">
+        <span class="stamp" id="tb-updated">—</span>
+        <button class="btn btn--secondary btn--sm" id="btn-refresh" type="button" title="Re-read the cluster">Refresh</button>
       </div>
-      <div class="rail" id="rail"></div>
-      <div class="pooler" id="pooler"></div>
-    </section>
+    </header>
 
-    <!-- node definitions -->
-    <section class="panel" id="panel-nodes">
-      <div class="panel__head">
-        <h2 class="panel__title">Nodes</h2>
-        <p class="panel__note" id="nodes-note">The topology the app reconciles against</p>
-        <button class="btn btn--ghost btn--sm" id="btn-node-add" type="button">Add a node</button>
-      </div>
-      <div class="panel__body" id="nodes-body"></div>
-      <div id="node-form"></div>
-    </section>
+    <main class="canvas-main">
 
-    <!-- attention -->
-    <section class="panel panel--attention" id="panel-attention" hidden>
-      <div class="panel__head">
-        <h2 class="panel__title">Attention</h2>
-        <p class="panel__note">Conditions the control plane cannot work around</p>
-      </div>
-      <div class="notices" id="notices"></div>
-    </section>
+    <div class="page" data-page="overview">
+      <div class="stats" id="overview-stats"></div>
+      <section class="panel panel--attention" id="panel-attention" hidden>
+        <div class="panel__head">
+          <h2 class="panel__title">Attention</h2>
+          <p class="panel__note">Conditions the control plane cannot work around</p>
+        </div>
+        <div class="notices" id="notices"></div>
+      </section>
+      <section class="panel" id="panel-cluster">
+        <div class="panel__head">
+          <h2 class="panel__title">Topology</h2>
+          <p class="panel__note" id="cluster-note"></p>
+        </div>
+        <div class="rail" id="rail"></div>
+        <div class="pooler" id="pooler"></div>
+      </section>
+    </div>
 
-    <!-- actions -->
-    <div class="split">
+    <div class="page" data-page="servers" hidden>
+      <section class="panel" id="panel-nodes">
+        <div class="panel__head">
+          <h2 class="panel__title">Nodes</h2>
+          <p class="panel__note" id="nodes-note">The topology the app reconciles against</p>
+          <button class="btn btn--secondary btn--sm" id="btn-node-add" type="button">Add a node</button>
+        </div>
+        <div class="panel__body" id="nodes-body"></div>
+        <div id="node-form"></div>
+      </section>
+      <section class="panel" id="panel-servers">
+        <div class="panel__head">
+          <h2 class="panel__title">Health</h2>
+          <p class="panel__note">Disk, memory, PostgreSQL state and the log</p>
+          <button class="btn btn--secondary btn--sm" id="btn-servers-refresh" type="button">Refresh</button>
+        </div>
+        <div class="panel__body" id="servers-body"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="replication" hidden>
       <section class="panel" id="panel-switch">
         <div class="panel__head">
           <h2 class="panel__title">Switch primary</h2>
@@ -155,45 +169,115 @@
         </div>
         <div class="panel__body" id="switch-body"></div>
       </section>
-
       <section class="panel" id="panel-replica">
         <div class="panel__head">
           <h2 class="panel__title">Add replica</h2>
-          <p class="panel__note">Clone the primary onto a new host</p>
+          <p class="panel__note">Another server, or a second cluster on the same one</p>
         </div>
         <div class="panel__body" id="replica-body"></div>
       </section>
+      <section class="panel" id="panel-sync">
+        <div class="panel__head">
+          <h2 class="panel__title">In sync</h2>
+          <p class="panel__note" id="sync-note">Same cluster, same timeline, and replayed up to the primary's position</p>
+          <button class="btn btn--secondary btn--sm" id="btn-sync-check" type="button">Check now</button>
+        </div>
+        <div class="panel__body" id="sync-body"></div>
+      </section>
+      <section class="panel" id="panel-rejoin">
+        <div class="panel__head">
+          <h2 class="panel__title">Rejoin</h2>
+          <p class="panel__note">Turn an old primary, or a replica that stopped streaming, back into a replica</p>
+        </div>
+        <div class="panel__body" id="rejoin-body"></div>
+      </section>
     </div>
 
-    <!-- credentials -->
-    <section class="panel" id="panel-credentials">
-      <div class="panel__head">
-        <h2 class="panel__title">Credentials</h2>
-        <p class="panel__note">One shared key pair for every node</p>
-      </div>
-      <div class="panel__body" id="credentials-body"></div>
-    </section>
+    <div class="page" data-page="copies" hidden>
+      <section class="panel" id="panel-copies">
+        <div class="panel__head">
+          <h2 class="panel__title">Read copies</h2>
+          <p class="panel__note" id="copies-note">Chosen databases, kept current by logical replication. For reading; never promoted</p>
+          <button class="btn btn--secondary btn--sm" id="btn-copies-refresh" type="button">Refresh</button>
+        </div>
+        <div class="panel__body" id="copies-body"></div>
+      </section>
+      <section class="panel" id="panel-copy-add">
+        <div class="panel__head">
+          <h2 class="panel__title">New read copy</h2>
+          <p class="panel__note">Its own PostgreSQL cluster, on any server, holding only the databases you choose</p>
+        </div>
+        <div class="panel__body" id="copy-add-body"></div>
+      </section>
+    </div>
 
-    <!-- servers -->
-    <section class="panel" id="panel-servers">
-      <div class="panel__head">
-        <h2 class="panel__title">Servers</h2>
-        <p class="panel__note">Disk, memory, PostgreSQL state and the log</p>
-        <button class="btn btn--ghost btn--sm" id="btn-servers-refresh" type="button">Refresh</button>
-      </div>
-      <div class="panel__body" id="servers-body"></div>
-    </section>
+    <div class="page" data-page="monitoring" hidden>
+      <section class="panel" id="panel-monitor">
+        <div class="panel__head">
+          <h2 class="panel__title">Alerts</h2>
+          <p class="panel__note" id="monitor-note">Sampled in the background; alerts fire after two bad samples in a row</p>
+          <button class="btn btn--secondary btn--sm" id="btn-monitor-window" type="button">24 hours</button>
+        </div>
+        <div class="panel__body" id="monitor-body"></div>
+      </section>
+    </div>
 
-    <!-- activity -->
-    <section class="panel" id="panel-activity">
-      <div class="panel__head">
-        <h2 class="panel__title">Activity</h2>
-        <p class="panel__note">Operations performed through this console</p>
-      </div>
-      <div class="log" id="log"></div>
-    </section>
+    <div class="page" data-page="setup" hidden>
+      <section class="panel" id="panel-setup">
+        <div class="panel__head">
+          <h2 class="panel__title">Build the cluster</h2>
+          <p class="panel__note" id="setup-note">Install or adopt PostgreSQL, harden it, add replicas and the pooler</p>
+        </div>
+        <div class="panel__body" id="setup-body"></div>
+      </section>
+    </div>
 
-  </main>
+    <div class="page" data-page="network" hidden>
+      <section class="panel" id="panel-mesh">
+        <div class="panel__head">
+          <h2 class="panel__title">Private network</h2>
+          <p class="panel__note">Tailscale between the servers, for when they cannot reach each other privately</p>
+        </div>
+        <div class="panel__body" id="mesh-body"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="credentials" hidden>
+      <section class="panel" id="panel-dbroles">
+        <div class="panel__head">
+          <h2 class="panel__title">Database roles</h2>
+          <p class="panel__note">The logins the control plane and the servers use. Fingerprints only, never passwords</p>
+        </div>
+        <div class="panel__body" id="dbroles-body"></div>
+      </section>
+      <section class="panel" id="panel-applogins">
+        <div class="panel__head">
+          <h2 class="panel__title">App logins</h2>
+          <p class="panel__note">Logins for your applications, routed by PgDog</p>
+        </div>
+        <div class="panel__body" id="applogins-body"></div>
+      </section>
+      <section class="panel" id="panel-credentials">
+        <div class="panel__head">
+          <h2 class="panel__title">SSH key</h2>
+          <p class="panel__note">One shared key pair for every node</p>
+        </div>
+        <div class="panel__body" id="credentials-body"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="activity" hidden>
+      <section class="panel" id="panel-activity">
+        <div class="panel__head">
+          <h2 class="panel__title">Activity</h2>
+          <p class="panel__note">Operations performed through this console</p>
+        </div>
+        <div class="log" id="log"></div>
+      </section>
+    </div>
+
+    </main>
+  </div>
 </section>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>

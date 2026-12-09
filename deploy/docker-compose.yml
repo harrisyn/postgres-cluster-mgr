@@ -97,6 +97,10 @@ services:
       HA_CONTROL_STORE: "${HA_CONTROL_STORE:-/var/lib/ha-control/cluster.db.enc}"
       HA_CONTROL_STORE_KEY: "${HA_CONTROL_STORE_KEY:-}"
       HA_CONTROL_STORE_KEY_FILE: "${HA_CONTROL_STORE_KEY_FILE:-}"
+      HA_CONTROL_MONITOR_INTERVAL: "${HA_CONTROL_MONITOR_INTERVAL:-30}"
+      HA_CONTROL_ALERT_WEBHOOK: "${HA_CONTROL_ALERT_WEBHOOK:-}"
+      HA_CONTROL_ALERT_WEBHOOK_SECRET: "${HA_CONTROL_ALERT_WEBHOOK_SECRET:-}"
+      HA_CONTROL_METRICS_TOKEN: "${HA_CONTROL_METRICS_TOKEN:-}"
     volumes:
       # Absolute source paths. A relative source (`./cluster.yaml`) makes
       # Docker create an empty DIRECTORY when the file is not in the

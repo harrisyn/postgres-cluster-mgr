@@ -461,6 +461,18 @@ def build(cluster: Cluster, choices: Choices,
                         "every node added from now on is installed with it",
                         pin))
 
+    def save_network(log):
+        cluster.control_cidrs = list(choices.control_cidrs)
+        cluster.app_cidrs = list(app_cidrs)
+        persist(cluster)
+        return ("saved the networks; later replicas and rejoins render "
+                "pg_hba.conf from them")
+    s.ops.insert(0, Op("network", "Save the networks that may connect",
+                       f"control plane {', '.join(choices.control_cidrs)}"
+                       + (f"; applications {', '.join(app_cidrs)}"
+                          if app_cidrs else ""),
+                       save_network))
+
     if harden:
         verb = "Provision" if choices.mode == "new" else "Harden"
 
