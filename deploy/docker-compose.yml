@@ -15,6 +15,8 @@
 #   * run pg_basebackup for a new replica
 #
 # The .pgpass file holds the database passwords. It is never in git.
+# /etc/ha-control/pgpass on the host is only the seed; the live copy is
+# in the secrets volume, where the setup can add generated passwords.
 
 services:
   ha-control:
@@ -26,7 +28,12 @@ services:
       - dokploy-network
     environment:
       HA_CONTROL_CONFIG: /etc/ha-control/cluster.yaml
-      HA_CONTROL_PGPASSFILE: /etc/ha-control/pgpass
+      # The live passfile is in the secrets volume, so the setup can
+      # save the passwords it generates. The read-only file mounted
+      # below is the seed: it is copied in (0600) the first time the
+      # app starts and the live file does not exist yet.
+      HA_CONTROL_PGPASSFILE: "${HA_CONTROL_PGPASSFILE:-/etc/ha-control/secrets/pgpass}"
+      HA_CONTROL_PGPASSFILE_SEED: "${HA_CONTROL_PGPASSFILE_SEED:-/etc/ha-control/pgpass}"
       HA_CONTROL_BACKUP_DIR: /backups
       HA_CONTROL_MAX_LAG_BYTES: "16777216"
       HA_CONTROL_SSH_KEY: /root/.ssh/id_rsa

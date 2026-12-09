@@ -325,3 +325,18 @@ def test_versions_offered_are_installable_and_newest_first():
     assert majors == sorted(majors, reverse=True)
     assert set(majors) <= set(pv.SUPPORTED_VERSIONS)
     assert view["recommended"] == majors[0]
+
+
+def test_readiness_says_the_store_key_is_missing(env, monkeypatch):
+    monkeypatch.setenv("HA_CONTROL_STORE", str(env / "cluster.db.enc"))
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY", raising=False)
+    monkeypatch.delenv("HA_CONTROL_STORE_KEY_FILE", raising=False)
+    checks = {c.key: c for c in ob.readiness(_cluster(), editable=False)}
+    assert "HA_CONTROL_STORE_KEY" in checks["editable"].detail
+    assert "is set but" in checks["editable"].detail
+
+
+def test_readiness_asks_for_the_store_when_none_is_set(env, monkeypatch):
+    monkeypatch.delenv("HA_CONTROL_STORE", raising=False)
+    checks = {c.key: c for c in ob.readiness(_cluster(), editable=False)}
+    assert checks["editable"].detail.startswith("set HA_CONTROL_STORE")

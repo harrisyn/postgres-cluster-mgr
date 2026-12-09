@@ -389,7 +389,8 @@ the **Setup** panel at the top of the console (or `ha-control init` in
 a terminal, which asks the same questions). Define the hosts in the
 Nodes panel and give the control plane SSH access first; then:
 
-1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE`), the
+1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE` *and*
+   `HA_CONTROL_STORE_KEY`: the store is ignored without a key), the
    pgpass file is writable, every node has an SSH key, and whether a
    CA exists yet (the setup creates one if not).
 2. **Is there already a database on the primary?**
@@ -536,9 +537,11 @@ but its data comes from the primary:
 It stops at the first failed step and says which steps completed;
 every step checks before it changes, so it is safe to run again.
 Running it again also rotates the three role passwords. The pgpass
-file has to be writable for a primary: the compose mounts
-`/etc/ha-control/pgpass` read-only, so point `HA_CONTROL_PGPASSFILE`
-at a file in the secrets volume before provisioning from the
+file has to be writable for a primary. The compose mounts
+`/etc/ha-control/pgpass` read-only as a seed and points
+`HA_CONTROL_PGPASSFILE` at `/etc/ha-control/secrets/pgpass`, which is
+copied from the seed on first start; an older compose that still points
+it at the read-only file has to be updated before provisioning from the
 container.
 
 ## Adopting an existing database, or upgrading it
@@ -1284,7 +1287,8 @@ management API answers `503` and only `/healthz` works.
 | Variable | Purpose |
 |---|---|
 | `HA_CONTROL_CONFIG` | path to `cluster.yaml` (default `/etc/ha-control/cluster.yaml`) |
-| `HA_CONTROL_PGPASSFILE` | path to the `.pgpass` file (default `/etc/ha-control/pgpass`) |
+| `HA_CONTROL_PGPASSFILE` | path to the `.pgpass` file (default `/etc/ha-control/pgpass`; the compose uses `/etc/ha-control/secrets/pgpass` so it is writable) |
+| `HA_CONTROL_PGPASSFILE_SEED` | a read-only `.pgpass` copied (0600) into `HA_CONTROL_PGPASSFILE` when that file does not exist yet; the compose uses the mounted `/etc/ha-control/pgpass` |
 | `HA_CONTROL_SSH_KEY` | the SSH key to use for the nodes |
 | `HA_CONTROL_BACKUP_DIR` | where the pre-switch dumps go (default `/var/backups/ha-control`) |
 | `HA_CONTROL_MAX_LAG_BYTES` | refuse to switch above this lag (default 16 MiB) |
