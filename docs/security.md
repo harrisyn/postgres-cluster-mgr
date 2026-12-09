@@ -7,6 +7,7 @@ them, and their backups, as safe as a root password.
 
 - [The console](#the-console)
 - [The encrypted node store](#the-encrypted-node-store)
+- [Server access, the vault and console commands](#server-access-the-vault-and-console-commands)
 - [The SSH credential bootstrap](#the-ssh-credential-bootstrap)
 - [Host keys](#host-keys)
 - [TLS, the cluster CA and the audit](#tls-the-cluster-ca-and-the-audit)
@@ -29,6 +30,8 @@ them, and their backups, as safe as a root password.
 | Credentials in a log | none — the access log records the method and the path only |
 | Failed sign-ins | locked out after `HA_CONTROL_UI_MAX_ATTEMPTS` tries |
 | No credential configured | the management API answers `503` and refuses everything |
+| Sensitive actions | saving Settings and running a console command ask for the password again; misses count toward the lockout |
+| Session key | generated on first start and kept in the store's vault, unless `HA_CONTROL_UI_SESSION_SECRET` pins one |
 
 `/healthz` stays **open** on purpose: the container healthcheck calls
 it, so it has to answer `200` whatever the console is doing.
@@ -44,7 +47,6 @@ container:
 ```bash
 HA_CONTROL_UI_USERNAME=admin
 HA_CONTROL_UI_PASSWORD=$(openssl rand -base64 24)
-HA_CONTROL_UI_SESSION_SECRET=$(openssl rand -hex 32)
 ```
 
 A hash instead of the plaintext, so the password itself never exists
@@ -70,9 +72,10 @@ plain HTTP, so serve it through a TLS reverse proxy and set
 | Storage | SQLite, in `/var/lib/ha-control/cluster.db.enc` (a volume) |
 | Encryption | AES-256-GCM over the whole database; the plaintext only exists in memory |
 | Key | `HA_CONTROL_STORE_KEY` (or `HA_CONTROL_STORE_KEY_FILE`) — PBKDF2, 600 000 rounds, with the salt in the file header |
-| Seed | `cluster.yaml` stays the seed: the store is seeded from it the first time the app starts with a key, and stays read-only |
+| Seed | optional: `cluster.yaml` is imported the first time the app starts with a key, if it exists; otherwise the store starts empty |
+| What else is in it | the settings, and a vault of secrets (uploaded SSH keys, the session key, the webhook secret, the metrics token), each encrypted again with AES-256-GCM under an HKDF-derived key, with its name as associated data |
 | Without a key | and without a store file yet: the seed file remains the source of truth and the console says the topology cannot be edited — so setting the path alone changes nothing. Once the store file exists the key is what opens it, and without it the app fails closed rather than falling back to the seed |
-| Secrets | none. The SSH private keys and the initial credentials stay in the credential store, which is a root-owned directory with 0600 files |
+| Other secrets | the shared SSH key, the pgpass file and the CA stay in the secrets volume, a root-owned directory with 0600 files |
 | A broken change | refused: the topology is validated before it is written, so a change that would leave the cluster without a primary is never saved |
 | Activity log | the change is recorded with the *names* of the fields that changed, never their values |
 
@@ -84,6 +87,27 @@ node takes it out of the topology — it does not touch the server:
 PostgreSQL keeps running and the app stops managing it. The primary
 cannot be removed; promote another node first.
 
+
+## Server access, the vault and console commands
+
+Adding a server can use a one-time password, the shared key, or an
+**uploaded private key** that is kept in the vault and decrypted only into
+a 0600 file under `/dev/shm` for one connection. The shared key is then
+installed either for the login account or, as recommended, for a dedicated
+**service account** (`ha-control`): password locked, key `restrict`ed and
+limited with `from=` to the control plane's networks, with passwordless
+sudo through a `visudo`-checked drop-in. The sudo rule is full sudo on
+purpose: installs and fencing need root, and a "scoped" rule over `bash`
+or `systemctl` would be root anyway. What the account buys is no root SSH
+login, no password to steal, per-command sudo logging, and one file to
+delete to revoke it.
+
+A node's **Command** tab runs a reviewed one-off command as root. It needs
+your password each time, a typed confirmation and a server-enforced time
+limit. Its output is capped and scrubbed of secrets, and only the command
+(never the output) is logged. It can be turned off in Settings.
+
+[SERVER-ACCESS.md](SERVER-ACCESS.md) has the full detail.
 
 ## The SSH credential bootstrap
 

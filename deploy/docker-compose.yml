@@ -2,13 +2,11 @@
 #
 # Quick start (see the README for the whole walk-through):
 #
-#   sudo mkdir -p /etc/ha-control
-#   sudoedit /etc/ha-control/cluster.yaml                        # your first server
-#   sudo install -m 600 /dev/null /etc/ha-control/pgpass          # passwords, if any
-#   cp .env.example .env                                         # fill in the secrets
+#   cp .env.example .env && chmod 600 .env    # set the password and store key
 #   docker compose up -d
 #
-# Then open http://<this host>:8080/ and sign in.
+# Then open http://<this host>:8080/, sign in, and add your first server
+# on the Architecture page. It becomes the primary.
 #
 # The console speaks plain HTTP. Put it behind a TLS-terminating reverse
 # proxy (Caddy, nginx, Traefik) before you reach it over any network you
@@ -40,18 +38,19 @@ services:
       # tunnel. Change to "8080:8080" only on a trusted private network.
       - "127.0.0.1:8080:8080"
     volumes:
-      # Seed files from the host, read-only. Use absolute paths: a
-      # relative source that does not exist makes Docker create an empty
-      # directory in its place, and the app then fails to read it.
-      - /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro
-      - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
       # State. Back up ha-control-secrets and ha-control-state.
       - ha-control-secrets:/etc/ha-control/secrets
       - ha-control-state:/var/lib/ha-control
       - ha-control-backups:/backups
-      # Optional: an SSH key you already use for your servers, if you do
-      # not want to bootstrap them onto the app's own shared key. Point
-      # a node's ssh_key (or HA_CONTROL_SSH_KEY) at the file inside.
+      # Optional seed files, read once on first start (see the README).
+      # Uncomment only when the file exists on the host: Docker turns a
+      # missing source path into an empty directory. Use absolute paths.
+      #   servers you already run, imported into the store:
+      # - /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro
+      #   the password of an existing database login, for adopting it:
+      # - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
+      # Optional: a key for a PgDog host that is not one of the database
+      # servers (HA_CONTROL_SSH_KEY). Database servers use the shared key.
       # - /root/.ssh/ha-control:/root/.ssh/ha-control:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=5)"]

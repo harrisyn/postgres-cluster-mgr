@@ -8,8 +8,9 @@
 - [Example: Traefik on Dokploy, with continuous deployment](#example-traefik-on-dokploy-with-continuous-deployment)
 
 Whatever you use, keep these the same: the three volumes (secrets, state,
-backups), the read-only seed files mounted by **absolute path**, a
-writable `HA_CONTROL_PGPASSFILE` inside the secrets volume, and a store key.
+backups), a writable `HA_CONTROL_PGPASSFILE` inside the secrets volume, a
+store key, and (if you use them) the seed files mounted read-only by
+**absolute path**.
 
 ## `docker run`
 
@@ -25,16 +26,16 @@ docker run -d --name ha-control --restart unless-stopped \
   -e HA_CONTROL_PGPASSFILE=/etc/ha-control/secrets/pgpass \
   -e HA_CONTROL_PGPASSFILE_SEED=/etc/ha-control/pgpass \
   -e HA_CONTROL_BACKUP_DIR=/backups \
-  -v /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro \
-  -v /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro \
   -v ha-control-secrets:/etc/ha-control/secrets \
   -v ha-control-state:/var/lib/ha-control \
   -v ha-control-backups:/backups \
   ghcr.io/harrisyn/postgres-cluster-mgr:latest
 ```
 
-`/etc/ha-control/ha-control.env` holds the secrets from `deploy/.env.example`
-(chmod 600).
+`/etc/ha-control/ha-control.env` holds the values from `deploy/.env.example`
+(chmod 600). To import existing servers or a database password on first
+start, add `-v /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro`
+and `-v /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro`.
 
 To build the image yourself: `docker build -t ha-control .` in the
 repository root, then use `ha-control` as the image name.

@@ -17,8 +17,11 @@ container with a web console (and a matching CLI), and from there it can:
   the old primary with `pg_rewind`;
 - join the servers into a private **Tailscale** network when they have no
   private network of their own;
+- add servers with a one-time password or an uploaded key, onto a
+  dedicated **least-privilege service account**, and run reviewed one-off
+  commands on them;
 - manage the **credentials** it holds, with rotation and no secret ever shown
-  twice.
+  twice, and keep its own **settings** encrypted alongside the topology.
 
 This README takes you from nothing to a running, monitored cluster. Deeper
 reference lives in [`docs/`](docs/).
@@ -34,7 +37,7 @@ reference lives in [`docs/`](docs/).
 5. [Start the container](#4-start-the-container)
 6. [Where state lives, and what to back up](#5-where-state-lives-and-what-to-back-up)
 7. [First sign-in](#6-first-sign-in)
-8. [Give the control plane SSH access](#7-give-the-control-plane-ssh-access)
+8. [Add your first server](#7-add-your-first-server-and-give-the-control-plane-access)
 9. [Build the cluster with Setup](#8-build-the-cluster-with-setup)
 10. [Add more servers](#9-add-more-servers)
 11. [PgDog](#10-pgdog)
@@ -69,12 +72,14 @@ reference lives in [`docs/`](docs/).
 - **SQL** (libpq, `verify-full` TLS once Setup has run) for status, lag,
   `pg_promote()` and the security audit. It logs in as the least-privilege
   roles `ha_monitor` and `ha_admin`, never as a superuser after setup.
-- **SSH** as root for anything that needs the server itself: installing
-  packages, writing configuration, fencing (stopping) an old primary,
-  `pg_basebackup` and `pg_rewind`. Every server ends up trusting one shared
-  key that the control plane generates and keeps.
-- **The topology** (which servers exist, which one is primary, the pooler)
-  is kept in an encrypted SQLite file that the console edits.
+- **SSH** (as a dedicated `ha-control` account with sudo, or root) for
+  anything that needs the server itself: installing packages, writing
+  configuration, fencing (stopping) an old primary, `pg_basebackup` and
+  `pg_rewind`. Every server ends up trusting one shared key that the
+  control plane generates and keeps.
+- **The topology** (which servers exist, which one is primary, the
+  pooler), the settings and a vault of secrets are kept in one encrypted
+  SQLite file that the console edits.
 - **Nothing runs on your servers permanently.** There is no agent: the
   control plane connects, does the job, and checks the result.
 
@@ -90,7 +95,7 @@ You need:
 | What | Requirement |
 | --- | --- |
 | **A control-plane host** | Any Linux host with Docker (Compose v2) that can reach every database server on SSH (22) and on the PostgreSQL port. It does not need to be a database server. |
-| **Database servers** | A supported Debian or Ubuntu release, for servers HA Control installs PostgreSQL on (servers it only adopts can run anything). Root SSH (directly, or a root password for the first connection). Outbound HTTPS to `apt.postgresql.org` and `www.postgresql.org`. |
+| **Database servers** | A supported Debian or Ubuntu release, for servers HA Control installs PostgreSQL on (servers it only adopts can run anything). SSH as root, or as a login with sudo, for the first connection (a password or a key). Outbound HTTPS to `apt.postgresql.org` and `www.postgresql.org`. |
 | **An existing database** (if you are adopting one) | A login the control plane can use from its host (a superuser to start with), allowed by `pg_hba.conf`, and the password for it. |
 | **A PgDog host** (optional) | Docker and systemd. It can be one of the database servers. |
 | **Tailscale** (optional) | A tailnet and a reusable, pre-approved auth key, if your servers have no private network between them. |
@@ -107,94 +112,100 @@ On the control-plane host:
 ```bash
 git clone https://github.com/harrisyn/postgres-cluster-mgr.git
 cd postgres-cluster-mgr/deploy
-
-sudo mkdir -p /etc/ha-control
+cp .env.example .env && chmod 600 .env
 ```
 
-### The topology seed: `/etc/ha-control/cluster.yaml`
+That is all a new cluster needs. A fresh install starts with **no
+servers**. You add the first one in the console, and it becomes the
+primary.
 
-On first start the encrypted store is created from this file. After that the
-console owns the topology and the file is never read again. It only has to
-name your first server: the one that is (or will become) the primary.
+### Optional seed files
 
-```bash
-sudo tee /etc/ha-control/cluster.yaml >/dev/null <<'EOF'
-primary: db-1
-nodes:
-  - name: db-1
-    host: 10.0.0.11          # the address the control plane uses
-    port: 5432
-    allowed_roles: [primary, replica]
-EOF
-```
+The compose has two commented-out mounts for files that are read **once**,
+on first start. They are useful mainly when you adopt a running database.
 
-That is enough for a brand-new cluster. Add the other servers later from the
-console. If you are adopting a running cluster, you can list its replicas
-here too. [docs/configuration.md](docs/configuration.md#clusteryaml) has
-every field. (You need this file even for a fresh start: without it the store
-is not created. Creating the first server from the console is on the
-roadmap.)
+- **`/etc/ha-control/cluster.yaml`** describes servers you already have, so
+  they don't need adding one by one. It is imported into the encrypted store
+  on first start, and is never read again after that. The format is in
+  [docs/configuration.md](docs/configuration.md#clusteryaml).
 
-### The password seed: `/etc/ha-control/pgpass`
+  ```yaml
+  primary: pg-a
+  nodes:
+    - name: pg-a
+      host: 10.0.0.21
+      allowed_roles: [primary, replica]
+    - name: pg-b
+      host: 10.0.0.22
+      allowed_roles: [replica, primary]
+  ```
 
-This is libpq's `.pgpass` format. On first start it is copied into the
-secrets volume, and the copy is the live file from then on. Later edits to
-the host file are ignored.
+- **`/etc/ha-control/pgpass`** holds the password of an existing database
+  login, in libpq's `.pgpass` format. Setup needs it to connect to a
+  database you adopt. It is copied (0600) into the secrets volume when the
+  live file doesn't exist yet, and the copy is the live file from then on.
+  A new cluster doesn't need this file, because Setup generates every
+  password itself.
 
-- **New cluster:** leave it empty. Setup generates every password itself.
-- **Adopting a database:** put in the login the control plane should use
-  until Setup has made its own roles:
+  ```bash
+  sudo install -d -m 700 /etc/ha-control
+  sudo install -m 600 /dev/null /etc/ha-control/pgpass
+  # host:port:database:user:password
+  echo '10.0.0.21:5432:*:postgres:the-existing-password' | sudo tee -a /etc/ha-control/pgpass >/dev/null
+  ```
 
-```bash
-sudo install -m 600 /dev/null /etc/ha-control/pgpass
-# host:port:database:user:password
-echo '10.0.0.11:5432:*:postgres:the-existing-password' | sudo tee -a /etc/ha-control/pgpass >/dev/null
-```
+  If the container is already running, add the line to the live file
+  instead, then restart:
+  `docker exec -i ha-control sh -c 'umask 077; cat >> /etc/ha-control/secrets/pgpass'`.
 
-Create the file even when it is empty. If it is missing, Docker creates a
-directory in its place.
+Uncomment a mount only once its file exists. Docker turns a missing source
+path into an empty directory.
 
 ---
 
 ## 3. Configure the environment
 
-```bash
-cp .env.example .env && chmod 600 .env
-```
+Fill in `.env`. The compose already fixes every path inside the container,
+so `.env` only holds what you choose.
 
-Then fill in the required values. The compose file already fixes every
-path inside the container, so `.env` only holds secrets and choices.
+The environment only **has** to hold what is needed before the encrypted
+store can be opened, plus the levers that protect the console. Everything
+else (alerts, thresholds, timeouts, the webhook, the metrics token, the
+service account name, signing-key pins) can be set later on the console's
+**Settings** page. There it is kept encrypted in the store. A variable you
+do set still wins, and Settings shows it as locked.
 
-### The essentials
+### Must be in the environment
 
 | Variable | Needed | What it does |
 | --- | --- | --- |
 | `HA_CONTROL_UI_PASSWORD` | **required** (or one of the two below) | The console password. With no password set the console stays **closed**: the API answers `503` and only `/healthz` works. Use 12 or more characters (`openssl rand -base64 24`). |
 | `HA_CONTROL_UI_PASSWORD_HASH` | alternative | A `pbkdf2_sha256$…` hash instead, so the plain password never sits in the environment. Make one with `python -m ha_control.auth --hash`. |
 | `HA_CONTROL_UI_PASSWORD_FILE` | alternative | A mounted file holding the password or the hash. |
-| `HA_CONTROL_STORE_KEY` | **required** (or `_KEY_FILE`) | The passphrase that encrypts the topology store. Without it the topology can't be edited and Setup can't run. **Keep a copy**, because there is no recovery without it (`openssl rand -base64 32`). |
+| `HA_CONTROL_STORE_KEY` | **required** (or `_KEY_FILE`) | The passphrase that encrypts the store: topology, settings and secrets. Without it nothing can be saved. **Keep a copy**, because there is no recovery without it (`openssl rand -base64 32`). |
 | `HA_CONTROL_STORE_KEY_FILE` | alternative | A mounted file holding the store key. |
 | `HA_CONTROL_UI_USERNAME` | optional | The console user name. Default `admin`. |
-| `HA_CONTROL_UI_SESSION_SECRET` | recommended | Signs the session cookie. Unset, a random key is used and a warning is logged. Sessions are kept in memory, so a restart signs everyone out either way. |
 | `HA_CONTROL_TRUST_PROXY` | when behind a proxy | `1` makes the app believe `X-Forwarded-For` (for the sign-in lockout) and `X-Forwarded-Proto` (for the Secure cookie). Leave it unset when clients connect directly. |
-| `HA_CONTROL_MONITOR_INTERVAL` | optional | Seconds between health samples. Default `30`. `0` turns monitoring and automatic failover off. |
-| `HA_CONTROL_ALERT_WEBHOOK` / `_SECRET` | optional | Where signed alert events are POSTed, and the HMAC key. |
-| `HA_CONTROL_METRICS_TOKEN` | optional | Turns on `/metrics` for Prometheus, behind this bearer token. |
+| `HA_CONTROL_UI_SECURE_COOKIE` | optional | `1`/`0` forces the cookie's Secure flag. |
+| `HA_CONTROL_UI_READ_ONLY` | optional | `1` makes the console look-but-don't-touch. It lives in the environment on purpose, so a stolen session can't turn it off. |
 
-The compose file sets these paths for you, and they match its volumes:
+`HA_CONTROL_UI_SESSION_SECRET` is no longer needed. A session key is
+generated on first start and kept in the store, so a restart doesn't sign
+anyone out. If you set the variable, it still wins.
+
+### Paths (already set by the compose)
 
 | Variable | Value in the compose | Holds |
 | --- | --- | --- |
-| `HA_CONTROL_CONFIG` | `/etc/ha-control/cluster.yaml` | the topology seed (read-only) |
-| `HA_CONTROL_STORE` | `/var/lib/ha-control/cluster.db.enc` | the encrypted topology |
+| `HA_CONTROL_STORE` | `/var/lib/ha-control/cluster.db.enc` | the encrypted store |
 | `HA_CONTROL_SSH_SECRET_DIR` | `/etc/ha-control/secrets` | keys, CA, passwords (see below) |
 | `HA_CONTROL_PGPASSFILE` | `/etc/ha-control/secrets/pgpass` | the live password file (must be writable) |
-| `HA_CONTROL_PGPASSFILE_SEED` | `/etc/ha-control/pgpass` | copied to the live file on first start |
+| `HA_CONTROL_PGPASSFILE_SEED` | `/etc/ha-control/pgpass` | the optional seed, copied once |
+| `HA_CONTROL_CONFIG` | `/etc/ha-control/cluster.yaml` | the optional topology seed |
 | `HA_CONTROL_KNOWN_HOSTS` | `/etc/ha-control/secrets/known_hosts` | recorded SSH host keys |
 | `HA_CONTROL_BACKUP_DIR` | `/backups` | pre-switch dumps of a containerised primary |
 
-Every other variable (alert thresholds, timeouts, TLS overrides, pinned
-signing-key fingerprints) is in
+Every variable and setting, with its default, is in
 [docs/configuration.md](docs/configuration.md).
 
 ---
@@ -206,16 +217,17 @@ docker compose up -d
 docker compose logs -f ha-control
 ```
 
-A healthy start logs something like:
+A healthy first start logs:
 
 ```
-ha-control: seeded the node store /var/lib/ha-control/cluster.db.enc from /etc/ha-control/cluster.yaml
-ha-control: monitoring every 30s
+ha-control: created the node store /var/lib/ha-control/cluster.db.enc with no servers yet - add the first one in the console
 ha-control: listening on 0.0.0.0:8080
 ```
 
-`curl -s localhost:8080/healthz` answers `{"status": "ok", ...}`, and
-`/readyz` answers `200` once the topology loads.
+If you mounted a `cluster.yaml`, the first line says "seeded the node store
+… from /etc/ha-control/cluster.yaml" instead. `curl -s localhost:8080/healthz`
+answers `{"status": "ok", ...}`, and `/readyz` answers `200` once the store
+opens.
 
 The compose publishes port 8080 on **localhost only**. Reach it through a
 TLS reverse proxy (and set `HA_CONTROL_TRUST_PROXY=1`), or with an SSH tunnel
@@ -228,7 +240,7 @@ ha.example.com {
 ```
 
 [docs/deploy-examples.md](docs/deploy-examples.md) has `docker run`,
-Traefik, and a Dokploy-plus-CI setup.
+nginx, Traefik, and a Dokploy-plus-CI setup.
 
 ---
 
@@ -236,15 +248,14 @@ Traefik, and a Dokploy-plus-CI setup.
 
 | Location (in the container) | Volume | What is in it | Back up? |
 | --- | --- | --- | --- |
-| `/var/lib/ha-control/cluster.db.enc` | `ha-control-state` | The topology: servers, primary, pooler, read copies, settings. AES-256-GCM encrypted. | **Yes** |
+| `/var/lib/ha-control/cluster.db.enc` | `ha-control-state` | The **topology** (servers, primary, pooler, read copies), the **settings**, and a **vault** of secrets: uploaded SSH keys, the session key, the webhook secret and the metrics token. AES-256-GCM, with vault entries encrypted a second time. | **Yes** |
 | `/etc/ha-control/secrets/id_rsa`, `id_rsa.pub` | `ha-control-secrets` | The shared SSH key every server trusts. | **Yes** |
 | `/etc/ha-control/secrets/pgpass` | `ha-control-secrets` | The passwords of `ha_monitor`, `ha_admin`, `replicator`, `ha_logical` and PgDog's admin. | **Yes** |
 | `/etc/ha-control/secrets/pki/` | `ha-control-secrets` | The cluster CA (key and certificate) and each server's certificate. | **Yes** |
 | `/etc/ha-control/secrets/pgdog/` | `ha-control-secrets` | PgDog's application logins. | **Yes** |
-| `/etc/ha-control/secrets/known_hosts` | `ha-control-secrets` | SSH host keys, recorded on first contact. | Yes |
-| `/etc/ha-control/secrets/tailscale-authkey`, `rotations.json`, `onboarded/` | `ha-control-secrets` | The Tailscale auth key, rotation dates, onboarding markers. | Yes |
+| `/etc/ha-control/secrets/known_hosts`, `accounts.json`, `onboarded/` | `ha-control-secrets` | SSH host keys, which `user@host` is a service account, onboarding markers. | Yes |
+| `/etc/ha-control/secrets/tailscale-authkey`, `rotations.json` | `ha-control-secrets` | The Tailscale auth key and credential rotation dates. | Yes |
 | `/backups` | `ha-control-backups` | Pre-switch dumps, only when the primary runs in a container. | As you like |
-| `/etc/ha-control/cluster.yaml`, `/etc/ha-control/pgpass` | host files | Seeds, read only on first start. | Not needed later |
 | **The store key** | your secret manager | Without it the store can't be opened. | **Yes, separately** |
 
 On the database servers, a planned switch first dumps every database on the
@@ -252,7 +263,8 @@ old primary into `/var/backups/ha-control/<time>-<node>/`. An upgrade keeps
 the old cluster, stopped, until you finalize it.
 
 Monitoring history (24 hours), alert state, console sessions and the
-Activity log live **in memory**. A restart clears them.
+Activity page live **in memory**, so a restart clears them. Commands run
+from the console are also written to the container log.
 
 A simple backup, run on the control-plane host:
 
@@ -261,8 +273,8 @@ docker run --rm -v ha-control-secrets:/s:ro -v ha-control-state:/d:ro -v "$PWD":
   alpine tar czf /out/ha-control-$(date +%F).tgz -C / s d
 ```
 
-Treat that archive as highly sensitive. It holds root SSH access to every
-server.
+Treat that archive as highly sensitive. Together with the store key, it is
+root access to every server.
 
 ---
 
@@ -271,45 +283,65 @@ server.
 Open the console (`https://ha.example.com/` or `http://localhost:8080/`)
 and sign in with `HA_CONTROL_UI_USERNAME` and the password.
 
-A fresh install opens on **Setup**. Its readiness checks tell you what is
-still missing:
+A fresh install says **No servers yet** and points you to the Architecture
+page to add the first one (next step). After that, **Setup**'s readiness
+checks tell you what is still missing:
 
 | Check | Fix |
 | --- | --- |
-| Nodes are defined | `cluster.yaml` was missing or invalid when the store was first created |
+| Nodes are defined | add the first server (step 7) |
 | The topology can be saved | set `HA_CONTROL_STORE_KEY` and restart |
 | Generated passwords can be saved | `HA_CONTROL_PGPASSFILE` must point into the secrets volume |
-| The control plane has an SSH key for every node | next step |
+| The control plane has an SSH key for every node | finish step 7 for each server |
 | A certificate authority exists | nothing to do: Setup creates one |
 
 The sidebar pages are Overview, Architecture, Servers, Replication, Read
-copies, Monitoring, Network, Setup, Credentials and Activity.
+copies, Monitoring, Network, Setup, Credentials, Settings and Activity.
+Anything in **Settings** asks for your password again before it saves.
 
 ---
 
-## 7. Give the control plane SSH access
+## 7. Add your first server and give the control plane access
 
-Every server ends up on **one shared key pair** that the control plane
-generates. Its private key never leaves the secrets volume and is never
-shown.
+Every server ends up trusting **one shared key pair** that the control
+plane generates. Its private key never leaves the secrets volume and is
+never shown.
 
-1. **Credentials → SSH key → Generate.** You get a fingerprint and the
-   public key.
-2. **For each server, choose Bootstrap.** Give a one-time *initial
-   credential*: the root password, or a private key that already works. The
-   app connects once, installs the shared public key in
-   `/root/.ssh/authorized_keys`, reconnects with the shared key to prove it
-   works, and forgets the initial credential. The password is never written
-   to disk.
-3. The first connection records the server's host key in `known_hosts`. A
-   later change of that key is refused, which is how a swapped server is
-   caught.
+1. **Credentials → SSH key → Generate** (once). You get its fingerprint
+   and public key.
+2. **Architecture → Add a node.** Give the server's address and choose how
+   the control plane gets in **the first time**:
+   - *the shared key is already there* (you added the public key yourself);
+   - *a password, once*: for root, or for a login with sudo. It is used for
+     one connection and never written to disk. If sudo needs a password, the
+     same password answers it;
+   - *upload a private key* that already works (OpenSSH or PEM; ed25519,
+     ECDSA or RSA of 2048 bits or more). It is kept encrypted in the store's
+     vault, decrypted only into memory-backed `/dev/shm` for one connection,
+     and only its fingerprint is ever shown.
+3. **Test the connection.** It reports the account, the OS, and whether it
+   can get root. Nothing changes on the server.
+4. **Install the shared key.** The recommended choice is a **dedicated
+   `ha-control` account**: password locked, key restricted (`restrict`, and
+   `from=` the control plane's networks once Setup knows them), with
+   passwordless sudo through a `visudo`-checked `/etc/sudoers.d/ha-control`.
+   Root then never has to accept SSH logins, every command shows in the
+   server's sudo log, and `rm /etc/sudoers.d/ha-control` revokes it. The
+   alternative installs the key for the account you signed in with. Either
+   way the app signs back in with the shared key to prove it worked, and
+   rolls the server back if anything fails.
+5. The console reads the server (interfaces, Tailscale, PostgreSQL
+   clusters, containers) and suggests its name, port, how other servers
+   should reach it, and whether it runs on the host, in Docker or in Swarm.
+   **The first server you add becomes the primary.**
 
-Alternatives: put the initial password in `HA_CONTROL_INITIAL_CREDENTIAL`
-(or `HA_CONTROL_INITIAL_CREDENTIAL_DB_1` for one node), or skip the
-bootstrap and mount a key you already use, then set the node's `ssh_key` to
-it. [docs/security.md](docs/security.md#the-ssh-credential-bootstrap) has
-the details.
+The first connection records the server's SSH host key. A later change of
+that key is refused, which is how a swapped server is caught.
+
+[docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md) explains why the service
+account has full sudo, and covers the vault and the **Command** tab, which
+runs a reviewed one-off command on a server (it asks for your password every
+time, has a time limit, and scrubs the output).
 
 ---
 
@@ -458,14 +490,16 @@ Built-in alerts: `primary-down`, `split-brain`, `node-down`,
 `cert` (expiry) and `eol` (end of life). An alert fires after two bad samples
 in a row and resolves on the first good one.
 
-- **Webhook:** set `HA_CONTROL_ALERT_WEBHOOK` (https) and
-  `HA_CONTROL_ALERT_WEBHOOK_SECRET`. Each POST is signed with
+- **Webhook:** set the alert webhook (https) and its signing secret on
+  **Settings → Monitoring** (or `HA_CONTROL_ALERT_WEBHOOK` and
+  `_SECRET`). Each POST is signed with
   `X-HA-Control-Signature: sha256=HMAC(secret, "<timestamp>.<body>")`.
   **Send a test notification** checks the wiring.
-- **Prometheus:** set `HA_CONTROL_METRICS_TOKEN` and scrape `/metrics` with
+- **Prometheus:** set a metrics token in Settings (or
+  `HA_CONTROL_METRICS_TOKEN`) and scrape `/metrics` with
   `Authorization: Bearer <token>`.
 
-Thresholds, the payload format and the metric names are in
+Thresholds are on the Settings page. The payload format and the metric names are in
 [docs/operations.md](docs/operations.md#monitoring-and-alerts).
 
 ---
@@ -536,8 +570,15 @@ sequence.
 - **Put it behind TLS.** The app speaks plain HTTP. Use a reverse proxy, or
   keep it on localhost and use a tunnel. `HA_CONTROL_UI_READ_ONLY=1` gives a
   look-but-don't-touch deployment.
-- **The secrets volume is root access to your servers.** Protect it and its
-  backups like you would a root password.
+- **The secrets volume and the store key are root access to your
+  servers.** Protect them, and their backups, like a root password. Secrets
+  inside the store (uploaded keys, webhook secret, metrics token, session
+  key) are encrypted a second time, bound to their names, and are never
+  sent back to the browser.
+- **Least privilege on the servers.** The recommended service account has a
+  locked password and a `restrict`ed key limited to the control plane's
+  networks. Settings changes and console commands ask for your password
+  again, and commands can be turned off in Settings.
 - **After Setup, every connection is checked.** `sslmode=verify-full`
   against the cluster CA, `hostssl` with `scram-sha-256` only, and roles
   with only the privileges they need. Passwords travel as SCRAM verifiers,
@@ -585,7 +626,8 @@ Anything that changes the cluster is a dry run until you add `--yes`.
 | Document | For |
 | --- | --- |
 | [PREREQUISITES.md](PREREQUISITES.md) | what your servers and network need, with checks |
-| [docs/configuration.md](docs/configuration.md) | every environment variable and every `cluster.yaml` field |
+| [docs/configuration.md](docs/configuration.md) | every environment variable and setting, and every `cluster.yaml` field |
+| [docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md) | adding servers (key upload, service account), the Command tab, settings vs environment, the vault |
 | [docs/operations.md](docs/operations.md) | each operation in depth: Setup, provisioning, replicas, failover, read copies, Tailscale, PgDog, credentials, monitoring |
 | [docs/security.md](docs/security.md) | the security model, TLS and the CA, the SSH bootstrap, design rules |
 | [docs/deploy-examples.md](docs/deploy-examples.md) | `docker run`, reverse proxies, an example Traefik/Dokploy deployment with CI |

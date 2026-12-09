@@ -31,6 +31,10 @@ ha_control/              the application (Python 3.12, standard library + psql/s
   credentials.py         database credential inventory and rotation
   monitor.py             sampler, alert rules, webhook, Prometheus metrics
   serverstatus.py        per-server disk, memory, state and log tail
+  settings.py            settings kept in the store (env wins), the bootstrap env list
+  vault.py               secrets encrypted a second time inside the store
+  serveraccess.py        first connection, key upload, service account, console commands
+  api_access.py          the HTTP endpoints for server access and settings
   topology.py            the architecture tree the console draws
   discover.py            read-only discovery of a server's network and PostgreSQL
   static/                the console (plain JS/CSS, bundled fonts, no build step)
@@ -60,7 +64,8 @@ python -m ha_control.api          # http://localhost:8080/
 Without `HA_CONTROL_STORE` the topology is read from `cluster.yaml` and is
 read-only in the console. Set `HA_CONTROL_STORE`, `HA_CONTROL_STORE_KEY`,
 `HA_CONTROL_SSH_SECRET_DIR` and `HA_CONTROL_PGPASSFILE` to temporary paths
-to try the editable store.
+(and point `HA_CONTROL_CONFIG` at a path that doesn't exist) to try a fresh
+install with an empty, editable store.
 
 For the console against a simulated cluster, see
 [operations.md](operations.md#trying-it-against-a-simulated-cluster).

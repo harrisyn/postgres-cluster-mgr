@@ -33,7 +33,8 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
 | Network | the optional Tailscale network |
 | Setup | readiness checks and the guided build (also `ha-control init`) |
-| Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key |
+| Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key, uploaded server keys |
+| Settings | everything that isn't bootstrap configuration: caches, sessions, monitoring and alert thresholds, the webhook, the metrics token, the service account, console commands, signing-key pins. Values set in the environment show as locked. |
 | Activity | who signed in and what was attempted, with the outcome (in memory) |
 
 **Attention** puts the conditions the control plane can't work around on
@@ -48,6 +49,9 @@ Every change follows the same shape: a plan that lists every step (the
 destructive ones marked), then a typed confirmation (usually a node name),
 then a background job with a live log.
 
+A node's drawer also has a **Command** tab for a reviewed one-off command
+(see [SERVER-ACCESS.md](SERVER-ACCESS.md)).
+
 `HA_CONTROL_UI_READ_ONLY=1` keeps everything visible and refuses every
 change: no switch, no replica, no topology edit, no key replacement, no
 bootstrap.
@@ -56,8 +60,8 @@ bootstrap.
 
 The fastest path from a few hosts to a hardened, replicated cluster is
 the **Setup** page (or `ha-control init` in a terminal, which asks the
-same questions). Define at least the primary in the topology and give the
-control plane SSH access first (README steps 2 and 7). Then:
+same questions). Add at least the primary and give the control plane SSH
+access first (README step 7). Then:
 
 1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE` *and*
    `HA_CONTROL_STORE_KEY`: the store is ignored without a key), the
