@@ -25,8 +25,47 @@ def passfile_path() -> Path:
     return Path(os.environ.get("HA_CONTROL_PGPASSFILE", str(DEFAULT_PASSFILE)))
 
 
+def seed_path() -> Path | None:
+    """A read-only passfile to copy from, when the live one is missing.
+
+    The compose mounts the operator's `/etc/ha-control/pgpass`
+    read-only, and the setup has to write the passwords it generates.
+    So the live file sits in the secrets volume and is seeded from the
+    read-only one the first time the app starts; after that the live
+    file is the source of truth and the seed is never read again.
+    """
+    raw = os.environ.get("HA_CONTROL_PGPASSFILE_SEED", "").strip()
+    return Path(raw) if raw else None
+
+
+def seed_passfile() -> bool:
+    """Copy the seed into the live passfile if the live one is missing.
+
+    Returns True when a copy was made. The copy is created 0600 and
+    never overwrites an existing file.
+    """
+    p = passfile_path()
+    seed = seed_path()
+    if seed is None or p.exists() or not seed.is_file():
+        return False
+    try:
+        if seed.resolve() == p.resolve():
+            return False
+        data = seed.read_bytes()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    return True
+
+
 def ensure_env() -> None:
     """Point libpq at the secrets file, if there is one."""
+    seed_passfile()
     p = passfile_path()
     if p.exists():
         os.environ["PGPASSFILE"] = str(p)
