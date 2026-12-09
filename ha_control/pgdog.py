@@ -181,7 +181,7 @@ def render_pgdog_toml(cluster: Cluster, admin_password: str,
     mesh = pooler_on_mesh(cluster)
     for db in _databases(cluster):
         for n in cluster.nodes:
-            if db not in n.databases:
+            if db not in n.databases or n.name in (cluster.fenced or []):
                 continue
             out += [
                 "",
@@ -367,7 +367,8 @@ def verify(cluster: Cluster) -> str:
     r = t.query(pooler.dsn(), "SHOW SERVERS")
     hosts = {row.get("host") for row in r.dicts()}
     mesh = pooler_on_mesh(cluster)
-    expected = {n.peer if mesh else n.host for n in cluster.nodes if n.databases}
+    expected = {n.peer if mesh else n.host for n in cluster.nodes
+                if n.databases and n.name not in (cluster.fenced or [])}
     missing = expected - hosts
     if r.rows and missing:
         raise PgDogError(f"PgDog has no server connection to {sorted(missing)} yet")

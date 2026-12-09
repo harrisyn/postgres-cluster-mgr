@@ -346,6 +346,41 @@ def cmd_copy(args) -> int:
         return 2
 
 
+def cmd_failover(args) -> int:
+    from . import failover
+    cluster = cfg.load(args.config)
+    try:
+        p = failover.plan(cluster, args.to)
+        print(BOLD(f"\n  Emergency failover: {p.old_primary} -> {p.target}"))
+        for c in p.candidates:
+            print(f"    {c.name:<14} " + (f"received {c.received_lsn}, receiver "
+                                          f"{c.receiver or 'stopped'}" if c.reachable
+                                          else "unreachable"))
+        for w in p.warnings:
+            print(YELLOW(f"  ! {w}"))
+        for i, st in enumerate(failover.steps_view(p), 1):
+            print(f"  {i}. {st['name']} - {st['description']}")
+        if not args.yes:
+            print(DIM("\n  Re-run with --yes to do it.\n"))
+            return 0
+        typed = input(f"\n  Type '{p.confirm}' to confirm: ").strip()
+        if typed != p.confirm:
+            print(RED("  not confirmed; nothing changed\n"))
+            return 2
+        store = _store_or_fail()
+        r = failover.execute(cluster, p, progress=lambda n, s, d, sec: print(
+            DIM(f"    {n}: {s}" + (f" ({sec}s)" if sec is not None else "")
+                + (f" - {d}" if d and s != "running" else ""))))
+        store.mutate(lambda c: (setattr(c, "primary", p.target),
+                                setattr(c, "fenced", sorted((set(c.fenced) | {p.old_primary})
+                                                            - {p.target}))))
+        print(GREEN(f"\n  {p.target} is the primary ({r['seconds']}s). {r['note']}.\n"))
+        return 0
+    except failover.FailoverError as exc:
+        print(RED(f"\n  {exc}\n"))
+        return 2
+
+
 def cmd_mesh(args) -> int:
     from . import mesh
     cluster = cfg.load(args.config)
@@ -970,6 +1005,12 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "counts":
             c.add_argument("--yes", action="store_true")
     s.set_defaults(func=cmd_copy)
+
+    s = sub.add_parser("failover", help="the primary's server is dead: promote "
+                       "the most up-to-date replica")
+    s.add_argument("--to", help="a specific replica (default: the most advanced)")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.set_defaults(func=cmd_failover)
 
     s = sub.add_parser("mesh", help="a private Tailscale network between the servers")
     msub = s.add_subparsers(dest="mesh_cmd", required=True)

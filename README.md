@@ -670,6 +670,39 @@ a switch to it, a pg_rewind rejoin of the old primary, a third replica,
 a switch back (repointing the third), and a fresh-clone rejoin. All
 three clusters ended with identical data.
 
+## When the primary dies: emergency failover
+
+The planned switch needs the old primary to cooperate: it is made
+read-only, stopped, and only then is the replica promoted. A real switch
+on PostgreSQL 16 paused writes for about 0.6 seconds and lost nothing.
+The Replication page shows each step live, with its timing and the
+measured write pause, and offers to rejoin the old primary straight
+from the result.
+
+When the primary's server is gone, that cooperation is impossible. The
+Replication page then shows an emergency failover (also `ha-control
+failover`). It works from other evidence:
+
+- The primary must not answer SQL. If it does, the planned switch is
+  the way.
+- No replica may still be streaming from it. A streaming WAL receiver
+  means it is alive, whatever the control plane can see.
+- If its server answers SSH, PostgreSQL there is stopped and set to
+  manual start. If not, you type `<name> is down`, your statement that
+  it is powered off or cut off, and it is recorded in the activity log.
+- The replica that received the most WAL is promoted, after it replays
+  everything it has. Only writes that never reached any replica are
+  lost, and the result shows the position it got to.
+
+Either way, the old primary is then **fenced** in the topology:
+
+- PgDog's configuration leaves it out.
+- The monitor checks every round, and if a fenced node starts up
+  writable, it stops it again. On a real test this took under two
+  seconds.
+- Rejoining it as a replica clears the mark, and PgDog sends it reads
+  again.
+
 ## Read copies of chosen databases (logical replication)
 
 ```bash
@@ -1101,6 +1134,7 @@ ha-control switch --to <node>   # promote a replica
 ha-control switch --to <node> --dry-run
 ha-control add-replica --name <n> --host <h> [--port p] [--cluster-name c]
 ha-control rejoin <node> [--method rewind|reclone]
+ha-control failover [--to <node>] [--yes]   # the primary's server is dead
 ha-control sync-check [--wait s] [--json]
 ha-control copy list|add|counts|resync|remove   # read copies of chosen databases
 ha-control credentials list     # every database credential, by fingerprint

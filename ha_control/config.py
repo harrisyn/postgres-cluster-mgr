@@ -230,6 +230,10 @@ class Cluster:
     # "moved" lists the servers whose PostgreSQL already listens on, and
     # is certified for, its mesh address.
     mesh: dict = field(default_factory=dict)
+    # Old primaries taken out by a switch or a failover and not yet
+    # rejoined. PgDog never routes to them, and the monitor fences one
+    # that comes back up writable.
+    fenced: list[str] = field(default_factory=list)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -265,6 +269,12 @@ class Cluster:
                 f"primary {self.primary!r} is not one of the configured nodes "
                 f"({names})"
             )
+
+        if self.primary in (self.fenced or []):
+            raise ConfigError(f"the primary {self.primary!r} cannot also be "
+                              "marked fenced")
+        # A node removed from the topology is no longer fenced by name.
+        self.fenced = [f for f in (self.fenced or []) if f in names]
 
         primary = self.primary_node
         if not primary.can_be(ROLE_PRIMARY):
@@ -544,6 +554,7 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
         raise ConfigError(f"{p}: 'mesh' has to be a mapping")
     cluster.mesh = {"tags": [str(x) for x in mesh.get("tags") or []],
                     "moved": [str(x) for x in mesh.get("moved") or []]}
+    cluster.fenced = [str(x) for x in raw.get("fenced") or []]
     return _apply_env(cluster)
 
 
@@ -622,6 +633,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["logical"] = [lc.view() for lc in cluster.logical]
     if cluster.mesh:
         doc["mesh"] = dict(cluster.mesh)
+    if cluster.fenced:
+        doc["fenced"] = list(cluster.fenced)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

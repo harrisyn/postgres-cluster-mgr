@@ -397,8 +397,12 @@ function renderSwitchPanel(d) {
   const candidates = switchCandidates(d);
   const fence = d.fencing || {};
 
-  if (state.job && state.job.action === 'switch') {
-    body.innerHTML = renderJob('switch', state.job);
+  if (state.job && (state.job.action === 'switch' || state.job.action === 'failover')) {
+    body.innerHTML = renderJob(state.job.action, state.job);
+    return;
+  }
+  if (state.failover) {
+    body.innerHTML = renderFailoverPlan(state.failover);
     return;
   }
   if (state.plan) {
@@ -421,7 +425,17 @@ function renderSwitchPanel(d) {
     <button class="btn btn--ghost btn--sm" data-target="${esc(n.name)}">${esc(n.name)}</button>`).join('')
     : '<p class="hint">No reachable replica is allowed to be a primary. Edit cluster.yaml to add <code>primary</code> to a node\'s allowed_roles.</p>';
 
+  const primary = (d.nodes || []).find((n) => n.name === d.primary);
+  const down = primary && !primary.reachable;
+  const emergency = down ? `
+    <div class="blocked">
+      <div class="blocked__head"><span class="blocked__icon">!</span><h3 class="blocked__title">${esc(d.primary)}, the primary, is not answering</h3></div>
+      <p class="blocked__msg">If its server is down, promote the most up-to-date replica. The preview checks that no replica is still streaming from it before anything changes.</p>
+      ${state.readOnly ? '' : '<div class="actions"><button class="btn btn--danger btn--sm" id="btn-failover-preview">Preview emergency failover</button></div>'}
+    </div>` : '';
+
   body.innerHTML = `
+    ${emergency}
     ${pre}
     <div class="formgrid">
       <div class="formrow formrow--2">
@@ -448,6 +462,34 @@ function renderSwitchPanel(d) {
   body.querySelectorAll('[data-target]').forEach((btn) => {
     btn.addEventListener('click', () => previewSwitch(btn.dataset.target));
   });
+}
+
+function renderFailoverPlan(p) {
+  const cands = p.candidates.map((c) => `
+    <div class="noderow">
+      <span class="noderow__name">${esc(c.name)}${c.name === p.target ? ' <span class="chip chip--info"><i class="chip__dot"></i>chosen</span>' : ''}</span>
+      <span class="noderow__addr">${c.reachable ? `received ${esc(c.received_lsn || '?')}` : 'unreachable'}</span>
+      <span class="noderow__meta">${c.reachable ? `replayed ${esc(c.replayed_lsn || '?')} · receiver ${esc(c.receiver || 'stopped')}` : esc(c.error || '')}</span><span></span>
+    </div>`).join('');
+  return `
+    <div class="plan">
+      <div class="plan__head">
+        <span class="plan__title">Emergency failover — ${esc(p.old_primary)} → ${esc(p.target)}</span>
+        <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+        ${p.ssh_fence ? '<span class="chip chip--ok"><i class="chip__dot"></i>can fence over SSH</span>' : '<span class="chip chip--bad"><i class="chip__dot"></i>server unreachable</span>'}
+      </div>
+      <div class="noderows noderows--creds" style="margin:12px 15px">${cands}</div>
+      <ol class="plan__steps">${stepList(p.steps)}</ol>
+      ${(p.warnings || []).length ? `<div class="plan__warn">${p.warnings.map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('')}</div>` : ''}
+    </div>
+    <div class="confirm">
+      <label class="confirm__label" for="failover-confirm">Type <b>${esc(p.confirm)}</b> to confirm</label>
+      <div class="confirm__row">
+        <input class="field__input" id="failover-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(p.confirm)}">
+        <button class="btn btn--danger" id="btn-failover-execute" disabled>Fail over</button>
+        <button class="btn btn--ghost btn--sm" data-failover-cancel="1">Cancel</button>
+      </div>
+    </div>`;
 }
 
 async function previewSwitch(target) {
@@ -667,7 +709,64 @@ async function previewReplica() {
 
 /* ---------------------------------------------------------------- jobs -- */
 
+const STEP_LABEL = {
+  backup: 'Backup', quiesce: 'Stop writes', fence: 'Fence the old primary', 'catch-up': 'Catch up',
+  promote: 'Promote', writable: 'Accepting writes', repoint: 'Repoint replicas',
+  'keep read-only': 'Keep the old primary read-only', check: 'Check the old primary is gone', record: 'Save the topology',
+};
+
+function stepTracker(job) {
+  const icon = { ok: '✓', running: '', failed: '✕', skipped: '–', pending: '' };
+  return `<ol class="tracker">${job.steps.map((s, i) => `
+    <li class="tracker__step is-${esc(s.state)}">
+      <span class="tracker__icon">${s.state === 'running' ? '<i class="spinner"></i>' : (icon[s.state] || (i + 1))}</span>
+      <div class="tracker__text">
+        <div class="tracker__name">${esc(STEP_LABEL[s.name] || s.name)}</div>
+        ${s.detail ? `<div class="tracker__detail">${esc(s.detail)}</div>` : ''}
+      </div>
+      <span class="tracker__time">${s.seconds != null ? `${esc(s.seconds)}s` : (s.state === 'running' ? 'running' : '')}</span>
+    </li>`).join('')}</ol>`;
+}
+
+function jobOutcome(job) {
+  const r = job.result || {};
+  if (job.state !== 'ok' || !(job.action === 'switch' || job.action === 'failover')) return '';
+  const pause = r.write_pause_seconds != null ? r.write_pause_seconds : r.seconds;
+  const old = r.old_primary;
+  return `
+    <div class="outcome">
+      <div class="outcome__stat"><span class="kv__k">${job.action === 'switch' ? 'Writes paused' : 'Failover took'}</span>
+        <span class="outcome__num">${pause != null ? esc(pause) + 's' : '—'}</span></div>
+      <div class="outcome__stat"><span class="kv__k">New primary</span><span class="outcome__num">${esc(r.new_primary || job.target)}</span></div>
+      <div class="outcome__text">
+        <p>${job.action === 'switch'
+          ? 'Measured from the moment the old primary refused writes to the moment the new one accepted them. Apps on PgDog see a few seconds more while it notices the change.'
+          : 'Nothing was lost that had reached a replica. Apps on PgDog reconnect to the new primary on their own.'}</p>
+        ${(r.warnings || []).map((w) => `<p class="outcome__warn">! ${esc(w)}</p>`).join('')}
+        ${old ? `<p>${esc(old)} is ${job.action === 'switch' || (job.steps || []).some((s) => s.name === 'fence' && s.state === 'ok') ? 'stopped and ' : ''}marked fenced: PgDog does not route to it, and if it starts up writable it is stopped again.</p>
+        ${state.readOnly ? '' : `<button class="btn btn--primary btn--sm" data-rejoin-now="${esc(old)}">Rejoin ${esc(old)} as a replica</button>`}` : ''}
+      </div>
+    </div>`;
+}
+
 function renderJob(kind, job) {
+  if (job.steps && job.steps.length) {
+    const stateChip = job.state === 'ok'
+      ? '<span class="chip chip--ok"><i class="chip__dot"></i>completed</span>'
+      : (job.state === 'failed' ? '<span class="chip chip--bad"><i class="chip__dot"></i>stopped</span>'
+        : '<span class="chip chip--warn"><i class="chip__dot"></i>running</span>');
+    return `
+      <div class="plan">
+        <div class="plan__head">
+          <span class="plan__title">${esc({ switch: 'Switching to', failover: 'Failing over to', rotate: 'Rotating' }[kind] || 'Running')} ${esc(job.target)}</span>
+          ${stateChip}
+        </div>
+        ${stepTracker(job)}
+      </div>
+      ${jobOutcome(job)}
+      ${job.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Stopped</h3></div><p class="blocked__msg">${esc(job.error)}</p></div>` : ''}
+      ${job.state === 'running' ? '' : '<div class="actions"><button class="btn btn--ghost btn--sm" data-dismiss-job="1">Close</button></div>'}`;
+  }
   const rows = (job.log || []).map((line) => `<div class="log__row"><span class="log__time">${esc(clock(job.started))}</span><span class="log__actor">${esc(job.target)}</span><span class="log__text">${esc(line)}</span></div>`).join('');
   const stateChip = job.state === 'ok'
     ? '<span class="chip chip--ok"><i class="chip__dot"></i>completed</span>'
@@ -705,7 +804,7 @@ async function runJob(path, payload, kind, target) {
 }
 
 function renderPanelFor(kind) {
-  if (kind === 'switch') renderSwitchPanel(state.status);
+  if (kind === 'switch' || kind === 'failover') renderSwitchPanel(state.status);
   else if (kind === 'add-replica') renderReplicaPanel(state.status);
   else if (kind === 'rejoin') renderRejoinPanel(state.status);
   else if (kind === 'bootstrap') loadCredentials();
@@ -726,11 +825,12 @@ function pollJob(jobId, kind) {
       return;
     }
     state.job = job;
+    renderPanelFor(kind);
     if (job.state !== 'running') {
       clearInterval(state.poll);
       state.poll = null;
       if (job.state === 'ok') {
-        toast(job.action === 'switch'
+        toast(job.action === 'switch' || job.action === 'failover'
           ? `the primary is now ${job.target}`
           : (job.action === 'bootstrap'
             ? `${job.target} is now on the shared key`
@@ -2402,6 +2502,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-copy-create');
       if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
     }
+    if (id === 'failover-confirm') {
+      const btn = $('#btn-failover-execute');
+      if (btn) btn.disabled = ev.target.value.trim() !== (state.failover ? state.failover.confirm : '');
+    }
     if (id === 'mesh-confirm') {
       const btn = $('#btn-mesh-run');
       if (btn) btn.disabled = ev.target.value.trim() !== 'mesh';
@@ -2434,6 +2538,29 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
     const sb = (sel) => ev.target.closest(sel);
     if (sb('#btn-sync-check')) { loadSync(); return; }
+    if (sb('#btn-failover-preview')) {
+      const b = sb('#btn-failover-preview'); busy(b, true);
+      api('/api/failover/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then((p) => { state.failover = p; renderSwitchPanel(state.status); })
+        .catch((err) => { toast(err.message, 'bad'); busy(b, false); });
+      return;
+    }
+    if (sb('[data-failover-cancel]')) { state.failover = null; renderSwitchPanel(state.status); return; }
+    if (sb('#btn-failover-execute') && state.failover) {
+      const p = state.failover;
+      const confirm = (($('#failover-confirm') || {}).value || '').trim();
+      state.failover = null;
+      runJob('/api/failover', { target: p.target, confirm }, 'failover', p.target);
+      return;
+    }
+    if (sb('[data-rejoin-now]')) {
+      const name = sb('[data-rejoin-now]').getAttribute('data-rejoin-now');
+      state.job = null;
+      renderSwitchPanel(state.status);
+      previewRejoin(name, 'rewind');
+      const panel = $('#panel-rejoin'); if (panel) panel.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
     if (sb('#btn-mesh-key')) {
       const key = (($('#mesh-key') || {}).value || '').trim();
       if (!key) { toast('paste the auth key', 'warn'); return; }

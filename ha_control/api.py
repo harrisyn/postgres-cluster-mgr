@@ -44,6 +44,7 @@ from . import replication
 from . import logical as logical_mod
 from . import credentials as creds_mod
 from . import mesh as mesh_mod
+from . import failover as failover_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -511,6 +512,7 @@ class Job:
         self.error: str | None = None
         self.started = ops.now_iso()
         self.finished: str | None = None
+        self.steps: list[dict] = []
 
     def view(self) -> dict:
         return {
@@ -519,6 +521,7 @@ class Job:
             "target": self.target,
             "state": self.state,
             "log": list(self.log),
+            "steps": [dict(s) for s in self.steps],
             "result": self.result,
             "error": self.error,
             "started": self.started,
@@ -972,6 +975,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/logical/remove":
                 self._api_logical_change("remove")
                 return
+            if path == "/api/failover/plan":
+                self._api_failover_plan()
+                return
+            if path == "/api/failover":
+                self._api_failover()
+                return
             if path == "/api/mesh/key":
                 self._api_mesh_key()
                 return
@@ -1031,7 +1040,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         except (ops.SwitchBlocked, replicas.ReplicaError,
                 replication.ReplicationError, logical_mod.LogicalError,
-                creds_mod.CredentialError, mesh_mod.MeshError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
+                creds_mod.CredentialError, mesh_mod.MeshError,
+                failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1828,19 +1838,26 @@ class Handler(BaseHTTPRequestHandler):
 
         actor = sess.username or "operator"
 
+        old = cluster.primary
+
         def run(job):
-            job.log.append(f"switching the primary to {target}")
+            job.log.append(f"switching the primary from {old} to {target}")
+            job.steps = [{"name": n, "state": "pending"} for n in ops.SWITCH_STEPS]
             result = ops.execute_switch(
                 cluster, target, dry_run=False,
-                log=lambda m: job.log.append(str(m)),
+                log=lambda m: None,
+                progress=self._progress(job),
             )
             # The topology follows reality: from here on the app treats
             # the promoted node as the primary.
             if store_mod.get_store() is not None:
                 def set_primary(c):
                     c.primary = target
+                    c.fenced = sorted((set(c.fenced or []) | {old}) - {target})
                 store_mod.get_store().mutate(set_primary)
-                job.log.append(f"saved {target} as the primary")
+                job.log.append(f"saved {target} as the primary; {old} waits "
+                               "to be rejoined")
+                self._reapply_pooler(job, result)
             if cluster.logical:
                 result.setdefault("warnings", []).append(
                     "read copies were fed by the old primary; resync each one "
@@ -1982,10 +1999,115 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             self.server.activity.add(actor, f"rejoin -> {plan.node}", "ok",
                                      f"streaming from {plan.primary} ({method})")
+            store = store_mod.get_store()
+            if store is not None and plan.node in (cluster.fenced or []):
+                def unfence(c):
+                    c.fenced = [f for f in c.fenced if f != plan.node]
+                store.mutate(unfence)
+                job.log.append(f"{plan.node} is no longer fenced")
+                fresh = cfg.load()
+                if fresh.pooler is not None and fresh.pooler.enabled:
+                    try:
+                        from . import pgdog
+                        pgdog.execute(fresh, pgdog.plan_apply(fresh),
+                                      log=lambda m: None)
+                        job.log.append("PgDog routes reads to it again")
+                    except Exception as exc:  # noqa: BLE001
+                        result.setdefault("warnings", []).append(
+                            f"PgDog was not updated: {exc}")
             self.server.cached_snapshot(force=True)
             return result
 
         job = self.server.jobs.submit("rejoin", plan.node, run)
+        self._json(202, job.view())
+
+    # -- step progress, shared by the switch and the failover -------------
+
+    @staticmethod
+    def _progress(job):
+        def cb(name, state, detail, seconds):
+            for st in job.steps:
+                if st["name"] == name:
+                    st.update(state=state, detail=redact(str(detail or "")))
+                    if seconds is not None:
+                        st["seconds"] = seconds
+                    break
+            else:
+                job.steps.append({"name": name, "state": state,
+                                  "detail": redact(str(detail or "")),
+                                  **({"seconds": seconds} if seconds is not None
+                                     else {})})
+            if state != "running":
+                job.log.append(f"{name}: {state}"
+                               + (f" ({seconds}s)" if seconds is not None else "")
+                               + (f" - {redact(str(detail))}" if detail else ""))
+        return cb
+
+    def _reapply_pooler(self, job, result) -> None:
+        fresh = cfg.load()
+        if fresh.pooler is None or not fresh.pooler.enabled:
+            return
+        try:
+            from . import pgdog
+            pgdog.execute(fresh, pgdog.plan_apply(fresh), log=lambda m: None)
+            job.log.append("PgDog no longer routes to the old primary")
+        except Exception as exc:  # noqa: BLE001
+            result.setdefault("warnings", []).append(
+                f"PgDog was not re-applied ({exc}); it still finds the new "
+                "primary on its own, but lists the old one")
+
+    # -- emergency failover --------------------------------------------------
+
+    def _api_failover_plan(self) -> None:
+        self._require_session_and_csrf()
+        data = self._read_json()
+        p = failover_mod.plan(cfg.load(), str(data.get("target") or "") or None)
+        self._json(200, p.view())
+
+    def _api_failover(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        if self._editable_store() is None:
+            return
+        cluster = cfg.load()
+        p = failover_mod.plan(cluster, str(data.get("target") or "") or None)
+        if str(data.get("confirm") or "").strip() != p.confirm:
+            self._error(400, f"type '{p.confirm}' exactly to confirm")
+            return
+        actor = sess.username or "operator"
+        self.server.activity.add(
+            actor, f"failover -> {p.target}", "started",
+            f"{p.old_primary} unreachable"
+            + ("" if p.ssh_fence else f"; operator confirmed '{p.confirm}'"))
+
+        def run(job):
+            job.log.append(f"failing over from {p.old_primary} to {p.target}")
+            job.steps = [{"name": s["name"], "state": "pending"}
+                         for s in failover_mod.steps_view(p)]
+            try:
+                result = failover_mod.execute(cluster, p, progress=self._progress(job),
+                                              log=lambda m: job.log.append(redact(str(m))))
+            except Exception as exc:  # noqa: BLE001
+                self.server.activity.add(actor, f"failover -> {p.target}",
+                                         "failed", str(exc))
+                raise
+            def save(c):
+                c.primary = p.target
+                c.fenced = sorted((set(c.fenced or []) | {p.old_primary}) - {p.target})
+            store_mod.get_store().mutate(save)
+            self._reapply_pooler(job, result)
+            if cluster.logical:
+                result.setdefault("warnings", []).append(
+                    "read copies were fed by the old primary; resync each one")
+            self.server.cached_snapshot(force=True)
+            self.server.activity.add(actor, f"failover -> {p.target}", "ok",
+                                     f"the primary is now {p.target} "
+                                     f"({result.get('seconds')}s)")
+            return result
+
+        job = self.server.jobs.submit("failover", p.target, run)
         self._json(202, job.view())
 
     # -- the private network (Tailscale) ---------------------------------
@@ -2335,9 +2457,17 @@ def serve() -> None:
         except ValueError as exc:
             print(f"ha-control: alert webhook disabled: {exc}", flush=True)
             notifier = None
+        def guard(cluster, writers):
+            # An old primary that comes back writable is stopped again.
+            if srv.read_only:
+                return
+            failover_mod.fence_strays(
+                cluster, writers,
+                log=lambda name, st, msg: srv.activity.add(
+                    "monitor", f"fence -> {name}", st, msg))
         srv.monitor = monitor_mod.Monitor(
             cfg.load, interval=interval, notifier=notifier,
-            activity=srv.activity.add)
+            activity=srv.activity.add, guard=guard)
         srv.monitor.start()
         print(f"ha-control: monitoring every {interval:g}s"
               + (", alerts to the webhook" if notifier else ""), flush=True)

@@ -445,7 +445,10 @@ class Monitor:
                  notifier: Webhook | None = None,
                  disk_every: int = 10,
                  sampler: Callable = sample,
-                 activity: Callable[[str, str, str], None] | None = None) -> None:
+                 activity: Callable[[str, str, str], None] | None = None,
+                 guard: Callable | None = None) -> None:
+        # guard(cluster, writers): fences an old primary that came back.
+        self.guard = guard
         self.load = load
         self.interval = interval
         self.notifier = notifier
@@ -481,6 +484,11 @@ class Monitor:
             self.last_error = f"sampling failed: {exc}"
             return None
         self.last_error = None
+        if self.guard is not None and cluster.fenced:
+            try:
+                self.guard(cluster, s.writers())
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"the fencing guard failed: {exc}"
         if with_disk:
             self._last_disk = dict(s.disk)
         else:

@@ -321,6 +321,7 @@ class Store:
             logical=[LogicalCopy.from_dict(d)
                      for d in json.loads(meta.get("logical") or "[]")],
             mesh=json.loads(meta.get("mesh") or "{}"),
+            fenced=json.loads(meta.get("fenced") or "[]"),
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -342,6 +343,7 @@ class Store:
                 ("app_cidrs", json.dumps(list(cluster.app_cidrs))),
                 ("logical", json.dumps([lc.view() for lc in cluster.logical])),
                 ("mesh", json.dumps(cluster.mesh or {})),
+                ("fenced", json.dumps(list(cluster.fenced or []))),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],

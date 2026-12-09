@@ -612,14 +612,51 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
     return plan
 
 
+SWITCH_STEPS = ("backup", "quiesce", "fence", "catch-up", "promote",
+                "writable", "repoint", "keep read-only")
+
+
+class _Progress:
+    """Reports each step as it starts and ends, with how long it took."""
+
+    def __init__(self, cb=None):
+        self.cb = cb
+        self.current: str | None = None
+        self.t0 = 0.0
+        self.marks: dict[str, float] = {}
+
+    def start(self, name: str, detail: str = "") -> None:
+        self.current, self.t0 = name, time.monotonic()
+        self.marks[name] = self.t0
+        if self.cb:
+            self.cb(name, "running", detail, None)
+
+    def done(self, detail: str = "", state: str = "ok") -> None:
+        if self.current is None:
+            return
+        took = round(time.monotonic() - self.t0, 2)
+        if self.cb:
+            self.cb(self.current, state, detail, took)
+        self.current = None
+
+    def fail(self, detail: str) -> None:
+        self.done(detail, state="failed")
+
+
 def execute_switch(
     cluster: Cluster,
     target_name: str,
     dry_run: bool = True,
     log=None,
+    progress=None,
 ) -> dict:
-    """Perform the switch. `dry_run=True` only prints the plan."""
+    """Perform the switch. `dry_run=True` only prints the plan.
+
+    `progress(step, state, detail, seconds)` is called as each step of
+    SWITCH_STEPS starts ("running") and ends ("ok", "failed", "skipped").
+    """
     plan = plan_switch(cluster, target_name)
+    pg = _Progress(progress)
 
     if log:
         log(f"switch plan for {target_name}:")
@@ -633,8 +670,16 @@ def execute_switch(
     current = cluster.primary_node
     steps_run: list[str] = []
     result: dict = {"status": "ok", "steps": steps_run, "warnings": plan.warnings}
+    try:
+        return _run_switch(cluster, plan, target, current, steps_run, result, pg)
+    except SwitchBlocked as exc:
+        pg.fail(str(exc))
+        raise
 
+
+def _run_switch(cluster, plan, target, current, steps_run, result, pg) -> dict:
     # 1. backup ---------------------------------------------------------
+    pg.start("backup", f"pg_dump of every database on {current.name}")
     # The dump runs on the app host (not over SSH to the node) so it
     # only needs SQL access, not shell access to the database host.
     # pg_dump writes the file itself (-f): capturing a 48 GB dump
@@ -676,19 +721,25 @@ def execute_switch(
                 f"switch was aborted. Nothing was changed."
             )
         steps_run.append(f"backup {db} -> {out}")
+    pg.done(f"{len(current.databases or [])} database(s) dumped")
 
     # 2. quiesce + fence the old primary --------------------------------
+    pg.start("quiesce", f"make {current.name} read-only")
+    quiesced_at = time.monotonic()
     # The read-only flag is written straight into postgresql.auto.conf
     # over SSH, because ALTER SYSTEM is superuser-only on PostgreSQL 17.
     try:
         _write_settings(current, {"default_transaction_read_only": "on"})
         t.execute(current.admin_dsn(), "SELECT pg_reload_conf()")
         steps_run.append("quiesced the old primary (read-only)")
+        pg.done("writes are refused from here until the new primary is up")
     except (t.SSHError, t.SQLError) as exc:
         result["warnings"].append(
             f"could not set the old primary read-only ({exc}); it will be "
             f"fenced instead"
         )
+        pg.done(f"could not set read-only ({exc}); fencing instead", "skipped")
+    pg.start("fence", f"stop {current.name} and set it to manual start")
 
     try:
         if current.is_service:
@@ -702,6 +753,7 @@ def execute_switch(
             for line in out.splitlines()[-2:]:
                 steps_run.append(f"  {line}")
         steps_run.append(f"fenced {current.name}")
+        pg.done(f"{current.name} is stopped")
     except t.SSHError as exc:
         raise SwitchBlocked(
             f"could not fence the old primary {current.name!r} ({exc}). "
@@ -710,6 +762,7 @@ def execute_switch(
         ) from exc
 
     # 3. wait for the target to catch up -------------------------------
+    pg.start("catch-up", f"wait for {target.name} to replay everything")
     deadline = time.time() + 120
     while time.time() < deadline:
         try:
@@ -731,8 +784,10 @@ def execute_switch(
             f"must be completed or the old primary restarted."
         )
     steps_run.append(f"{target.name} caught up")
+    pg.done(f"{target.name} has every change")
 
     # 4. promote --------------------------------------------------------
+    pg.start("promote", f"promote {target.name}")
     try:
         t.execute(target.admin_dsn(), "SELECT pg_promote(true, 60)", timeout=90)
     except t.SQLError as exc:
@@ -741,8 +796,10 @@ def execute_switch(
             f"fenced, so the cluster is currently read-only."
         ) from exc
     steps_run.append(f"promoted {target.name}")
+    pg.done()
 
     # 5. wait for it to leave recovery ---------------------------------
+    pg.start("writable", f"wait for {target.name} to accept writes")
     left_recovery = False
     for _ in range(30):
         try:
@@ -762,8 +819,13 @@ def execute_switch(
             "target's PostgreSQL log before doing anything else."
         )
     steps_run.append(f"{target.name} is out of recovery")
+    pause = round(time.monotonic() - quiesced_at, 2)
+    result["write_pause_seconds"] = pause
+    pg.done(f"{target.name} accepts writes; writes were paused for {pause}s")
 
     # 6. repoint the other replicas -------------------------------------
+    others = [o for o in cluster.nodes if o.name not in (target.name, current.name)]
+    pg.start("repoint", f"point {len(others)} other replica(s) at {target.name}")
     # Each gets its own slot on the new primary first, so the primary
     # keeps the WAL it needs from the moment it is pointed there.
     for other in cluster.nodes:
@@ -794,7 +856,11 @@ def execute_switch(
                 f"could not repoint {other.name} at {target.name}: {exc}"
             )
 
+    pg.done(f"{len(others)} replica(s) repointed" if others else "no other replicas",
+            "ok" if others else "skipped")
+
     # 7. the old primary stays fenced and read-only -------------------
+    pg.start("keep read-only", f"leave {current.name} read-only and fenced")
     # The switch does NOT turn the old primary back into a replica.
     # Without wal_log_hints or data checksums it cannot be rewound, so
     # it has to be rebuilt from a base backup. Until that has happened
@@ -810,8 +876,13 @@ def execute_switch(
             "fenced, so it cannot accept writes until it is started again"
         )
 
+    pg.done(f"{current.name} waits to be rejoined")
+
     # 8. write the new topology to the config --------------------------
     cluster.primary = target.name
+    if current.name not in cluster.fenced:
+        cluster.fenced.append(current.name)
+    cluster.fenced = [f for f in cluster.fenced if f != target.name]
     result["new_primary"] = target.name
     result["old_primary"] = current.name
     result["note"] = (
