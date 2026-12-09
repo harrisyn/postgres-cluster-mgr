@@ -7,6 +7,8 @@ dependencies = [
     "PyYAML>=6.0",
     # The node store is encrypted at rest.
     "cryptography>=42.0",
+    # Opens OpenSSH private keys that have a passphrase (bcrypt KDF).
+    "bcrypt>=4.0",
 ]
 
 [project.optional-dependencies]

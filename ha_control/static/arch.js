@@ -386,7 +386,7 @@ function focusWires(root, id) {
 
 function openDrawer(kind, name, tab) {
   arch.drawer = { kind, name: name || null, tab: tab || null };
-  if (kind === 'add' && !arch.add) arch.add = { step: 'address', host: '', ssh_user: 'root' };
+  if (kind === 'add' && !arch.add) arch.add = { step: 'address', host: '', ssh_user: 'root', conn: 'shared', mode: 'service' };
   renderDrawer();
   const dr = $('#arch-drawer');
   dr.hidden = false;
@@ -402,6 +402,7 @@ function closeDrawer() {
   dr.classList.remove('is-open');
   $('#arch-scrim').hidden = true;
   arch.drawer = null;
+  if (arch.add) arch.add.password = null;
   arch.add = null;
   arch.pool = null;
   // A typed password never outlives the drawer.
@@ -431,12 +432,13 @@ function renderDrawer() {
     const list = [['connection', 'Connection']];
     if (n.tailnet) list.push(['tailnet', 'Tailnet']);
     if (!ro) list.push(['edit', 'Edit']);
+    if (!ro && typeof commandView === 'function' && commandsAllowed()) list.push(['command', 'Command']);
     const tab = list.some(([k]) => k === st.tab) ? st.tab : 'connection';
     st.tab = tab;
     crumbs = n.is_primary ? 'Primary database' : (n.role === 'fenced' ? 'Fenced database' : 'Replica database');
     title = n.name;
     tabbar = tabs(list, tab);
-    body = tab === 'tailnet' ? tailnetView(n.tailnet, st.name) : (tab === 'edit' ? nodeEditor(n) : nodeConnection(n));
+    body = tab === 'tailnet' ? tailnetView(n.tailnet, st.name) : (tab === 'edit' ? nodeEditor(n) : (tab === 'command' ? commandView(n) : nodeConnection(n)));
   } else if (st.kind === 'copy') {
     const c = (d.copies || []).find((x) => x.name === st.name);
     if (!c) { closeDrawer(); return; }
@@ -745,25 +747,232 @@ async function discoverNode(name, btn) {
 
 function addView() {
   const a = arch.add;
-  const first = `
+  if (a.step === 'job') return jobView();
+  if (a.step === 'plan') return replicaPlanView();
+  if (a.step === 'access-job') return jobView() + (arch.job && arch.job.state === 'ok' ? '' : '');
+  const first = connectView(a);
+  if (a.step === 'address') return first;
+  return first + foundView() + addDetails();
+}
+
+/* ----------------------------------------- getting onto a new server -- */
+
+const CONNECT_KINDS = [
+  ['shared', 'The shared key is already there', 'This server already trusts the control plane\'s shared key.'],
+  ['password', 'A password, once', 'Used for this one connection to install the shared key. Never kept.'],
+  ['key', 'Upload a private key', 'Parsed, checked and kept encrypted. Decrypted only while connecting.'],
+];
+
+function keyOptions(a) {
+  const keys = ((arch.access || {}).keys) || [];
+  if (!keys.length) return '';
+  return `<label class="field"><span class="field__label">Uploaded keys</span>
+    <select class="field__input" name="key_id"><option value="">Upload a new key…</option>${keys.map((k) => `
+      <option value="${esc(k.id)}"${a.key_id === k.id ? ' selected' : ''}>${esc(k.label || k.type)} · ${esc(k.type)} · ${esc((k.fingerprint || '').slice(0, 20))}…</option>`).join('')}</select></label>`;
+}
+
+function connectView(a) {
+  const acc = arch.access || {};
+  const kind = a.conn || 'shared';
+  const card = ([k, title, desc]) => `
+    <label class="netcard${kind === k ? ' is-on' : ''}"><input type="radio" name="arch-conn" value="${k}" ${kind === k ? 'checked' : ''}>
+      <span class="netcard__title">${esc(title)}</span><span class="netcard__desc">${esc(desc)}</span></label>`;
+  const chosenKey = a.key_id && (acc.keys || []).find((k) => k.id === a.key_id);
+  let how = '';
+  if (kind === 'password') {
+    how = `<label class="field"><span class="field__label">Password for ${esc(a.ssh_user || 'root')}</span>
+      <input class="field__input" type="password" name="conn_password" autocomplete="off" placeholder="used once, never stored"></label>`;
+  } else if (kind === 'key') {
+    how = `${keyOptions(a)}
+      ${chosenKey ? `<div class="keychip"><span class="chip chip--ok"><i class="chip__dot"></i>encrypted</span><code>${esc(chosenKey.type)} ${esc(chosenKey.fingerprint)}</code></div>` : `
+      <div class="formgrid formgrid--two">
+        <label class="field"><span class="field__label">Private key file</span>
+          <input class="field__input" type="file" name="key_file" accept=".pem,.key,.ppk,text/plain,application/x-pem-file,*/*"></label>
+        <label class="field"><span class="field__label">Passphrase <span class="hint">(if it has one)</span></span>
+          <input class="field__input" type="password" name="key_passphrase" autocomplete="off" placeholder="used once to unlock it"></label>
+      </div>
+      <label class="field"><span class="field__label">…or paste it</span>
+        <textarea class="field__input field__input--area" name="key_text" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+      <label class="field"><span class="field__label">Label <span class="hint">(optional)</span></span>
+        <input class="field__input" name="key_label" placeholder="aws-ubuntu" spellcheck="false"></label>
+      <div class="actions actions--start"><button type="button" class="btn btn--secondary btn--sm" id="btn-arch-key-upload">Check and encrypt the key</button>
+        <span class="hint">The passphrase opens the key once; the key is then encrypted in the store. Neither is ever shown again.</span></div>`}`;
+  }
+  const checked = a.checked;
+  const checkedView = checked ? `
+    <div class="found"><p class="micro">Connected</p>
+      <div class="dl">
+        <div class="dl__row"><span class="dl__k">Signed in as</span><span class="dl__v"><code>${esc(checked.user)}@${esc(checked.host)}</code>${checked.uid === '0' ? '<span class="chip chip--sm chip--warn">root</span>' : ''}</span></div>
+        <div class="dl__row"><span class="dl__k">System</span><span class="dl__v">${esc(checked.os || 'unknown')}</span></div>
+        <div class="dl__row"><span class="dl__k">Root access</span><span class="dl__v">${esc({ root: 'it is root', nopasswd: 'sudo without a password', password: 'sudo with the password', none: 'none - no sudo' }[checked.sudo] || checked.sudo)}</span></div>
+        ${checked.onboarded_as ? `<div class="dl__row"><span class="dl__k">Already onboarded</span><span class="dl__v">as <code>${esc(checked.onboarded_as)}</code></span></div>` : ''}
+      </div></div>` : '';
+  const install = (kind !== 'shared' && checked) || (kind === 'shared' && checked && checked.user === 'root' && a.offerService) ? installView(a) : '';
+  const errBox = a.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Could not connect</h3></div><p class="blocked__msg">${esc(a.error)}</p></div>` : '';
+  return `
     <form class="formgrid" id="arch-add-addr" autocomplete="off">
-      <p class="hint">Give the server's address and the SSH user. The control plane reads its interfaces, Tailscale and PostgreSQL over SSH, read-only, with the shared key (<a href="#/credentials" data-arch-close>Credentials</a>).</p>
+      <p class="hint">Which server, and how the control plane gets in the first time. After that it always signs in with the shared key (<a href="#/credentials" data-arch-close>Credentials</a>)${acc.shared && acc.shared.fingerprint ? ` <code>${esc(acc.shared.fingerprint.slice(0, 18))}…</code>` : ''}.</p>
+      ${acc.shared && !acc.shared.set ? '<div class="blocked"><div class="blocked__head"><span class="blocked__icon">!</span><h3 class="blocked__title">No shared key yet</h3></div><p class="blocked__msg">Generate the shared key on the <a href="#/credentials" data-arch-close>Credentials</a> page first; it is what every server ends up trusting.</p></div>' : ''}
       <div class="formgrid formgrid--two">
         <label class="field"><span class="field__label">Server address</span>
           <input class="field__input" name="host" value="${esc(a.host)}" placeholder="10.1.0.9 or db-3.example.com" spellcheck="false" required></label>
-        <label class="field"><span class="field__label">SSH user</span>
-          <input class="field__input" name="ssh_user" value="${esc(a.ssh_user)}" spellcheck="false"></label>
+        <label class="field"><span class="field__label">Sign in as</span>
+          <input class="field__input" name="ssh_user" value="${esc(a.ssh_user)}" spellcheck="false" placeholder="root, ubuntu, admin…"></label>
       </div>
+      <div class="field"><span class="field__label">How does it get in the first time?</span>
+        <div class="netcards">${CONNECT_KINDS.map(card).join('')}</div></div>
+      ${how}
       <div class="actions">
-        <button type="submit" class="btn btn--primary btn--sm" id="btn-arch-discover">Read the server</button>
+        ${kind === 'shared' ? '<button type="submit" class="btn btn--primary btn--sm" id="btn-arch-discover">Read the server</button>' : ''}
+        <button type="button" class="btn ${kind === 'shared' ? 'btn--secondary' : 'btn--primary'} btn--sm" id="btn-arch-check">Test the connection</button>
         <button type="button" class="btn btn--ghost btn--sm" data-arch-manual="1">Enter it by hand</button>
       </div>
-      ${a.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Could not read it</h3></div><p class="blocked__msg">${esc(a.error)}</p></div>` : ''}
-    </form>`;
-  if (a.step === 'address') return first;
-  if (a.step === 'job') return jobView();
-  if (a.step === 'plan') return replicaPlanView();
-  return first + foundView() + addDetails();
+      ${errBox}
+    </form>
+    ${checkedView}
+    ${install}`;
+}
+
+function installView(a) {
+  const mode = a.mode || 'service';
+  const p = a.plan;
+  const card = (k, title, desc, tag) => `
+    <label class="netcard${mode === k ? ' is-on' : ''}"><input type="radio" name="arch-access-mode" value="${k}" ${mode === k ? 'checked' : ''}>
+      <span class="netcard__title">${esc(title)}${tag ? ` <span class="chip chip--sm chip--primary">${esc(tag)}</span>` : ''}</span><span class="netcard__desc">${esc(desc)}</span></label>`;
+  const svc = (arch.access || {}).service_account || 'ha-control';
+  return `
+    <div class="subpanel" id="arch-install">
+      <p class="micro">Install the shared key</p>
+      <div class="netcards netcards--two">
+        ${card('service', `A dedicated account: ${svc}`, 'Created with a locked password and passwordless sudo. Root keeps refusing SSH logins.', 'recommended')}
+        ${card('login', `This account: ${a.ssh_user || 'root'}`, 'Adds the key for the account you signed in with. Nothing else changes.')}
+      </div>
+      ${p ? `
+      <div class="grants">
+        <p class="grants__head">What it will be granted</p>
+        <ul class="grants__list">${p.grants.map((g) => `<li>${esc(g)}</li>`).join('')}</ul>
+        <p class="hint"><b>Why this much:</b> ${esc(p.why)}</p>
+        <p class="hint"><b>Needs:</b> ${esc(p.needs)}. <b>To revoke:</b> <code>${esc(p.revoke)}</code></p>
+      </div>` : '<div class="skeleton" style="height:90px"></div>'}
+      <div class="confirm__row">
+        <input class="field__input" id="arch-access-confirm" data-want="${esc(a.host)}" placeholder="type ${esc(a.host)} to confirm" spellcheck="false" autocomplete="off">
+        <button type="button" class="btn btn--primary btn--sm" id="btn-arch-access-go" disabled>Install the shared key</button>
+      </div>
+    </div>`;
+}
+
+async function loadAccess() {
+  try { arch.access = await api('/api/servers/access'); } catch (_) { arch.access = arch.access || null; }
+}
+
+function readFileText(input) {
+  const f = input && input.files && input.files[0];
+  if (!f) return Promise.resolve('');
+  if (f.size > 32 * 1024) return Promise.reject(new Error('that file is too large to be a private key'));
+  return f.text();
+}
+
+function addrFields() {
+  const form = $('#arch-add-addr');
+  if (!form) return;
+  const f = new FormData(form);
+  arch.add.host = String(f.get('host') || '').trim();
+  arch.add.ssh_user = String(f.get('ssh_user') || 'root').trim() || 'root';
+}
+
+function connAuth() {
+  const a = arch.add;
+  if ((a.conn || 'shared') === 'password') {
+    const el = $('#arch-add-addr [name="conn_password"]');
+    const pw = el ? el.value : '';
+    if (!pw) throw new Error('type the password for this connection');
+    a.password = pw;               // kept in memory for the install step only
+    return { kind: 'password', password: pw };
+  }
+  if (a.conn === 'key') {
+    if (!a.key_id) throw new Error('choose an uploaded key, or upload one first');
+    return { kind: 'key', key_id: a.key_id };
+  }
+  return { kind: 'shared' };
+}
+
+async function uploadKey(btn) {
+  const form = $('#arch-add-addr');
+  const a = arch.add;
+  addrFields();
+  busy(btn, true);
+  try {
+    const fileText = await readFileText(form.querySelector('[name="key_file"]'));
+    const text = fileText || form.querySelector('[name="key_text"]').value;
+    const pass = form.querySelector('[name="key_passphrase"]').value;
+    const label = form.querySelector('[name="key_label"]').value;
+    form.querySelector('[name="key_text"]').value = '';
+    form.querySelector('[name="key_passphrase"]').value = '';
+    const fileInput = form.querySelector('[name="key_file"]');
+    if (fileInput) fileInput.value = '';
+    const r = await jpost('/api/servers/keys', { private_key: text, passphrase: pass || null, label });
+    a.key_id = r.key.id;
+    await loadAccess();
+    toast(`key ${r.key.fingerprint.slice(0, 20)}… is encrypted in the store`, 'ok');
+  } catch (err) {
+    toast(err.message, 'bad');
+  }
+  renderDrawer();
+}
+
+async function checkConnection(btn) {
+  const a = arch.add;
+  addrFields();
+  a.error = null;
+  a.checked = null;
+  a.plan = null;
+  busy(btn, true);
+  try {
+    if (!a.host) throw new Error('the server address is needed');
+    a.checked = await jpost('/api/servers/check', { host: a.host, user: a.ssh_user, auth: connAuth() });
+    a.offerService = a.conn === 'shared' && a.checked.user === 'root';
+    if (a.conn !== 'shared' || a.offerService) await loadPlan();
+  } catch (err) {
+    a.error = err.message;
+  }
+  renderDrawer();
+}
+
+async function loadPlan() {
+  const a = arch.add;
+  try { a.plan = await jpost('/api/servers/access/plan', { mode: a.mode || 'service', user: a.ssh_user }); } catch (err) { a.plan = null; toast(err.message, 'bad'); }
+}
+
+async function installKey(btn) {
+  const a = arch.add;
+  busy(btn, true);
+  let auth;
+  try { auth = a.conn === 'password' ? { kind: 'password', password: a.password || '' } : connAuth(); } catch (err) { toast(err.message, 'bad'); busy(btn, false); return; }
+  const confirm = (($('#arch-access-confirm') || {}).value || '').trim();
+  try {
+    const job = await jpost('/api/servers/access', { host: a.host, user: a.ssh_user, mode: a.mode || 'service', auth, confirm });
+    a.password = null;
+    a.step = 'access-job';
+    renderDrawer();
+    watchJob(job, async (j) => {
+      if (j.state !== 'ok' || !j.result) { a.step = 'address'; renderDrawer(); return; }
+      a.ssh_user = j.result.account;
+      a.conn = 'shared';
+      a.checked = null; a.plan = null;
+      await loadAccess();
+      try {
+        const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
+        Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
+          network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
+      } catch (err) {
+        a.step = 'address'; a.error = `the key is installed, but the server could not be read: ${err.message}`;
+      }
+      renderDrawer();
+    });
+  } catch (err) {
+    toast(err.message, 'bad');
+    busy(btn, false);
+  }
 }
 
 function foundView() {
@@ -796,6 +1005,10 @@ function addDetails() {
   if (!a.kind) a.kind = hasPg ? 'register' : 'replica';
   // New replicas are built on the host only (PGDG packages, Debian layout).
   if (a.runtime !== 'host') a.kind = 'register';
+  // A fresh install: the first server is the primary; there is nothing
+  // to clone yet.
+  const firstServer = !((arch.data || {}).nodes || []).length;
+  if (firstServer) a.kind = 'register';
   if (!a.network) a.network = s.network || 'lan';
   const kindCard = (k, title, desc) => `
     <label class="netcard${a.kind === k ? ' is-on' : ''}"><input type="radio" name="arch-add-kind" value="${k}" ${a.kind === k ? 'checked' : ''}>
@@ -809,8 +1022,8 @@ function addDetails() {
         ${runtimeCards('arch-add-runtime', a.runtime)}</div>
       <div class="field"><span class="field__label">What should it be?</span>
         <div class="netcards netcards--two">
-          ${a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
-          ${kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
+          ${firstServer ? kindCard('register', 'The first server: the primary', 'It becomes the primary. If PostgreSQL is not installed yet, Setup installs it next.') : a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
+          ${firstServer ? '' : kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
         </div></div>
       <div class="formgrid formgrid--two">
         ${a.runtime !== 'host' ? `
@@ -890,9 +1103,11 @@ async function addSubmit(form) {
       if (primary.admin_user) body.admin_user = primary.admin_user;
       if (!body.pg_cluster || body.runtime !== 'host') delete body.pg_cluster;
       await jpost('/api/nodes', body);
-      toast(`${p.name} is in the topology`, 'ok');
+      const wasFirst = !((arch.data || {}).nodes || []).length;
+      toast(wasFirst ? `${p.name} is the primary - Setup takes it from here` : `${p.name} is in the topology`, 'ok');
       closeDrawer();
       await refreshAll();
+      if (wasFirst) { location.hash = '#/setup'; if (typeof loadSetup === 'function') loadSetup(); }
     } else {
       const { runtime, service, ...rp } = p;
       a.plan = await jpost('/api/replicas/plan', rp);
@@ -1039,6 +1254,7 @@ function archClick(ev) {
   if (hit('[data-arch-add]') || hit('#arch-add') || hit('#btn-node-add')) {
     arch.add = null;
     openDrawer('add');
+    loadAccess().then(() => { if (arch.drawer && arch.drawer.kind === 'add') renderDrawer(); });
     return true;
   }
   if ((b = hit('[data-node-edit]'))) {
@@ -1076,6 +1292,9 @@ function archClick(ev) {
     return true;
   }
   if ((b = hit('[data-arch-back]'))) { arch.add.step = b.getAttribute('data-arch-back'); renderDrawer(); return true; }
+  if ((b = hit('#btn-arch-key-upload'))) { uploadKey(b); return true; }
+  if ((b = hit('#btn-arch-check'))) { checkConnection(b); return true; }
+  if ((b = hit('#btn-arch-access-go'))) { installKey(b); return true; }
   if (hit('#btn-arch-replica-go')) {
     const a = arch.add;
     const confirm = (($('#arch-replica-confirm') || {}).value || '').trim();
@@ -1178,6 +1397,18 @@ async function archSubmit(ev) {
 
 function archChange(ev) {
   const t = ev.target;
+  if (t.name === 'arch-conn' && arch.add) {
+    addrFields();
+    Object.assign(arch.add, { conn: t.value, checked: null, plan: null, error: null, password: null });
+    renderDrawer();
+    return;
+  }
+  if (t.name === 'key_id' && arch.add) { addrFields(); arch.add.key_id = t.value || null; arch.add.checked = null; renderDrawer(); return; }
+  if (t.name === 'arch-access-mode' && arch.add) {
+    arch.add.mode = t.value; arch.add.plan = null; renderDrawer();
+    loadPlan().then(renderDrawer);
+    return;
+  }
   if (t.name === 'arch-add-kind' && arch.add) {
     const form = $('#arch-add-form');
     if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster }); }
@@ -1206,7 +1437,7 @@ function archInput(ev) {
   const t = ev.target;
   const want = t.getAttribute && t.getAttribute('data-want');
   if (!want) return;
-  const go = { 'arch-remove-confirm': '#btn-arch-remove', 'arch-replica-confirm': '#btn-arch-replica-go', 'arch-pool-confirm': '#btn-arch-pool-go' }[t.id];
+  const go = { 'arch-access-confirm': '#btn-arch-access-go', 'arch-remove-confirm': '#btn-arch-remove', 'arch-replica-confirm': '#btn-arch-replica-go', 'arch-pool-confirm': '#btn-arch-pool-go' }[t.id];
   if (go && $(go)) $(go).disabled = t.value.trim() !== want;
 }
 

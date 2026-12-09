@@ -543,11 +543,18 @@ class CredentialStore:
             "ephemeral_initial": self.ephemeral,
         }
         nodes = []
-        for name in node_names:
+        for item in node_names:
+            # A name, or a node: a node also counts as onboarded when its
+            # account on its server holds the shared key (serveraccess).
+            name = str(getattr(item, "name", item))
+            host = getattr(item, "host", None)
+            user = getattr(item, "ssh_user", None)
+            by_account = bool(host and user and self.account(str(user),
+                                                             str(host)))
             initial = self.read_initial_credential(name)
             nodes.append({
                 "name": name,
-                "onboarded": self.is_onboarded(name),
+                "onboarded": self.is_onboarded(name) or by_account,
                 "initial_credential": "set" if initial else "not set",
                 "initial_kind": initial[0] if initial else None,
             })

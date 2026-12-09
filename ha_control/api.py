@@ -274,6 +274,9 @@ def node_fields(data: dict, current: dict) -> dict:
 def snapshot() -> dict:
     """The cluster as it is right now."""
     cluster = cfg.load()
+    if cluster.is_empty:
+        return {"primary": "", "actual_primary": None, "nodes": [],
+                "pooler": None, "generated_at": ops.now_iso(), "empty": True}
     st = ops.inspect_cluster(cluster)
     nodes = []
     for ns in st.nodes:
@@ -345,6 +348,10 @@ def fencing_state(cluster) -> dict:
     """
     from . import transport as t
 
+    if cluster.is_empty:
+        return {"node": None, "host": None, "reachable": False,
+                "error": "there are no servers yet", "empty": True,
+                "checked_at": ops.now_iso()}
     primary = cluster.primary_node
     # The probe uses the same key an ordinary connection would: the
     # shared key, when the node has been onboarded with it, and the
@@ -408,6 +415,14 @@ def assessments(cluster, snap: dict) -> list[dict]:
     """
     out: list[dict] = []
     primary_name = cluster.primary
+    if cluster.is_empty:
+        return [{
+            "id": "no-servers", "severity": "info",
+            "title": "No servers yet",
+            "detail": ("This is a fresh install. Add your first server - "
+                       "it becomes the primary - from the Architecture "
+                       "page or Setup."),
+        }]
 
     fence = fencing_state(cluster)
     if not fence["reachable"]:
@@ -919,6 +934,29 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
     # -- routing ---------------------------------------------------------
 
     def do_GET(self):  # noqa: N802
+        """Route a GET, and never drop the connection on an error.
+
+        A fresh install has no servers yet; a view that needs one says
+        so with code `no_servers`, which the console turns into the
+        "add your first server" screen.
+        """
+        try:
+            self._do_get()
+        except AuthError as exc:
+            self._auth_error(exc)
+        except cfg.ConfigError as exc:
+            try:
+                empty = cfg.load().is_empty
+            except Exception:  # noqa: BLE001
+                empty = False
+            if empty:
+                self._error(409, str(exc), code="no_servers")
+            else:
+                self._error(500, redact(str(exc)))
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+
+    def _do_get(self) -> None:
         path = self.path.split("?")[0].rstrip("/") or "/"
         query = self.path.split("?")[1] if "?" in self.path else ""
 
@@ -1307,7 +1345,7 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             self._error(500, redact(str(exc)))
             return
         store = sshkeys.get_store()
-        self._json(200, store.state([n.name for n in cluster.nodes]))
+        self._json(200, store.state(list(cluster.nodes)))
 
     def _api_servers(self) -> None:
         """Disk, memory, the PostgreSQL state and the logs, per node."""
@@ -2812,6 +2850,22 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         self._json(200, result)
 
 def serve() -> None:
+    # The node store is seeded from the configuration file the first
+    # time the app starts with one configured. The seed file stays
+    # read-only; the store is what the console edits.
+    try:
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            seeded = Path(cfg.DEFAULT_CONFIG_PATH).is_file()
+            print(f"ha-control: created the node store {store.path} "
+                  + (f"from {cfg.DEFAULT_CONFIG_PATH}" if seeded else
+                     "with no servers yet - add the first one in the console"),
+                  flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: the node store could not be seeded: "
+              f"{redact(str(exc))}", flush=True)
+    from . import vault as vault_mod
+    vault_mod.cleanup_stale()
     authenticator = auth_mod.Authenticator()
     for warning in authenticator.config.warnings:
         print(f"ha-control: {warning}", flush=True)
@@ -2821,17 +2875,6 @@ def serve() -> None:
             "configured. /healthz still answers.",
             flush=True,
         )
-    # The node store is seeded from the configuration file the first
-    # time the app starts with one configured. The seed file stays
-    # read-only; the store is what the console edits.
-    try:
-        store = store_mod.get_store()
-        if store is not None and store.seed_if_missing():
-            print(f"ha-control: seeded the node store {store.path} from "
-                  f"{cfg.DEFAULT_CONFIG_PATH}", flush=True)
-    except Exception as exc:  # noqa: BLE001
-        print(f"ha-control: the node store could not be seeded: "
-              f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
     interval = settings_mod.number("HA_CONTROL_MONITOR_INTERVAL", 30.0)
     if interval > 0:

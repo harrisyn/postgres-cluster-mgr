@@ -191,8 +191,13 @@ def cleanup_stale(max_age: float = 3600) -> None:
         try:
             for p in Path(base).glob("ha-control-*"):
                 try:
-                    if p.is_dir() and time.time() - p.stat().st_mtime > max_age:
+                    if time.time() - p.stat().st_mtime <= max_age:
+                        continue
+                    if p.is_dir():
                         shutil.rmtree(p, ignore_errors=True)
+                    elif p.name.startswith(("ha-control-bootstrap-",
+                                            "ha-control-key-")):
+                        p.unlink(missing_ok=True)   # a stray key file
                 except OSError:
                     continue
         except OSError:

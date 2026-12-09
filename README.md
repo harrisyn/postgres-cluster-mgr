@@ -1257,6 +1257,16 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for what is being built next.
 
 ## Environment
 
+Most of the variables below are now **settings**: kept encrypted in the
+store and edited on the console's Settings page. A variable that is set
+still wins (and shows as locked there), so existing deployments keep
+working. Only a small bootstrap set has to stay in the environment. See
+[docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md) for which, and why, and
+for adding servers with an uploaded key, the least-privilege service
+account, and running commands from the console. A fresh install no
+longer needs a `cluster.yaml`: it starts with no servers, and the first
+one added becomes the primary.
+
 ### The console
 
 | Variable | Purpose |

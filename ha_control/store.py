@@ -465,13 +465,15 @@ class Store:
         """Run `fn` against the decrypted database and write it back.
 
         Used for the settings and the secrets. A store that does not
-        exist yet is created with an empty topology.
+        exist yet is seeded first - from `cluster.yaml` when there is
+        one, so a secret written early never hides the seed - and with
+        an empty topology otherwise.
         """
         with _LOCK:
+            if not self.path.is_file():
+                self.seed_if_missing()
             conn = self._open()
             try:
-                if not self.path.is_file():
-                    self._write_cluster(conn, empty_cluster())
                 out = fn(conn)
                 conn.commit()
                 plain = conn.serialize()
