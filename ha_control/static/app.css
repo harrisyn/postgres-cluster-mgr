@@ -1056,3 +1056,46 @@ a.btn { text-decoration: none; }
   .arch-toolbar .panel__note { display: none; }
 }
 .chip--docker { background: hsl(204, 90%, 94%); color: hsl(204, 80%, 32%); }
+
+/* ---------------------------------------- server access, commands, settings */
+.keychip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.keychip code { font-family: var(--mono); overflow-wrap: anywhere; }
+.grants { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--grey-50); padding: 12px 15px; }
+.grants__head { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.grants__list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--text-2); }
+.grants__list li + li { margin-top: 2px; }
+.grants .hint code { overflow-wrap: anywhere; }
+#arch-install { margin-top: 15px; }
+#arch-install .confirm__row { margin-top: 12px; }
+.cmd__input { font-family: var(--mono); font-size: 13px; white-space: pre-wrap; }
+.cmdres { margin-top: 15px; }
+.cmdres__head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.cmdres__head .hint { margin: 0; }
+.cmdres__out { margin: 0 0 8px; max-height: 360px; overflow: auto; background: hsl(240, 20%, 12%); color: hsl(240, 20%, 92%); border-radius: var(--r-lg); padding: 10px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.grants .cmdres__out { margin: 4px 0 10px; }
+.cmdres__out--err { color: hsl(0, 85%, 80%); }
+.setgroup { margin-bottom: 22px; }
+.setgroup > .micro { margin-bottom: 4px; }
+.setrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 340px); gap: 18px; padding: 12px 0; border-bottom: 1px solid var(--border); align-items: start; }
+.setrow.is-dirty { background: linear-gradient(90deg, var(--blue-50), transparent 70%); }
+.setrow__label label { font-size: 14px; font-weight: 500; color: var(--text); }
+.setrow__chips { display: inline-flex; gap: 5px; margin-left: 8px; vertical-align: middle; flex-wrap: wrap; }
+.setrow__help { margin: 4px 0 0; font-size: 12px; color: var(--text-3); line-height: 1.5; }
+.setrow__help code { font-family: var(--mono); font-size: 11px; }
+.setrow__input { display: grid; gap: 4px; }
+.setrow__env { font-family: var(--mono); font-size: 10.5px; color: var(--grey-300); overflow-wrap: anywhere; }
+.secretrow { display: flex; gap: 8px; align-items: center; }
+.secretrow .field__input { flex: 1; }
+.toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.toggle input { width: 16px; height: 16px; accent-color: var(--primary); }
+.savebar { position: sticky; bottom: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 15px; margin: 10px -15px -15px; background: #fff; border-top: 1px solid var(--border); }
+.savebar.is-on { box-shadow: 0 -6px 16px -10px rgba(20, 20, 60, .25); }
+.savebar__count { font-size: 13px; color: var(--text-2); margin-right: auto; }
+.savebar .field__input { width: 230px; }
+.dl__row--wide { grid-template-columns: minmax(180px, 320px) minmax(0, 1fr); }
+.confirm__row--inline { display: inline-flex; gap: 6px; align-items: center; }
+.confirm__row--inline .field__input { height: 26px; width: 120px; font-size: 12px; }
+@media (max-width: 720px) {
+  .setrow { grid-template-columns: 1fr; gap: 8px; }
+  .savebar .field__input { width: 100%; }
+}

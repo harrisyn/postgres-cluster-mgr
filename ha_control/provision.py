@@ -435,8 +435,10 @@ def plan(cluster: Cluster, node_name: str, version: int,
             "once every node has its certificate, set tls.sslmode: "
             f"verify-full and tls.root_cert: {ca.cert_path}")
 
-    fingerprint = os.environ.get("HA_CONTROL_PGDG_FINGERPRINT",
-                                 PGDG_FINGERPRINT).replace(" ", "").upper()
+    from . import settings
+
+    fingerprint = settings.raw("HA_CONTROL_PGDG_FINGERPRINT",
+                               PGDG_FINGERPRINT).replace(" ", "").upper()
 
     p.steps.append(Step("preflight", "check the OS and what is installed",
                         _preflight_script(), changes=False, timeout=60))

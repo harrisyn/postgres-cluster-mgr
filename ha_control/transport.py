@@ -204,8 +204,15 @@ def ssh_exec(
     check: bool = True,
     password: str | None = None,
     input: str | None = None,
+    elevate: bool | None = None,
 ) -> SSHResult:
     """Run a shell command on a remote host over SSH.
+
+    `elevate`: run the command through `sudo -n` (as root). None, the
+    default, decides from the credential store: an account the control
+    plane created as its service account (`serveraccess`) is elevated,
+    every other account runs as itself, as before. The command is
+    quoted once for the remote shell, and stdin still reaches it.
 
     `input` is fed to the remote command's stdin. Anything secret - a
     private key, a password verifier - goes this way, never in
@@ -230,6 +237,17 @@ def ssh_exec(
     it cannot show up in `ps` or in a log line. It *is* visible in
     `/proc/<pid>/environ` to root while the connection is open.
     """
+    if elevate is None:
+        elevate = False
+        if user != "root" and not password:
+            try:
+                from . import sshkeys
+                elevate = sshkeys.get_store().elevates(user, host)
+            except Exception:  # noqa: BLE001
+                elevate = False
+    if elevate:
+        command = "sudo -n -H -- /bin/bash -c " + shlex.quote(command)
+
     cmd = ["ssh"]
     if password:
         # sshpass reads the password from the environment and feeds it

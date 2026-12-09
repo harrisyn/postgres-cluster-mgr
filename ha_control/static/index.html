@@ -98,6 +98,7 @@
       <a class="nav__item" href="#/network" data-nav="network"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3" r="1.75"/><circle cx="3" cy="12.5" r="1.75"/><circle cx="13" cy="12.5" r="1.75"/><path d="M7 4.5 4 11M9 4.5l3 6.5M4.75 12.5h6.5"/></svg><span>Network</span><span class="nav__badge" id="badge-network" hidden></span></a>
       <a class="nav__item" href="#/credentials" data-nav="credentials"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4 13.5 2.5M11 5l2 2"/></svg><span>Credentials</span><span class="nav__badge" id="badge-credentials" hidden></span></a>
       <a class="nav__item" href="#/activity" data-nav="activity"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Activity</span><span class="nav__badge" id="badge-activity" hidden></span></a>
+      <a class="nav__item" href="#/settings" data-nav="settings"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h6M11.5 4h2M2.5 8h2M7.5 8h6M2.5 12h7M12.5 12h1"/><circle cx="10" cy="4" r="1.5"/><circle cx="6" cy="8" r="1.5"/><circle cx="11" cy="12" r="1.5"/></svg><span>Settings</span><span class="nav__badge" id="badge-settings" hidden></span></a>
     </nav>
     <div class="sidebar__foot">
       <div class="who">
@@ -288,6 +289,30 @@
         </div>
         <div class="panel__body" id="credentials-body"></div>
       </section>
+      <section class="panel" id="panel-serverkeys">
+        <div class="panel__head">
+          <h2 class="panel__title">Server access</h2>
+          <p class="panel__note">Uploaded login keys (encrypted) and the accounts that hold the shared key</p>
+        </div>
+        <div class="panel__body" id="serverkeys-body"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="settings" hidden>
+      <section class="panel" id="panel-settings">
+        <div class="panel__head">
+          <h2 class="panel__title">Settings</h2>
+          <p class="panel__note">Kept encrypted in the store. A value set in the environment wins and is locked here</p>
+        </div>
+        <div class="panel__body" id="settings-body"></div>
+      </section>
+      <section class="panel" id="panel-envkeep">
+        <div class="panel__head">
+          <h2 class="panel__title">Stays in the environment</h2>
+          <p class="panel__note">The few values the app needs before it can open the store, or that guard the console itself</p>
+        </div>
+        <div class="panel__body" id="envkeep-body"></div>
+      </section>
     </div>
 
     <div class="page" data-page="activity" hidden>
@@ -321,5 +346,6 @@
 
 <script src="/static/app.js"></script>
 <script src="/static/arch.js"></script>
+<script src="/static/access.js"></script>
 </body>
 </html>

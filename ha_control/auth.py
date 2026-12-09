@@ -101,11 +101,14 @@ class AuthConfig:
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
+    """The environment, then the Settings page, then the default."""
+    from . import settings
+
+    raw = settings.raw(name, "").strip()
     if not raw:
         return default
     try:
-        return int(raw)
+        return int(float(raw))
     except ValueError:
         return default
 
@@ -187,9 +190,13 @@ def load_config() -> AuthConfig:
     if hashed:
         cfg.password_hash = hashed
 
-    secret = os.environ.get("HA_CONTROL_UI_SESSION_SECRET", "").strip()
+    # The environment, else a key generated once and kept in the vault,
+    # so a restart no longer signs every operator out.
+    from . import settings
+
+    secret = settings.session_secret()
     if secret:
-        cfg.session_secret = secret.encode("utf-8")
+        cfg.session_secret = secret
     else:
         cfg.session_secret = secrets.token_bytes(32)
         cfg.warnings.append(

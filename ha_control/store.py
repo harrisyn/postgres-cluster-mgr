@@ -26,9 +26,14 @@ deliberately slow, and the app reads the store on every request.
 the app starts with a store configured, the seed is imported into it
 and the seed file stays exactly where it is, read-only.
 
-The store holds no secrets. The SSH private keys and the initial
-credentials stay in the credential store (`ha_control/sshkeys.py`),
-which is a root-owned directory with 0600 files.
+Besides the topology the store keeps the console's settings
+(`ha_control/settings.py`) and a table of secrets - uploaded SSH login
+keys, the session key, webhook and metrics tokens - each encrypted a
+second time under a key derived from the store key
+(`ha_control/vault.py`). Saving the topology never touches them.
+
+A fresh install has no `cluster.yaml`: the store then starts with an
+empty topology, and Setup adds the first server.
 """
 from __future__ import annotations
 
@@ -248,6 +253,35 @@ class Store:
             );
             """
         )
+        Store._extra_schema(conn)
+
+    @staticmethod
+    def _extra_schema(conn: sqlite3.Connection) -> None:
+        """The tables that are not the topology.
+
+        `settings` holds the console's settings (plain values; a secret
+        setting lives in `secrets`). `secrets` holds values that are
+        encrypted a second time, each under its own nonce and bound to
+        its name (see `ha_control/vault.py`), so the plaintext of a
+        secret is not even in the decrypted database. Saving the
+        topology never touches either table.
+        """
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS secrets (
+                name TEXT PRIMARY KEY,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
+                meta TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
 
     def _connect(self, plain: bytes | None = None) -> sqlite3.Connection:
         conn = sqlite3.connect(":memory:")
@@ -272,6 +306,7 @@ class Store:
             conn.execute("ALTER TABLE nodes ADD COLUMN network TEXT")
         if "runtime" not in cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN runtime TEXT")
+        Store._extra_schema(conn)
 
     def _cluster_from(self, conn: sqlite3.Connection) -> Cluster:
         meta = {k: v for k, v in conn.execute(
@@ -405,14 +440,72 @@ class Store:
             conn.close()
 
     def save(self, cluster: Cluster) -> None:
-        """Write the topology, encrypted."""
-        conn = self._connect()
+        """Write the topology, encrypted.
+
+        The settings and the secrets already in the store are kept: the
+        topology tables are rewritten inside the existing database
+        rather than a fresh one.
+        """
+        with _LOCK:
+            conn = self._open()
+            try:
+                self._write_cluster(conn, cluster)
+                plain = conn.serialize()
+            finally:
+                conn.close()
+            self._write(plain)
+
+    def _open(self) -> sqlite3.Connection:
+        """The decrypted database, or a new empty one."""
+        if self.path.is_file():
+            return self._connect(self._decrypt(self.path.read_bytes()))
+        return self._connect()
+
+    def transaction(self, fn: Callable[[sqlite3.Connection], object]):
+        """Run `fn` against the decrypted database and write it back.
+
+        Used for the settings and the secrets. A store that does not
+        exist yet is seeded first - from `cluster.yaml` when there is
+        one, so a secret written early never hides the seed - and with
+        an empty topology otherwise.
+        """
+        with _LOCK:
+            if not self.path.is_file():
+                self.seed_if_missing()
+            conn = self._open()
+            try:
+                out = fn(conn)
+                conn.commit()
+                plain = conn.serialize()
+            finally:
+                conn.close()
+            self._write(plain)
+            return out
+
+    def read(self, fn: Callable[[sqlite3.Connection], object]):
+        """Run a read-only `fn` against the decrypted database."""
+        if not self.path.is_file():
+            conn = self._connect()
+        else:
+            conn = self._connect(self._decrypt(self.path.read_bytes()))
         try:
-            self._write_cluster(conn, cluster)
-            plain = conn.serialize()
+            return fn(conn)
         finally:
             conn.close()
-        self._write(plain)
+
+    def vault_key(self) -> bytes:
+        """The key the secrets table is encrypted with.
+
+        Derived from the store key (HKDF, its own label), so a secret
+        is encrypted twice: once inside the database, and again with
+        the database itself.
+        """
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+        base = self._key_bytes(self._salt_bytes())
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                    info=b"ha-control vault v1").derive(base)
 
     def mutate(self, fn: Callable[[Cluster], None]) -> Cluster:
         """Change the topology under the lock.
@@ -444,12 +537,25 @@ class Store:
             return cluster
 
     def seed_if_missing(self, path: str | Path | None = None) -> bool:
-        """Import the seed file if the store does not exist yet."""
+        """Create the store if it does not exist yet.
+
+        From the seed file when there is one. A fresh install has no
+        `cluster.yaml`, and that is fine: the store starts with an
+        empty topology and the first server is added in Setup.
+        """
         if self.exists():
             return False
-        seed = path or cfg_seed_path()
-        self.import_yaml(seed)
+        seed = Path(path or cfg_seed_path())
+        if seed.is_file():
+            self.import_yaml(seed)
+        else:
+            self.save(empty_cluster())
         return True
+
+
+def empty_cluster() -> Cluster:
+    """The topology of a fresh install: no servers yet."""
+    return Cluster(primary="", nodes=[])
 
 
 def cfg_seed_path() -> Path:

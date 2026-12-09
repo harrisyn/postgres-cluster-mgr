@@ -51,6 +51,9 @@ from . import pgdog as pgdog_mod
 from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
+from . import serveraccess as serveraccess_mod
+from .api_access import AccessRoutes
+from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
@@ -62,13 +65,17 @@ from .config import Node
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 64 * 1024
-SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
-SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
+SNAPSHOT_TTL = 5.0      # HA_CONTROL_STATUS_TTL, a setting
+SERVER_TTL = 30.0       # HA_CONTROL_SERVER_TTL, a setting
 # The whole per-server status has a deadline. Without one, a node that
 # never answers holds the request open for as long as its commands
 # take, and the operator gets nothing.
-SERVER_TIMEOUT = float(os.environ.get("HA_CONTROL_SERVER_TIMEOUT", "45"))
-SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
+SERVER_TIMEOUT = 45.0   # HA_CONTROL_SERVER_TIMEOUT, a setting
+SSH_PROBE_TTL = 60.0    # HA_CONTROL_SSH_PROBE_TTL, a setting
+
+
+def _server_timeout() -> float:
+    return settings_mod.number("HA_CONTROL_SERVER_TIMEOUT", SERVER_TIMEOUT)
 
 # Anything that looks like a credential is scrubbed out of an error
 # message before it leaves the process. libpq and ssh do not put
@@ -267,6 +274,9 @@ def node_fields(data: dict, current: dict) -> dict:
 def snapshot() -> dict:
     """The cluster as it is right now."""
     cluster = cfg.load()
+    if cluster.is_empty:
+        return {"primary": "", "actual_primary": None, "nodes": [],
+                "pooler": None, "generated_at": ops.now_iso(), "empty": True}
     st = ops.inspect_cluster(cluster)
     nodes = []
     for ns in st.nodes:
@@ -338,6 +348,10 @@ def fencing_state(cluster) -> dict:
     """
     from . import transport as t
 
+    if cluster.is_empty:
+        return {"node": None, "host": None, "reachable": False,
+                "error": "there are no servers yet", "empty": True,
+                "checked_at": ops.now_iso()}
     primary = cluster.primary_node
     # The probe uses the same key an ordinary connection would: the
     # shared key, when the node has been onboarded with it, and the
@@ -355,7 +369,7 @@ def fencing_state(cluster) -> dict:
     key = (primary.name, primary.host, primary.ssh_user, key_path)
     now = time.time()
     cached = _SSH_CACHE.get("key")
-    if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
+    if cached and cached[0] == key and now - cached[1] < settings_mod.number("HA_CONTROL_SSH_PROBE_TTL", SSH_PROBE_TTL):
         return cached[2]
 
     reachable = False
@@ -401,6 +415,14 @@ def assessments(cluster, snap: dict) -> list[dict]:
     """
     out: list[dict] = []
     primary_name = cluster.primary
+    if cluster.is_empty:
+        return [{
+            "id": "no-servers", "severity": "info",
+            "title": "No servers yet",
+            "detail": ("This is a fresh install. Add your first server - "
+                       "it becomes the primary - from the Architecture "
+                       "page or Setup."),
+        }]
 
     fence = fencing_state(cluster)
     if not fence["reachable"]:
@@ -659,7 +681,8 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._snapshot_lock:
             if (not force and self._snapshot_cache
-                    and now - self._snapshot_cache[0] < SNAPSHOT_TTL):
+                    and now - self._snapshot_cache[0]
+                    < settings_mod.number("HA_CONTROL_STATUS_TTL", SNAPSHOT_TTL)):
                 return self._snapshot_cache[1]
         snap = snapshot()
         with self._snapshot_lock:
@@ -680,11 +703,12 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._server_lock:
             if (not force and self._server_cache
-                    and now - self._server_cache[0] < SERVER_TTL):
+                    and now - self._server_cache[0]
+                    < settings_mod.number("HA_CONTROL_SERVER_TTL", SERVER_TTL)):
                 return self._server_cache[1]
         # The deadline is taken *before* the cluster snapshot is read,
         # so the snapshot is inside it.
-        deadline = time.monotonic() + SERVER_TIMEOUT
+        deadline = time.monotonic() + _server_timeout()
         cluster = cfg.load()
         sql_by_node = {}
         try:
@@ -701,7 +725,7 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(AccessRoutes, BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
 
@@ -910,6 +934,29 @@ class Handler(BaseHTTPRequestHandler):
     # -- routing ---------------------------------------------------------
 
     def do_GET(self):  # noqa: N802
+        """Route a GET, and never drop the connection on an error.
+
+        A fresh install has no servers yet; a view that needs one says
+        so with code `no_servers`, which the console turns into the
+        "add your first server" screen.
+        """
+        try:
+            self._do_get()
+        except AuthError as exc:
+            self._auth_error(exc)
+        except cfg.ConfigError as exc:
+            try:
+                empty = cfg.load().is_empty
+            except Exception:  # noqa: BLE001
+                empty = False
+            if empty:
+                self._error(409, str(exc), code="no_servers")
+            else:
+                self._error(500, redact(str(exc)))
+        except Exception as exc:  # noqa: BLE001
+            self._error(500, redact(str(exc)))
+
+    def _do_get(self) -> None:
         path = self.path.split("?")[0].rstrip("/") or "/"
         query = self.path.split("?")[1] if "?" in self.path else ""
 
@@ -949,6 +996,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/servers":
             self._api_servers()
+            return
+        if path in ("/api/servers/access", "/api/settings"):
+            try:
+                if path == "/api/settings":
+                    self._api_settings()
+                else:
+                    self._api_access_state()
+            except AuthError as exc:
+                self._auth_error(exc)
             return
         if path == "/api/setup":
             self._api_setup()
@@ -996,6 +1052,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/switch/plan":
                 self._api_switch_plan()
+                return
+            access = {
+                "/api/servers/keys": self._api_key_upload,
+                "/api/servers/keys/remove": self._api_key_remove,
+                "/api/servers/check": self._api_access_check,
+                "/api/servers/access/plan": self._api_access_plan,
+                "/api/servers/access": self._api_access_bootstrap,
+                "/api/servers/exec": self._api_exec,
+                "/api/settings": self._api_settings_save,
+            }.get(path)
+            if access is not None:
+                access()
                 return
             if path == "/api/switch":
                 self._api_switch()
@@ -1112,7 +1180,8 @@ class Handler(BaseHTTPRequestHandler):
                 replication.ReplicationError, logical_mod.LogicalError,
                 creds_mod.CredentialError, mesh_mod.MeshError,
                 failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError,
-                discover_mod.DiscoverError, pgdog_mod.PgDogError) as exc:
+                discover_mod.DiscoverError, pgdog_mod.PgDogError,
+                serveraccess_mod.AccessError, sshkeys.CredentialError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1276,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, redact(str(exc)))
             return
         store = sshkeys.get_store()
-        self._json(200, store.state([n.name for n in cluster.nodes]))
+        self._json(200, store.state(list(cluster.nodes)))
 
     def _api_servers(self) -> None:
         """Disk, memory, the PostgreSQL state and the logs, per node."""
@@ -1296,7 +1365,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {
             "servers": servers,
             "timed_out": timed_out,
-            "timeout_seconds": SERVER_TIMEOUT,
+            "timeout_seconds": _server_timeout(),
         })
 
     def _api_shared_key(self) -> None:
@@ -1512,7 +1581,14 @@ class Handler(BaseHTTPRequestHandler):
         def change(cluster):
             if cluster.has_node(name):
                 raise ValueError(f"there is already a node named {name!r}")
-            cluster.nodes.append(Node(name=name, **fields))
+            first = cluster.is_empty
+            node = Node(name=name, **fields)
+            if first:
+                # A fresh install: the first server is the primary.
+                cluster.primary = name
+                if "primary" not in node.allowed_roles:
+                    node.allowed_roles = ["primary", "replica"]
+            cluster.nodes.append(node)
 
         try:
             cluster = store.mutate(change)
@@ -1993,7 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
         endpoint has a separate, read-only credential. Without one
         configured it does not exist.
         """
-        token = os.environ.get("HA_CONTROL_METRICS_TOKEN", "").strip()
+        token = settings_mod.raw("HA_CONTROL_METRICS_TOKEN").strip()
         if not token or self.server.monitor is None:
             self._error(404, "not found")
             return
@@ -2774,6 +2850,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, result)
 
 def serve() -> None:
+    # The node store is seeded from the configuration file the first
+    # time the app starts with one configured. The seed file stays
+    # read-only; the store is what the console edits.
+    try:
+        store = store_mod.get_store()
+        if store is not None and store.seed_if_missing():
+            seeded = Path(cfg.DEFAULT_CONFIG_PATH).is_file()
+            print(f"ha-control: created the node store {store.path} "
+                  + (f"from {cfg.DEFAULT_CONFIG_PATH}" if seeded else
+                     "with no servers yet - add the first one in the console"),
+                  flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: the node store could not be seeded: "
+              f"{redact(str(exc))}", flush=True)
+    from . import vault as vault_mod
+    vault_mod.cleanup_stale()
     authenticator = auth_mod.Authenticator()
     for warning in authenticator.config.warnings:
         print(f"ha-control: {warning}", flush=True)
@@ -2783,19 +2875,8 @@ def serve() -> None:
             "configured. /healthz still answers.",
             flush=True,
         )
-    # The node store is seeded from the configuration file the first
-    # time the app starts with one configured. The seed file stays
-    # read-only; the store is what the console edits.
-    try:
-        store = store_mod.get_store()
-        if store is not None and store.seed_if_missing():
-            print(f"ha-control: seeded the node store {store.path} from "
-                  f"{cfg.DEFAULT_CONFIG_PATH}", flush=True)
-    except Exception as exc:  # noqa: BLE001
-        print(f"ha-control: the node store could not be seeded: "
-              f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
-    interval = float(os.environ.get("HA_CONTROL_MONITOR_INTERVAL", "30") or 0)
+    interval = settings_mod.number("HA_CONTROL_MONITOR_INTERVAL", 30.0)
     if interval > 0:
         try:
             notifier = monitor_mod.Webhook.from_env()

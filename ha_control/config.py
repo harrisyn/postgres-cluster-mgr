@@ -278,6 +278,9 @@ class Cluster:
 
     @property
     def primary_node(self) -> Node:
+        if self.is_empty:
+            raise ConfigError("there are no servers yet - add the first one "
+                              "in Setup")
         return self.node(self.primary)
 
     @property
@@ -287,7 +290,16 @@ class Cluster:
     def node_for_role(self, role: str) -> list[Node]:
         return [n for n in self.nodes if n.can_be(role)]
 
+    @property
+    def is_empty(self) -> bool:
+        """A fresh install: no servers yet. Setup adds the first one."""
+        return not self.nodes and not self.primary
+
     def validate(self) -> None:
+        if self.is_empty and not self.logical and (
+                self.pooler is None or not self.pooler.enabled):
+            # Nothing to check yet, and nothing that could split.
+            return
         if not self.nodes:
             raise ConfigError("no nodes are configured")
 
@@ -486,11 +498,13 @@ def _env_int(name: str, default: int) -> int:
     taking the process down - a typo in a limit must not make the
     status endpoint fail.
     """
-    raw = os.environ.get(name, "").strip()
+    from . import settings
+
+    raw = settings.raw(name, "").strip()
     if not raw:
         return int(default)
     try:
-        return int(raw)
+        return int(float(raw))
     except ValueError:
         return int(default)
 
@@ -527,7 +541,9 @@ def _apply_env(cluster: Cluster) -> Cluster:
     """
     cluster.max_lag_bytes = _env_int("HA_CONTROL_MAX_LAG_BYTES",
                                      cluster.max_lag_bytes)
-    cluster.backup_dir = (os.environ.get("HA_CONTROL_BACKUP_DIR")
+    from . import settings
+
+    cluster.backup_dir = (settings.raw("HA_CONTROL_BACKUP_DIR", "").strip()
                           or cluster.backup_dir)
     cluster.ssh_key_override = os.environ.get("HA_CONTROL_SSH_KEY")
     cluster.sslmode = (os.environ.get("HA_CONTROL_PG_SSLMODE", "").strip()
