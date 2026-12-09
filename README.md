@@ -131,7 +131,8 @@ configured, which is also where a fresh install opens.
 
 | Page | What is on it |
 | --- | --- |
-| Overview | headline numbers, Attention, Topology and the pooler |
+| Overview | headline numbers, Attention, and a compact architecture tree |
+| Architecture | the whole system as a tree: the control plane around PgDog, the databases and the read copies, with the traffic animated (writes to the primary, reads across every healthy server, streaming and logical replication). Click any part for its connection details (addresses, TLS mode, CA file, login names, a connection string; never a password) and, on the tailnet, its tailnet details. Edit a node, or add one: the console reads the server over SSH (interfaces, Tailscale, PostgreSQL clusters, read-only) and suggests whether it should talk to the others over the LAN, the tailnet or public addresses. Without a pooler, connect an existing PgDog or install one from here |
 | Servers | Nodes and per-node health |
 | Replication | Switch primary, Add replica, In sync and Rejoin |
 | Read copies | copies of chosen databases: state, lag, row counts, resync, remove |

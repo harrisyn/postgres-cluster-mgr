@@ -73,6 +73,10 @@ class Node:
     # joined. Server-to-server traffic - replication, pg_rewind, read
     # copies, PgDog - uses it; the control plane keeps using `host`.
     mesh_ip: str | None = None
+    # How the other servers reach this one: "lan" (host), "tailnet"
+    # (mesh_ip) or "public" (public_host). None is automatic: the mesh
+    # once both ends have joined it, the host otherwise.
+    network: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -95,6 +99,10 @@ class Node:
     @property
     def peer(self) -> str:
         """The address other servers use to reach this one."""
+        if self.network == "public" and self.public_host:
+            return self.public_host
+        if self.network == "lan":
+            return self.host
         return self.mesh_ip or self.host
 
     def dsn(self, database: str = "postgres") -> str:
@@ -416,6 +424,13 @@ def _check_node_fields(n: "Node") -> None:
             v.host(n.public_host)
         if n.mesh_ip:
             v.mesh_ip(n.mesh_ip)
+        n.network = v.network(n.network)
+        if n.network == "public" and not n.public_host:
+            raise v.ValidationError("it talks to the others over public "
+                                    "addresses, so it needs a public_host")
+        if n.network == "tailnet" and not n.mesh_ip:
+            raise v.ValidationError("it talks to the others over the tailnet, "
+                                    "so it needs its tailnet address (mesh_ip)")
         v.port(n.port)
         v.unix_user(n.ssh_user)
         if n.ssh_key:
@@ -470,6 +485,7 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         admin_user=d.get("admin_user"),
         pg_cluster=str(d.get("pg_cluster") or "main"),
         mesh_ip=d.get("mesh_ip"),
+        network=d.get("network") or None,
     )
 
 
@@ -620,7 +636,7 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user", "mesh_ip"):
+                  "admin_user", "mesh_ip", "network"):
             v = getattr(n, k)
             if v:
                 entry[k] = v

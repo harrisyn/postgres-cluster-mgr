@@ -153,6 +153,7 @@ function showConsole() {
 
 const PAGES = {
   overview: ['Cluster', 'Overview'],
+  architecture: ['Cluster', 'Architecture'],
   servers: ['Cluster', 'Servers'],
   replication: ['Cluster', 'Replication'],
   copies: ['Cluster', 'Read copies'],
@@ -290,6 +291,7 @@ function renderStats(d) {
 
 function renderRail(d) {
   const rail = $('#rail');
+  if (!rail || rail.dataset.retired) return;
   if (!d.nodes.length) {
     rail.innerHTML = '<p class="hint">No nodes are configured.</p>';
     return;
@@ -347,6 +349,9 @@ function renderRail(d) {
 
 function renderPooler(d) {
   const box = $('#pooler');
+  // The architecture tree draws PgDog now; this strip is kept for
+  // pages that still carry it.
+  if (!box || box.dataset.retired) return;
   const p = d.pooler;
   if (!p) { box.hidden = true; return; }
   box.hidden = false;

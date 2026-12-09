@@ -1,0 +1,264 @@
+"""Read a server's networking over SSH, so nobody has to type it.
+
+One read-only script: the host name, every interface address, the
+default route, Tailscale's own view (if it is installed), the
+PostgreSQL clusters (Debian layout) and what listens on the usual
+ports. Nothing is changed on the server, and nothing is asked of a
+third-party service: a public address is only reported when the server
+holds one on an interface, or when it is the address we reached it on.
+
+From that, `suggest()` proposes how the server should talk to the
+rest of the cluster:
+
+- lan      it shares a private network with a node already in the cluster
+- tailnet  it is on the tailnet (or the cluster uses one)
+- public   neither - the servers meet over their public addresses
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+
+from . import transport as t
+from . import validate as v
+from .config import Cluster
+
+SCRIPT = r"""set -u
+echo "hostname=$(hostname 2>/dev/null || true)"
+echo "fqdn=$(hostname -f 2>/dev/null || true)"
+if [ -r /etc/os-release ]; then . /etc/os-release; echo "os=${PRETTY_NAME:-}"; fi
+if command -v ip >/dev/null 2>&1; then
+  ip -o addr show 2>/dev/null | awk '{print "addr=" $2 " " $3 " " $4}'
+  ip -o route show default 2>/dev/null | head -n 2 | sed 's/^/route=/'
+fi
+if command -v tailscale >/dev/null 2>&1; then
+  echo "tailscale=installed"
+  echo "tailscale_json_begin"
+  tailscale status --json --peers=false 2>/dev/null | head -c 65536
+  echo
+  echo "tailscale_json_end"
+fi
+if command -v pg_lsclusters >/dev/null 2>&1; then
+  pg_lsclusters --no-header 2>/dev/null | head -n 20 | sed 's/^/pg=/'
+fi
+ls -1 /usr/lib/postgresql 2>/dev/null | head -n 20 | sed 's/^/pg_installed=/'
+if command -v ss >/dev/null 2>&1; then
+  ss -ltnH 2>/dev/null | awk '{print "listen=" $4}' | head -n 200
+fi
+command -v docker >/dev/null 2>&1 && echo "docker=yes"
+exit 0
+"""
+
+_PG_RE = re.compile(r"^(\d+)\s+(\S+)\s+(\d+)\s+(\S+)")
+
+
+class DiscoverError(RuntimeError):
+    """The server could not be read."""
+
+
+def _ip(value: str):
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _kind(ip) -> str:
+    return "name" if ip is None else v.address_kind(str(ip))
+
+
+def parse(out: str, target: str | None = None) -> dict:
+    """The script's output, as facts. Unknown lines are ignored."""
+    facts: dict = {"hostname": None, "fqdn": None, "os": None,
+                   "addresses": [], "default_iface": None, "gateway": None,
+                   "tailscale": None, "postgres": [], "pg_installed": [],
+                   "listening": [], "docker": False}
+    lines = out.splitlines()
+    ts_json: list[str] = []
+    in_ts = False
+    for raw in lines:
+        line = raw.strip()
+        if in_ts:
+            if line == "tailscale_json_end":
+                in_ts = False
+            else:
+                ts_json.append(raw)
+            continue
+        if line == "tailscale_json_begin":
+            in_ts = True
+            continue
+        key, _, val = line.partition("=")
+        if key in ("hostname", "fqdn", "os"):
+            facts[key] = val.strip()[:200] or None
+        elif key == "addr":
+            parts = val.split()
+            if len(parts) >= 3 and parts[1] in ("inet", "inet6"):
+                iface, cidr = parts[0], parts[2]
+                try:
+                    iface_net = ipaddress.ip_interface(cidr)
+                except ValueError:
+                    continue
+                ip = iface_net.ip
+                facts["addresses"].append({
+                    "iface": iface[:32], "ip": str(ip),
+                    "network": str(iface_net.network),
+                    "family": 6 if ip.version == 6 else 4,
+                    "kind": _kind(ip),
+                })
+        elif key == "route":
+            m = re.search(r"\bdev\s+(\S+)", val)
+            g = re.search(r"\bvia\s+(\S+)", val)
+            if m and not facts["default_iface"]:
+                facts["default_iface"] = m.group(1)[:32]
+            if g and not facts["gateway"] and _ip(g.group(1)):
+                facts["gateway"] = g.group(1)
+        elif key == "tailscale":
+            facts["tailscale"] = facts["tailscale"] or {"installed": True}
+        elif key == "pg":
+            m = _PG_RE.match(val)
+            if m:
+                facts["postgres"].append({"version": int(m.group(1)),
+                                          "cluster": m.group(2)[:63],
+                                          "port": int(m.group(3)),
+                                          "status": m.group(4)[:32]})
+        elif key == "pg_installed":
+            if val.strip().isdigit():
+                facts["pg_installed"].append(int(val.strip()))
+        elif key == "listen":
+            port = val.rsplit(":", 1)[-1]
+            if port.isdigit():
+                p = int(port)
+                if p not in facts["listening"]:
+                    facts["listening"].append(p)
+        elif key == "docker":
+            facts["docker"] = True
+
+    if ts_json:
+        try:
+            doc = json.loads("\n".join(ts_json))
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            me = doc.get("Self") or {}
+            ips = [str(x) for x in (me.get("TailscaleIPs") or doc.get("TailscaleIPs") or [])]
+            tail = doc.get("CurrentTailnet") or {}
+            facts["tailscale"] = {
+                "installed": True,
+                "state": str(doc.get("BackendState") or "")[:32] or None,
+                "ips": [x for x in ips if _ip(x)][:4],
+                "dns_name": (str(me.get("DNSName") or "").rstrip(".")[:253] or None),
+                "hostname": str(me.get("HostName") or "")[:63] or None,
+                "tailnet": str(tail.get("Name") or "")[:253] or None,
+                "magic_dns": bool(tail.get("MagicDNSEnabled")),
+            }
+    facts["listening"].sort()
+    facts["target"] = target
+    return facts
+
+
+def _addr_of(facts: dict, kind: str, family: int = 4) -> str | None:
+    rows = [a for a in facts["addresses"] if a["kind"] == kind and a["family"] == family]
+    iface = facts.get("default_iface")
+    for a in rows:
+        if a["iface"] == iface:
+            return a["ip"]
+    return rows[0]["ip"] if rows else None
+
+
+def suggest(facts: dict, cluster: Cluster | None) -> dict:
+    """The addresses to use and the network to pick, with the reason."""
+    target = facts.get("target")
+    tkind = _kind(_ip(target)) if target else None
+    lan = _addr_of(facts, "lan")
+    ts = facts.get("tailscale") or {}
+    tailnet = next((x for x in ts.get("ips") or [] if ":" not in x), None) or \
+        _addr_of(facts, "tailnet")
+    public = _addr_of(facts, "public") or _addr_of(facts, "public", 6) or \
+        (target if tkind == "public" else None)
+
+    nodes = list(cluster.nodes) if cluster is not None else []
+    # A private network shared with a node already in the cluster?
+    shared = None
+    for a in facts["addresses"]:
+        if a["kind"] != "lan":
+            continue
+        net = ipaddress.ip_network(a["network"], strict=False)
+        for n in nodes:
+            ip = _ip(n.host)
+            if ip is not None and ip.version == net.version and ip in net \
+                    and str(ip) != a["ip"]:
+                shared = (n.name, str(net))
+                break
+        if shared:
+            break
+    cluster_on_mesh = any(n.mesh_ip for n in nodes)
+
+    if shared:
+        pick, why = "lan", f"it shares {shared[1]} with {shared[0]}"
+    elif tailnet and (cluster_on_mesh or not nodes):
+        pick, why = "tailnet", "it is on the tailnet" + (
+            " with the rest of the cluster" if cluster_on_mesh else "")
+    elif public and not lan:
+        pick, why = "public", "it has no private address the others can reach"
+    elif public and nodes:
+        pick, why = "public", ("it shares no private network with the "
+                               "cluster's nodes")
+    else:
+        pick, why = "lan", "its private address"
+
+    host = target or {"lan": lan, "tailnet": tailnet, "public": public}[pick]
+    pg = facts.get("postgres") or []
+    return {
+        "network": pick,
+        "reason": why,
+        "available": {"lan": bool(lan), "tailnet": bool(tailnet),
+                      "public": bool(public)},
+        "addresses": {"lan": lan, "tailnet": tailnet, "public": public},
+        "host": host,
+        "public_host": public if public and public != host else None,
+        "mesh_ip": tailnet,
+        "port": pg[0]["port"] if len(pg) == 1 else None,
+        "pg_cluster": pg[0]["cluster"] if len(pg) == 1 else None,
+        "name": _free_name(_node_name(facts.get("hostname")), nodes),
+    }
+
+
+def _free_name(name: str | None, nodes) -> str | None:
+    """The host's name, or the first free variant of it."""
+    if not name:
+        return None
+    taken = {n.name for n in nodes}
+    if name not in taken:
+        return name
+    for i in range(2, 100):
+        cand = f"{name[:60]}-{i}"
+        if cand not in taken:
+            return cand
+    return None
+
+
+def _node_name(hostname: str | None) -> str | None:
+    if not hostname:
+        return None
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", hostname.split(".")[0]).strip("-._")
+    try:
+        return v.node_name(name[:63]) if name else None
+    except v.ValidationError:
+        return None
+
+
+def run(host: str, user: str, key: str | None, cluster: Cluster | None,
+        timeout: int = 25) -> dict:
+    """Read a server and suggest how it joins the cluster."""
+    host = v.host(host)
+    user = v.unix_user(user)
+    res = t.ssh_exec(host, SCRIPT, user=user, key=key, timeout=timeout,
+                     check=False)
+    if not res.ok and not res.out.strip():
+        raise DiscoverError(
+            f"could not read {host} over SSH as {user}: "
+            f"{(res.stderr or '').strip()[:300] or 'no answer'}. Is the "
+            "shared key installed for that user?")
+    facts = parse(res.out, target=host)
+    return {"facts": facts, "suggested": suggest(facts, cluster)}

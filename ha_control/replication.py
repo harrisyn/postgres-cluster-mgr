@@ -560,8 +560,21 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
         pg_cluster = (v.pg_cluster(raw_cluster) if raw_cluster
                       else _default_cluster_name(cluster, host, name))
         ssh_user = v.unix_user(str(data.get("ssh_user") or primary.ssh_user))
+        # Read from the server by discovery, or typed: how the others
+        # reach it (LAN, tailnet or public addresses).
+        public_host = (v.host(str(data["public_host"]).strip())
+                       if str(data.get("public_host") or "").strip() else None)
+        mesh_ip = (v.mesh_ip(str(data["mesh_ip"]).strip())
+                   if str(data.get("mesh_ip") or "").strip() else None)
+        network = v.network(data.get("network"))
     except v.ValidationError as exc:
         raise ReplicationError(str(exc)) from None
+    if network == "public" and not public_host:
+        raise ReplicationError("it talks to the others over public addresses, "
+                               "so give its public address")
+    if network == "tailnet" and not mesh_ip:
+        raise ReplicationError("it is not on the tailnet yet; join it from the "
+                               "Network page, or pick LAN or public")
     same_server = host == primary.host
     roles = ["replica"] if same_server else ["replica", "primary"]
     if "promotable" in data:
@@ -570,7 +583,8 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
                 superuser=primary.superuser, admin_user=primary.admin_user,
                 databases=list(primary.databases), allowed_roles=roles,
                 pg_cluster=pg_cluster, sslmode=cluster.sslmode,
-                sslrootcert=cluster.ssl_root_cert)
+                sslrootcert=cluster.ssl_root_cert, public_host=public_host,
+                mesh_ip=mesh_ip, network=network)
 
 
 def plan_add(cluster: Cluster, data: dict) -> tuple[Cluster, Node, pv.Plan]:

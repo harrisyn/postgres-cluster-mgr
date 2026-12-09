@@ -171,6 +171,43 @@ def mesh_ip(value: str) -> str:
     return str(ip)
 
 
+NETWORKS = ("lan", "tailnet", "public")
+
+# Private networks (RFC 1918, IPv6 ULA). Python's `is_private` also
+# counts documentation and reserved ranges, which are not a LAN.
+LAN_NETS = (ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("fc00::/7"))
+
+
+def address_kind(value) -> str:
+    """lan, tailnet, public, local or name - what kind of address."""
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return "name"
+    if any(ip in net for net in MESH_NETS if net.version == ip.version):
+        return "tailnet"
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        return "local"
+    if any(ip in net for net in LAN_NETS if net.version == ip.version):
+        return "lan"
+    return "public"
+
+
+def network(value) -> str | None:
+    """How a node talks to the others: over the LAN, the tailnet or the
+    internet (public addresses). Empty means automatic."""
+    v = str(value or "").strip().lower()
+    if not v or v == "auto":
+        return None
+    if v not in NETWORKS:
+        raise ValidationError(f"{value!r} is not a network; use one of "
+                              + ", ".join(NETWORKS) + " or auto")
+    return v
+
+
 def tailscale_tag(value: str) -> str:
     v = str(value or "").strip()
     if not re.fullmatch(r"tag:[a-z0-9][a-z0-9-]{0,62}", v):
