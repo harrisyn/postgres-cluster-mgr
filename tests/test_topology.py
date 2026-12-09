@@ -330,3 +330,83 @@ def test_the_ca_certificate_is_served_without_its_key(client, env):
     code, body = client.get("/api/tls/ca.crt")
     assert code == 200
     assert "BEGIN CERTIFICATE" in body and "PRIVATE KEY" not in body
+
+
+# ---------------------------------------------------------------------------
+# Bare metal, Docker containers and Swarm services
+# ---------------------------------------------------------------------------
+
+CONTAINERS = SAMPLE.replace("pg=16 main 5432 online postgres /var/lib/postgresql/16/main /var/log/postgresql/postgresql-16-main.log\n", "") + (
+    "container=pg-main|postgres:17-bookworm|0.0.0.0:5433->5432/tcp, [::]:5433->5432/tcp|\n"
+    "container=redis|redis:7|6379/tcp|\n"
+    "container=bad;name|postgres:17||\n")
+
+
+def test_postgres_containers_are_found_and_suggested():
+    f = discover.parse(CONTAINERS, target="10.1.0.9")
+    assert f["containers"] == [{"name": "pg-main", "image": "postgres:17-bookworm",
+                                "port": 5433, "swarm_service": None}]
+    s = discover.suggest(f, None)
+    assert (s["runtime"], s["service"], s["port"]) == ("container", "pg-main", 5433)
+
+
+def test_a_swarm_task_suggests_its_service():
+    out = CONTAINERS.replace("container=pg-main|postgres:17-bookworm|0.0.0.0:5433->5432/tcp, [::]:5433->5432/tcp|",
+                             "container=pg.1.abc|postgres:17|5432/tcp|pg")
+    s = discover.suggest(discover.parse(out, target="10.1.0.9"), None)
+    assert (s["runtime"], s["service"]) == ("swarm", "pg")
+
+
+def test_a_host_cluster_wins_over_containers():
+    s = discover.suggest(discover.parse(SAMPLE + "container=pg-main|postgres:17|5432/tcp|\n", target="10.1.0.9"), None)
+    assert s["runtime"] == "host" and s["service"] is None
+
+
+def test_a_node_can_be_added_by_container_name(client, env):
+    client.login()
+    code, body = client.post("/api/nodes", {"name": "db-c", "host": "10.1.0.9", "port": 5433,
+                                            "runtime": "container", "service": "pg-main"})
+    assert code == 200, body
+    assert body["node"]["runtime"] == "container" and body["node"]["service"] == "pg-main"
+    n = cfg.load().node("db-c")
+    assert n.runtime_kind == "container" and n.is_service
+    assert "name=^/pg-main$" in n.container_query()
+    # A container without a name, and a bad name, are refused.
+    assert client.post("/api/nodes", {"name": "db-d", "host": "10.1.0.9", "runtime": "container"})[0] in (400, 409)
+    assert client.post("/api/nodes", {"name": "db-e", "host": "10.1.0.9", "runtime": "container",
+                                      "service": "x;rm -rf /"})[0] == 400
+    # Back to bare metal drops the container name.
+    code, body = client.post("/api/nodes/db-c", {"runtime": "host"})
+    assert code == 200 and body["node"]["service"] is None and body["node"]["runtime"] == "host"
+
+
+def test_old_topologies_keep_meaning_swarm_or_host(env):
+    c = cfg.load()
+    n = c.nodes[0]
+    assert n.runtime_kind == "host"
+    n.service = "pg"
+    assert n.runtime_kind == "swarm"
+    assert "com.docker.swarm.service.name=pg" in n.container_query()
+
+
+def test_each_runtime_is_fenced_its_own_way(env):
+    from ha_control import replication
+    n = cfg.load().nodes[0]
+    assert "pg_ctlcluster" in replication.fence_script(n)
+    n.service, n.runtime = "pg-main", "container"
+    s = replication.fence_script(n)
+    # The restart policy goes first, so Docker cannot bring it back.
+    assert s.index("docker update --restart=no") < s.index("docker stop")
+    assert "pg_ctlcluster" not in s
+    n.runtime = "swarm"
+    assert "docker service update --replicas 0 pg-main" in replication.fence_script(n)
+
+
+def test_the_runtime_survives_the_store(env):
+    store = store_mod.get_store()
+
+    def change(c):
+        c.nodes[1].runtime, c.nodes[1].service = "container", "pg-replica"
+    store.mutate(change)
+    n = cfg.load().node("standby-1")
+    assert (n.runtime, n.service) == ("container", "pg-replica")

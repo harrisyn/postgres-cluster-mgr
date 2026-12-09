@@ -77,6 +77,11 @@ class Node:
     # (mesh_ip) or "public" (public_host). None is automatic: the mesh
     # once both ends have joined it, the host otherwise.
     network: str | None = None
+    # How PostgreSQL runs: "host" (bare metal or a VM, Debian layout),
+    # "container" (a plain Docker container named by `service`) or
+    # "swarm" (a Swarm service named by `service`). None: swarm when a
+    # service is set, host otherwise - what older topologies meant.
+    runtime: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -90,7 +95,23 @@ class Node:
 
     @property
     def is_service(self) -> bool:
+        """PostgreSQL runs in Docker (a container or a Swarm service)."""
         return self.service is not None
+
+    @property
+    def runtime_kind(self) -> str:
+        if self.runtime:
+            return self.runtime
+        return "swarm" if self.service else "host"
+
+    def container_query(self) -> str:
+        """A shell snippet printing the running container's name."""
+        name = v.service(self.service or "")
+        if self.runtime_kind == "swarm":
+            return (f"docker ps --filter label=com.docker.swarm.service.name={name} "
+                    "--format '{{.Names}}' | head -1")
+        return (f"docker ps --filter name=^/{name}$ "
+                "--format '{{.Names}}' | head -1")
 
     @property
     def address(self) -> str:
@@ -425,6 +446,14 @@ def _check_node_fields(n: "Node") -> None:
         if n.mesh_ip:
             v.mesh_ip(n.mesh_ip)
         n.network = v.network(n.network)
+        n.runtime = v.runtime(n.runtime)
+        if n.runtime in ("container", "swarm") and not n.service:
+            raise v.ValidationError(
+                "it runs in Docker, so it needs the container or service "
+                "name (service)")
+        if n.runtime == "host" and n.service:
+            raise v.ValidationError("it runs on the host, so it has no "
+                                    "container or service name")
         if n.network == "public" and not n.public_host:
             raise v.ValidationError("it talks to the others over public "
                                     "addresses, so it needs a public_host")
@@ -486,6 +515,7 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         pg_cluster=str(d.get("pg_cluster") or "main"),
         mesh_ip=d.get("mesh_ip"),
         network=d.get("network") or None,
+        runtime=d.get("runtime") or None,
     )
 
 
@@ -636,7 +666,7 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user", "mesh_ip", "network"):
+                  "admin_user", "mesh_ip", "network", "runtime"):
             v = getattr(n, k)
             if v:
                 entry[k] = v

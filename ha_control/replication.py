@@ -69,6 +69,32 @@ def _locate(port: int) -> list[str]:
 # Fencing
 # ---------------------------------------------------------------------------
 
+def container_fence_script(node: Node) -> str:
+    """Stop PostgreSQL that runs in Docker, so it cannot come back.
+
+    A Swarm service is scaled to 0. A plain container first loses its
+    restart policy - otherwise Docker (or `restart: always` in Compose)
+    would start the old primary again - and is then stopped. Stopping a
+    container that is already down is the goal reached, not a failure.
+    """
+    name = v.service(node.service or "")
+    if node.runtime_kind == "swarm":
+        return pv._script(
+            f"docker service update --replicas 0 {name} >/dev/null",
+            f"echo 'scaled the service {name} to 0'")
+    return pv._script(
+        f"c={name}",
+        'if ! docker inspect "$c" >/dev/null 2>&1; then',
+        '  echo "there is no container $c; nothing to stop"; exit 0',
+        "fi",
+        'docker update --restart=no "$c" >/dev/null',
+        'docker stop -t 30 "$c" >/dev/null 2>&1 || docker kill "$c" >/dev/null 2>&1 || true',
+        'if [ -n "$(docker ps -q --filter "name=^/${c}$")" ]; then',
+        '  echo "the container $c is still running" >&2; exit 3',
+        "fi",
+        'echo "stopped the container $c and turned its restart policy off"')
+
+
 def fence_script(node: Node) -> str:
     """Stop the cluster on the node's port and keep it from auto-starting.
 
@@ -77,6 +103,8 @@ def fence_script(node: Node) -> str:
     stopped. A server without postgresql-common falls back to the
     service-wide stop, which is all it has.
     """
+    if node.is_service:
+        return container_fence_script(node)
     port = v.port(node.port)
     return pv._script(
         "if command -v pg_lsclusters >/dev/null; then",

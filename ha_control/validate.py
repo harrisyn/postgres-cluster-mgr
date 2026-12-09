@@ -172,6 +172,23 @@ def mesh_ip(value: str) -> str:
 
 
 NETWORKS = ("lan", "tailnet", "public")
+RUNTIMES = ("host", "container", "swarm")
+
+
+def runtime(value) -> str | None:
+    """How PostgreSQL runs on a node: on the host (bare metal or a VM),
+    in a plain Docker container, or as a Docker Swarm service."""
+    v = str(value or "").strip().lower()
+    if not v:
+        return None
+    if v in ("bare-metal", "baremetal", "vm"):
+        v = "host"
+    if v == "docker":
+        v = "container"
+    if v not in RUNTIMES:
+        raise ValidationError(f"{value!r} is not a runtime; use one of "
+                              + ", ".join(RUNTIMES))
+    return v
 
 # Private networks (RFC 1918, IPv6 ULA). Python's `is_private` also
 # counts documentation and reserved ranges, which are not a LAN.

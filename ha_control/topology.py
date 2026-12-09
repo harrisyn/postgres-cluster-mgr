@@ -85,8 +85,6 @@ def _node_features(s: dict, node) -> list[str]:
         out.append("pg_rewind ready")
     if node.pg_cluster != "main":
         out.append(f"cluster {node.pg_cluster}")
-    if node.is_service:
-        out.append("swarm service")
     return out
 
 
@@ -169,6 +167,8 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
             "network_choice": n.network or "auto",
             "peer": n.peer,
             "pg_cluster": n.pg_cluster,
+            "runtime": n.runtime_kind,
+            "container": n.service,
             "databases": dbs,
             "app_databases": app_dbs,
             "allowed_roles": list(n.allowed_roles),

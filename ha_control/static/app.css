@@ -1055,3 +1055,4 @@ a.btn { text-decoration: none; }
 @media (max-width: 640px) {
   .arch-toolbar .panel__note { display: none; }
 }
+.chip--docker { background: hsl(204, 90%, 94%); color: hsl(204, 80%, 32%); }

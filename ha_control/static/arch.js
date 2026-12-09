@@ -30,6 +30,30 @@ const arch = {
 const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const NET_LABEL = { lan: 'LAN', tailnet: 'Tailnet', public: 'Public', auto: 'Automatic' };
+const RUNTIME_LABEL = { host: 'Bare metal', container: 'Docker container', swarm: 'Swarm service' };
+const RUNTIME_DESC = {
+  host: 'PostgreSQL installed on the server itself (or a VM), Debian layout.',
+  container: 'A plain Docker container (docker run or Compose), named below.',
+  swarm: 'A Docker Swarm service, named below.',
+};
+
+function runtimeChip(n) {
+  if (n.runtime === 'host' || !n.runtime) return '<span class="chip chip--sm" title="runs on the host">Bare metal</span>';
+  const label = n.runtime === 'swarm' ? 'Swarm' : 'Docker';
+  return `<span class="chip chip--sm chip--docker" title="${esc(RUNTIME_LABEL[n.runtime])}">${label}${n.container ? ` · ${esc(n.container)}` : ''}</span>`;
+}
+
+function runtimeCards(name, current, disabled) {
+  return `<div class="netcards" role="radiogroup" aria-label="How PostgreSQL runs">
+    ${['host', 'container', 'swarm'].map((k) => `
+      <label class="netcard${current === k ? ' is-on' : ''}${disabled ? ' is-off' : ''}">
+        <input type="radio" name="${esc(name)}" value="${k}" ${current === k ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+        <span class="netcard__title">${esc(RUNTIME_LABEL[k])}</span>
+        <span class="netcard__desc">${esc(RUNTIME_DESC[k])}</span>
+      </label>`).join('')}
+  </div>`;
+}
+
 const NET_DESC = {
   lan: 'A private network the servers share. Fastest, and nothing leaves it.',
   tailnet: 'The Tailscale network. Encrypted between the servers, wherever they are.',
@@ -132,7 +156,7 @@ function nodeCard(n, compact) {
       </span>
       <span class="anode__addr">${esc(n.host)}<span>:${esc(n.port)}</span></span>
       ${compact ? '' : `
-      <span class="anode__tags">${netChip(n.network)}${n.tailnet && n.tailnet.ip ? `<span class="chip chip--sm chip--info" title="tailnet address">${esc(n.tailnet.ip)}</span>` : ''}</span>
+      <span class="anode__tags">${runtimeChip(n)}${netChip(n.network)}${n.tailnet && n.tailnet.ip ? `<span class="chip chip--sm chip--info" title="tailnet address">${esc(n.tailnet.ip)}</span>` : ''}</span>
       ${dbs ? `<span class="anode__dbs">${dbs}${more}</span>` : ''}
       ${(n.features || []).length ? `<span class="anode__feat">${(n.features || []).map(esc).join(' · ')}</span>` : ''}`}
       ${lag}
@@ -487,6 +511,7 @@ function nodeConnection(n) {
   const extra = `
     <div class="dl">
       <div class="dl__row"><span class="dl__k">Other servers reach it at</span><span class="dl__v"><code>${esc(n.peer)}</code>${kindChip(n.network)}</span></div>
+      <div class="dl__row"><span class="dl__k">Runs as</span><span class="dl__v">${esc(RUNTIME_LABEL[n.runtime] || 'Bare metal')}${n.container ? ` <code>${esc(n.container)}</code>` : ''}</span></div>
       <div class="dl__row"><span class="dl__k">Network</span><span class="dl__v">${esc(NET_LABEL[n.network_choice] || n.network_choice)}${n.network_choice === 'auto' ? ` <span class="hint">(now ${esc(NET_LABEL[n.network])})</span>` : ''}</span></div>
       ${n.databases && n.databases.length ? `<div class="dl__row"><span class="dl__k">Databases</span><span class="dl__v">${n.databases.map((x) => `<span class="anode__db">${esc(x)}</span>`).join('')}</span></div>` : ''}
       ${n.error ? `<div class="dl__row"><span class="dl__k">Last error</span><span class="dl__v is-bad">${esc(n.error)}</span></div>` : ''}
@@ -623,7 +648,12 @@ function nodeEditor(n) {
       </div>
       <div class="field"><span class="field__label">How it talks to the other servers</span>
         ${netCards('arch-edit-net', n.network_choice, avail, addrs, sug && sug.network, sug && sug.reason)}</div>
+      <div class="field"><span class="field__label">How PostgreSQL runs</span>
+        ${runtimeCards('arch-edit-runtime', n.runtime || 'host')}</div>
       <div class="formgrid formgrid--two">
+        <label class="field" data-runtime-only="1" ${(n.runtime || 'host') === 'host' ? 'hidden' : ''}><span class="field__label">Container or service name</span>
+          <input class="field__input" name="service" value="${esc(n.container || '')}" list="arch-containers" spellcheck="false" placeholder="postgres"></label>
+        ${containerList(disc && disc.facts)}
         <label class="field"><span class="field__label">Address the control plane uses</span>
           <input class="field__input" name="host" value="${esc(n.host)}" spellcheck="false"></label>
         <label class="field"><span class="field__label">Port</span>
@@ -672,7 +702,9 @@ async function saveNode(form) {
     databases: String(f.get('databases') || '').split(',').map((x) => x.trim()).filter(Boolean),
     allowed_roles: roles,
     network: String(f.get('arch-edit-net') || 'auto'),
+    runtime: String(f.get('arch-edit-runtime') || 'host'),
   };
+  if (payload.runtime !== 'host') payload.service = String(f.get('service') || '').trim();
   const btn = form.querySelector('[type="submit"]');
   busy(btn, true);
   try {
@@ -749,6 +781,7 @@ function foundView() {
       <div class="dl">
         ${rows || '<p class="hint">No addresses were reported.</p>'}
         <div class="dl__row"><span class="dl__k">Tailscale</span><span class="dl__v">${ts ? `${esc(ts.state || 'installed')}${ts.dns_name ? ` · <code>${esc(ts.dns_name)}</code>` : ''}${ts.tailnet ? ` · ${esc(ts.tailnet)}` : ''}` : '<span class="hint">not installed</span>'}</span></div>
+        ${(f.containers || []).length ? `<div class="dl__row"><span class="dl__k">Containers</span><span class="dl__v">${f.containers.map((c) => `<code>${esc(c.name)}</code> <span class="hint">${esc(c.image)}${c.port ? ` :${esc(c.port)}` : ''}${c.swarm_service ? ` · swarm ${esc(c.swarm_service)}` : ''}</span>`).join('<br>')}</span></div>` : ''}
         <div class="dl__row"><span class="dl__k">PostgreSQL</span><span class="dl__v">${pg || ((f.pg_installed || []).length ? `installed: ${f.pg_installed.map(esc).join(', ')}` : '<span class="hint">not installed</span>')}</span></div>
       </div>
     </div>`;
@@ -757,8 +790,12 @@ function foundView() {
 function addDetails() {
   const a = arch.add;
   const s = a.suggested || { available: { lan: true, tailnet: false, public: true }, addresses: {} };
-  const hasPg = !!(a.facts && (a.facts.postgres || []).length);
+  const hasPg = !!(a.facts && ((a.facts.postgres || []).length || (a.facts.containers || []).length));
+  if (!a.runtime) a.runtime = s.runtime || 'host';
+  if (a.service === undefined) a.service = s.service || '';
   if (!a.kind) a.kind = hasPg ? 'register' : 'replica';
+  // New replicas are built on the host only (PGDG packages, Debian layout).
+  if (a.runtime !== 'host') a.kind = 'register';
   if (!a.network) a.network = s.network || 'lan';
   const kindCard = (k, title, desc) => `
     <label class="netcard${a.kind === k ? ' is-on' : ''}"><input type="radio" name="arch-add-kind" value="${k}" ${a.kind === k ? 'checked' : ''}>
@@ -768,12 +805,18 @@ function addDetails() {
     <form class="formgrid" id="arch-add-form" autocomplete="off">
       <div class="field"><span class="field__label">How does it talk to the other servers?</span>
         ${netCards('arch-add-net', a.network, s.available, s.addresses, s.network, s.reason)}</div>
+      <div class="field"><span class="field__label">How does PostgreSQL run there?</span>
+        ${runtimeCards('arch-add-runtime', a.runtime)}</div>
       <div class="field"><span class="field__label">What should it be?</span>
         <div class="netcards netcards--two">
-          ${kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`)}
+          ${a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
           ${kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
         </div></div>
       <div class="formgrid formgrid--two">
+        ${a.runtime !== 'host' ? `
+        <label class="field field--wide"><span class="field__label">Container or service name</span>
+          <input class="field__input" name="service" value="${esc(a.service || '')}" list="arch-containers" spellcheck="false" placeholder="postgres" required></label>
+        ${containerList(a.facts)}` : ''}
         <label class="field"><span class="field__label">Node name</span>
           <input class="field__input" name="name" value="${esc(a.name || s.name || '')}" placeholder="db-3" spellcheck="false" required></label>
         <label class="field"><span class="field__label">Port</span>
@@ -782,8 +825,8 @@ function addDetails() {
           <input class="field__input" name="public_host" value="${esc(a.public_host !== undefined ? a.public_host : (s.addresses.public || ''))}" spellcheck="false"></label>
         <label class="field"><span class="field__label">Tailnet address <span class="hint">(optional)</span></span>
           <input class="field__input" name="mesh_ip" value="${esc(a.mesh_ip !== undefined ? a.mesh_ip : (s.addresses.tailnet || ''))}" spellcheck="false"></label>
-        <label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
-          <input class="field__input" name="pg_cluster" value="${esc(a.pg_cluster || s.pg_cluster || '')}" placeholder="automatic" spellcheck="false"></label>
+        ${a.runtime === 'host' ? `<label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
+          <input class="field__input" name="pg_cluster" value="${esc(a.pg_cluster || s.pg_cluster || '')}" placeholder="automatic" spellcheck="false"></label>` : ''}
         ${a.kind === 'register' ? `
         <label class="field"><span class="field__label">Databases PgDog routes to it</span>
           <input class="field__input" name="databases" value="${esc(a.databases || primaryDbs().join(', '))}" spellcheck="false"></label>` : ''}
@@ -792,6 +835,12 @@ function addDetails() {
         <button type="submit" class="btn btn--primary btn--sm">${a.kind === 'register' ? 'Add to the topology' : 'Preview the replica'}</button>
       </div>
     </form>`;
+}
+
+function containerList(facts) {
+  const list = (facts && facts.containers) || [];
+  if (!list.length) return '';
+  return `<datalist id="arch-containers">${list.map((c) => `<option value="${esc(c.swarm_service || c.name)}">${esc(c.image)}</option>`).join('')}</datalist>`;
 }
 
 function primaryDbs() {
@@ -810,7 +859,9 @@ function addPayload(form) {
     public_host: String(f.get('public_host') || '').trim(),
     mesh_ip: String(f.get('mesh_ip') || '').trim(),
     network: String(f.get('arch-add-net') || a.network || 'lan'),
+    runtime: String(f.get('arch-add-runtime') || a.runtime || 'host'),
   };
+  if (out.runtime !== 'host') out.service = String(f.get('service') || '').trim();
   const pgc = String(f.get('pg_cluster') || '').trim();
   if (pgc) out.pg_cluster = pgc;
   // The control plane keeps the address it reached the server on;
@@ -828,7 +879,7 @@ function addPayload(form) {
 async function addSubmit(form) {
   const a = arch.add;
   const p = addPayload(form);
-  Object.assign(a, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster });
+  Object.assign(a, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster, runtime: p.runtime, service: p.service });
   const btn = form.querySelector('[type="submit"]');
   busy(btn, true);
   try {
@@ -837,14 +888,15 @@ async function addSubmit(form) {
       const body = { ...p, allowed_roles: ['replica', 'primary'] };
       if (primary.superuser) body.superuser = primary.superuser;
       if (primary.admin_user) body.admin_user = primary.admin_user;
-      if (!body.pg_cluster) delete body.pg_cluster;
+      if (!body.pg_cluster || body.runtime !== 'host') delete body.pg_cluster;
       await jpost('/api/nodes', body);
       toast(`${p.name} is in the topology`, 'ok');
       closeDrawer();
       await refreshAll();
     } else {
-      a.plan = await jpost('/api/replicas/plan', p);
-      a.payload = p;
+      const { runtime, service, ...rp } = p;
+      a.plan = await jpost('/api/replicas/plan', rp);
+      a.payload = rp;
       a.step = 'plan';
       renderDrawer();
     }
@@ -1078,7 +1130,7 @@ async function archSubmit(ev) {
     try {
       const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
       Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
-        network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined });
+        network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
     } catch (err) {
       a.error = err.message;
     }
@@ -1131,6 +1183,17 @@ function archChange(ev) {
     if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster }); }
     arch.add.kind = t.value;
     renderDrawer();
+  }
+  if (t.name === 'arch-add-runtime' && arch.add) {
+    const form = $('#arch-add-form');
+    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster, service: p.service }); }
+    arch.add.runtime = t.value;
+    renderDrawer();
+    return;
+  }
+  if (t.name === 'arch-edit-runtime') {
+    const f = $('[data-runtime-only]');
+    if (f) f.hidden = t.value === 'host';
   }
   if (t.name === 'arch-pool-mode' && arch.pool) { arch.pool = { mode: t.value }; renderDrawer(); }
   if (t.type === 'radio' && t.closest('.netcards')) {

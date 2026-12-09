@@ -46,11 +46,37 @@ ls -1 /usr/lib/postgresql 2>/dev/null | head -n 20 | sed 's/^/pg_installed=/'
 if command -v ss >/dev/null 2>&1; then
   ss -ltnH 2>/dev/null | awk '{print "listen=" $4}' | head -n 200
 fi
-command -v docker >/dev/null 2>&1 && echo "docker=yes"
+if command -v docker >/dev/null 2>&1; then
+  echo "docker=yes"
+  docker ps --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.swarm.service.name"}}' 2>/dev/null | head -n 50 | sed 's/^/container=/'
+fi
 exit 0
 """
 
 _PG_RE = re.compile(r"^(\d+)\s+(\S+)\s+(\d+)\s+(\S+)")
+_PG_IMAGES = ("postgres", "postgis", "timescale", "pgvector", "supabase/postgres",
+              "bitnami/postgresql", "crunchy", "cloudnative-pg")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _container(val: str) -> dict | None:
+    """One `docker ps` line, if it looks like PostgreSQL."""
+    parts = val.split("|")
+    if len(parts) < 3:
+        return None
+    name, image, ports = parts[0].strip(), parts[1].strip()[:200], parts[2]
+    service = parts[3].strip() if len(parts) > 3 else ""
+    if not _NAME_RE.match(name):
+        return None
+    published = None
+    for m in re.finditer(r"(?:[\d.]+|\[[0-9a-f:]*\]|::)?:(\d+)->5432/tcp", ports):
+        published = int(m.group(1))
+        break
+    looks_pg = any(k in image.lower() for k in _PG_IMAGES) or "5432/tcp" in ports
+    if not looks_pg:
+        return None
+    return {"name": name, "image": image, "port": published,
+            "swarm_service": service if _NAME_RE.match(service or "") else None}
 
 
 class DiscoverError(RuntimeError):
@@ -73,7 +99,7 @@ def parse(out: str, target: str | None = None) -> dict:
     facts: dict = {"hostname": None, "fqdn": None, "os": None,
                    "addresses": [], "default_iface": None, "gateway": None,
                    "tailscale": None, "postgres": [], "pg_installed": [],
-                   "listening": [], "docker": False}
+                   "listening": [], "docker": False, "containers": []}
     lines = out.splitlines()
     ts_json: list[str] = []
     in_ts = False
@@ -133,6 +159,10 @@ def parse(out: str, target: str | None = None) -> dict:
                     facts["listening"].append(p)
         elif key == "docker":
             facts["docker"] = True
+        elif key == "container":
+            c = _container(val)
+            if c and len(facts["containers"]) < 20:
+                facts["containers"].append(c)
 
     if ts_json:
         try:
@@ -209,6 +239,17 @@ def suggest(facts: dict, cluster: Cluster | None) -> dict:
 
     host = target or {"lan": lan, "tailnet": tailnet, "public": public}[pick]
     pg = facts.get("postgres") or []
+    containers = facts.get("containers") or []
+    # How PostgreSQL runs: a Debian cluster on the host wins; otherwise
+    # a single PostgreSQL container (a Swarm task means its service).
+    runtime, service, cport = "host", None, None
+    if not pg and len(containers) == 1:
+        c = containers[0]
+        if c.get("swarm_service"):
+            runtime, service = "swarm", c["swarm_service"]
+        else:
+            runtime, service = "container", c["name"]
+        cport = c.get("port")
     return {
         "network": pick,
         "reason": why,
@@ -218,7 +259,9 @@ def suggest(facts: dict, cluster: Cluster | None) -> dict:
         "host": host,
         "public_host": public if public and public != host else None,
         "mesh_ip": tailnet,
-        "port": pg[0]["port"] if len(pg) == 1 else None,
+        "port": pg[0]["port"] if len(pg) == 1 else cport,
+        "runtime": runtime,
+        "service": service,
         "pg_cluster": pg[0]["cluster"] if len(pg) == 1 else None,
         "name": _free_name(_node_name(facts.get("hostname")), nodes),
     }

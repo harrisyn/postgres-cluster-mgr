@@ -142,6 +142,7 @@ def node_view(node) -> dict:
         "allowed_roles": list(node.allowed_roles),
         "pg_cluster": node.pg_cluster,
         "network": node.network or "auto",
+        "runtime": node.runtime_kind,
     }
 
 
@@ -217,6 +218,12 @@ def node_fields(data: dict, current: dict) -> dict:
 
     if "network" in data:
         out["network"] = _v.network(data["network"])
+
+    if "runtime" in data:
+        rt = _v.runtime(data["runtime"])
+        out["runtime"] = rt
+        if rt == "host":
+            out["service"] = None
 
     if "mesh_ip" in data:
         # The tailnet address, as read from the server by discovery.

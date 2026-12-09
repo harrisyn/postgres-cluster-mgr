@@ -380,11 +380,7 @@ def find_auto_conf(node, major: int = 17) -> tuple[str, str] | None:
 
     # Not on the host - look inside the container.
     if node.is_service:
-        service = node.service or ""
-        cmd = (
-            f"docker ps --filter label=com.docker.swarm.service.name={service} "
-            f"--format '{{{{.Names}}}}' | head -1"
-        )
+        cmd = node.container_query()
         res = ssh_exec(node.host, cmd, user=user, key=key, timeout=20,
                        check=False)
         container = res.out.strip() if res.ok else ""
