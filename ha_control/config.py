@@ -486,11 +486,13 @@ def _env_int(name: str, default: int) -> int:
     taking the process down - a typo in a limit must not make the
     status endpoint fail.
     """
-    raw = os.environ.get(name, "").strip()
+    from . import settings
+
+    raw = settings.raw(name, "").strip()
     if not raw:
         return int(default)
     try:
-        return int(raw)
+        return int(float(raw))
     except ValueError:
         return int(default)
 
@@ -527,7 +529,9 @@ def _apply_env(cluster: Cluster) -> Cluster:
     """
     cluster.max_lag_bytes = _env_int("HA_CONTROL_MAX_LAG_BYTES",
                                      cluster.max_lag_bytes)
-    cluster.backup_dir = (os.environ.get("HA_CONTROL_BACKUP_DIR")
+    from . import settings
+
+    cluster.backup_dir = (settings.raw("HA_CONTROL_BACKUP_DIR", "").strip()
                           or cluster.backup_dir)
     cluster.ssh_key_override = os.environ.get("HA_CONTROL_SSH_KEY")
     cluster.sslmode = (os.environ.get("HA_CONTROL_PG_SSLMODE", "").strip()

@@ -73,7 +73,9 @@ def ephemeral_initial() -> bool:
     On by default: the initial credential is used for one connection
     and then forgotten.
     """
-    return _env_flag("HA_CONTROL_SSH_INITIAL_EPHEMERAL", True)
+    from . import settings
+
+    return settings.flag("HA_CONTROL_SSH_INITIAL_EPHEMERAL", True)
 
 
 def public_key_fingerprint(public_key: str | None) -> str | None:
@@ -500,3 +502,137 @@ def resolve_key(node) -> str | None:
 def quote_public_key(public_key: str) -> str:
     """A public key, quoted for a remote shell."""
     return shlex.quote(normalise_public_key(public_key))
+
+
+# ---------------------------------------------------------------------------
+# An uploaded private key
+# ---------------------------------------------------------------------------
+
+# Larger than any real private key file (an RSA 16384 key is ~12 KiB),
+# small enough that a pasted file cannot be used to fill memory.
+MAX_PRIVATE_KEY_BYTES = 32 * 1024
+MIN_RSA_BITS = 2048
+
+
+class ParsedKey:
+    """A validated private key, re-encoded without a passphrase.
+
+    `private_openssh` is the key in OpenSSH format, unencrypted: it is
+    what goes into the vault (encrypted there) and what ssh reads for
+    the one connection. It is never returned by the API, never logged,
+    and `__repr__` leaves it out.
+    """
+
+    __slots__ = ("private_openssh", "public_key", "fingerprint", "kind",
+                 "bits")
+
+    def __init__(self, private_openssh: bytes, public_key: str,
+                 fingerprint: str, kind: str, bits: int | None) -> None:
+        self.private_openssh = private_openssh
+        self.public_key = public_key
+        self.fingerprint = fingerprint
+        self.kind = kind
+        self.bits = bits
+
+    def __repr__(self) -> str:  # never the key itself
+        return f"<ParsedKey {self.kind} {self.fingerprint}>"
+
+    def view(self) -> dict:
+        return {"type": self.kind, "bits": self.bits,
+                "fingerprint": self.fingerprint,
+                "public_key": self.public_key}
+
+
+def parse_private_key(text: str | bytes,
+                      passphrase: str | None = None) -> ParsedKey:
+    """Parse, check and normalise an uploaded private key.
+
+    Accepts the OpenSSH format and PEM (PKCS#1, PKCS#8, SEC1), with or
+    without a passphrase. The passphrase is used to open the key here,
+    once, and is not kept: the key is re-encoded unencrypted and the
+    *vault* encrypts it from then on, so nothing has to remember the
+    passphrase and nothing can leak it later.
+
+    Refused: anything that is not a private key, DSA (broken), RSA
+    under 2048 bits, and a key that needs a passphrase none was given
+    for (the error says so, without echoing anything).
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import (dsa, ec, ed25519,
+                                                           rsa)
+
+    raw = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+    if len(raw) > MAX_PRIVATE_KEY_BYTES:
+        raise CredentialError("that file is too large to be a private key")
+    raw = raw.replace(b"\r\n", b"\n").strip() + b"\n"
+    if b"PRIVATE KEY" not in raw:
+        if raw.startswith((b"ssh-", b"ecdsa-", b"sk-")):
+            raise CredentialError(
+                "that is a public key. Upload the private key - the file "
+                "without .pub - so the control plane can sign in with it")
+        if b"PuTTY-User-Key-File" in raw:
+            raise CredentialError(
+                "that is a PuTTY .ppk key. Export it in OpenSSH format "
+                "(PuTTYgen: Conversions > Export OpenSSH key) and upload "
+                "that")
+        raise CredentialError(
+            "that is not a private key - it should start with "
+            "'-----BEGIN OPENSSH PRIVATE KEY-----' or "
+            "'-----BEGIN ... PRIVATE KEY-----'")
+    pw = passphrase.encode("utf-8") if passphrase else None
+    loader = (serialization.load_ssh_private_key
+              if b"OPENSSH PRIVATE KEY" in raw
+              else serialization.load_pem_private_key)
+    try:
+        key = loader(raw, password=pw)
+    except TypeError as exc:
+        msg = str(exc).lower()
+        if pw is None and ("encrypted" in msg or "protected" in msg):
+            raise CredentialError(
+                "that key is protected by a passphrase. Enter the "
+                "passphrase to unlock it; it is used once here and never "
+                "stored") from None
+        if pw is not None and "not encrypted" in msg:
+            # A passphrase for a key that has none: harmless, use it as is.
+            return parse_private_key(raw, None)
+        raise CredentialError("that private key could not be read") from None
+    except ValueError as exc:
+        if pw is not None:
+            raise CredentialError(
+                "the key could not be unlocked - the passphrase is wrong, "
+                "or the file is damaged") from None
+        raise CredentialError(
+            "that private key could not be read - the file may be "
+            "damaged or in a format that is not supported") from None
+    except Exception:  # noqa: BLE001 - never leak parser internals
+        raise CredentialError("that private key could not be read") from None
+
+    bits = None
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        kind = "ed25519"
+    elif isinstance(key, ec.EllipticCurvePrivateKey):
+        kind = f"ecdsa-{key.curve.name}"
+        bits = key.curve.key_size
+    elif isinstance(key, rsa.RSAPrivateKey):
+        kind = "rsa"
+        bits = key.key_size
+        if bits < MIN_RSA_BITS:
+            raise CredentialError(
+                f"that RSA key is {bits} bits; {MIN_RSA_BITS} is the "
+                "minimum. Generate an ed25519 key instead")
+    elif isinstance(key, dsa.DSAPrivateKey):
+        raise CredentialError(
+            "DSA keys are broken and OpenSSH no longer accepts them. Use "
+            "an ed25519 key")
+    else:
+        raise CredentialError("that key type is not supported")
+
+    private = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=serialization.NoEncryption())
+    public = key.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH).decode("ascii")
+    return ParsedKey(private, normalise_public_key(public),
+                     public_key_fingerprint(public) or "", kind, bits)

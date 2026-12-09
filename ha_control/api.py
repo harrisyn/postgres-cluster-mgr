@@ -51,6 +51,7 @@ from . import pgdog as pgdog_mod
 from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
+from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
@@ -62,13 +63,17 @@ from .config import Node
 PORT = int(os.environ.get("HA_CONTROL_API_PORT", "8080"))
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_BODY_BYTES = 64 * 1024
-SNAPSHOT_TTL = float(os.environ.get("HA_CONTROL_STATUS_TTL", "5"))
-SERVER_TTL = float(os.environ.get("HA_CONTROL_SERVER_TTL", "30"))
+SNAPSHOT_TTL = 5.0      # HA_CONTROL_STATUS_TTL, a setting
+SERVER_TTL = 30.0       # HA_CONTROL_SERVER_TTL, a setting
 # The whole per-server status has a deadline. Without one, a node that
 # never answers holds the request open for as long as its commands
 # take, and the operator gets nothing.
-SERVER_TIMEOUT = float(os.environ.get("HA_CONTROL_SERVER_TIMEOUT", "45"))
-SSH_PROBE_TTL = float(os.environ.get("HA_CONTROL_SSH_PROBE_TTL", "60"))
+SERVER_TIMEOUT = 45.0   # HA_CONTROL_SERVER_TIMEOUT, a setting
+SSH_PROBE_TTL = 60.0    # HA_CONTROL_SSH_PROBE_TTL, a setting
+
+
+def _server_timeout() -> float:
+    return settings_mod.number("HA_CONTROL_SERVER_TIMEOUT", SERVER_TIMEOUT)
 
 # Anything that looks like a credential is scrubbed out of an error
 # message before it leaves the process. libpq and ssh do not put
@@ -355,7 +360,7 @@ def fencing_state(cluster) -> dict:
     key = (primary.name, primary.host, primary.ssh_user, key_path)
     now = time.time()
     cached = _SSH_CACHE.get("key")
-    if cached and cached[0] == key and now - cached[1] < SSH_PROBE_TTL:
+    if cached and cached[0] == key and now - cached[1] < settings_mod.number("HA_CONTROL_SSH_PROBE_TTL", SSH_PROBE_TTL):
         return cached[2]
 
     reachable = False
@@ -659,7 +664,8 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._snapshot_lock:
             if (not force and self._snapshot_cache
-                    and now - self._snapshot_cache[0] < SNAPSHOT_TTL):
+                    and now - self._snapshot_cache[0]
+                    < settings_mod.number("HA_CONTROL_STATUS_TTL", SNAPSHOT_TTL)):
                 return self._snapshot_cache[1]
         snap = snapshot()
         with self._snapshot_lock:
@@ -680,11 +686,12 @@ class Server(ThreadingHTTPServer):
         now = time.time()
         with self._server_lock:
             if (not force and self._server_cache
-                    and now - self._server_cache[0] < SERVER_TTL):
+                    and now - self._server_cache[0]
+                    < settings_mod.number("HA_CONTROL_SERVER_TTL", SERVER_TTL)):
                 return self._server_cache[1]
         # The deadline is taken *before* the cluster snapshot is read,
         # so the snapshot is inside it.
-        deadline = time.monotonic() + SERVER_TIMEOUT
+        deadline = time.monotonic() + _server_timeout()
         cluster = cfg.load()
         sql_by_node = {}
         try:
@@ -1296,7 +1303,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {
             "servers": servers,
             "timed_out": timed_out,
-            "timeout_seconds": SERVER_TIMEOUT,
+            "timeout_seconds": _server_timeout(),
         })
 
     def _api_shared_key(self) -> None:
@@ -1993,7 +2000,7 @@ class Handler(BaseHTTPRequestHandler):
         endpoint has a separate, read-only credential. Without one
         configured it does not exist.
         """
-        token = os.environ.get("HA_CONTROL_METRICS_TOKEN", "").strip()
+        token = settings_mod.raw("HA_CONTROL_METRICS_TOKEN").strip()
         if not token or self.server.monitor is None:
             self._error(404, "not found")
             return
@@ -2795,7 +2802,7 @@ def serve() -> None:
         print(f"ha-control: the node store could not be seeded: "
               f"{redact(str(exc))}", flush=True)
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
-    interval = float(os.environ.get("HA_CONTROL_MONITOR_INTERVAL", "30") or 0)
+    interval = settings_mod.number("HA_CONTROL_MONITOR_INTERVAL", 30.0)
     if interval > 0:
         try:
             notifier = monitor_mod.Webhook.from_env()
