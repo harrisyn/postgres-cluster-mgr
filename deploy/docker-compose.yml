@@ -1,134 +1,58 @@
-# ha-control - the PostgreSQL HA control plane, as deployed.
+# HA Control - a generic Docker Compose deployment.
 #
-# This is the compose Dokploy deploys. The image comes from GHCR, built
-# by the CI workflow on every push to main.
+# Quick start (see the README for the whole walk-through):
 #
-# Dokploy's own deploy command does not pass --force-recreate, so the
-# compose row's `command` column in the Dokploy database carries it.
-# That is what makes a new :latest digest actually replace the running
-# container - without it, `pull_policy: always` pulls the image and
-# Compose leaves the old container running.
+#   sudo mkdir -p /etc/ha-control
+#   sudoedit /etc/ha-control/cluster.yaml                        # your first server
+#   sudo install -m 600 /dev/null /etc/ha-control/pgpass          # passwords, if any
+#   cp .env.example .env                                         # fill in the secrets
+#   docker compose up -d
 #
-# The SSH key is mounted read-only. It only ever needs to:
-#   * stop/start PostgreSQL on a node (fencing, promoting)
-#   * write standby.signal / primary_conninfo / postgresql.auto.conf
-#   * run pg_basebackup for a new replica
+# Then open http://<this host>:8080/ and sign in.
 #
-# The .pgpass file holds the database passwords. It is never in git.
-# /etc/ha-control/pgpass on the host is only the seed; the live copy is
-# in the secrets volume, where the setup can add generated passwords.
+# The console speaks plain HTTP. Put it behind a TLS-terminating reverse
+# proxy (Caddy, nginx, Traefik) before you reach it over any network you
+# do not fully trust, and set HA_CONTROL_TRUST_PROXY=1 when you do.
+# deploy/examples/ has a Traefik example.
 
 services:
   ha-control:
-    image: ghcr.io/harrisyn/postgres-cluster-mgr:latest
+    # The image CI publishes from this repository. To build your own
+    # instead: `docker build -t ha-control .` in the repository root,
+    # then use `image: ha-control`.
+    image: ${HA_CONTROL_IMAGE:-ghcr.io/harrisyn/postgres-cluster-mgr:latest}
     container_name: ha-control
     restart: unless-stopped
-    pull_policy: always
-    networks:
-      - dokploy-network
+    env_file: .env
     environment:
+      # Fixed paths inside the container. They match the volumes below,
+      # so there is normally no reason to change them.
       HA_CONTROL_CONFIG: /etc/ha-control/cluster.yaml
-      # The live passfile is in the secrets volume, so the setup can
-      # save the passwords it generates. The read-only file mounted
-      # below is the seed: it is copied in (0600) the first time the
-      # app starts and the live file does not exist yet.
-      HA_CONTROL_PGPASSFILE: "${HA_CONTROL_PGPASSFILE:-/etc/ha-control/secrets/pgpass}"
-      HA_CONTROL_PGPASSFILE_SEED: "${HA_CONTROL_PGPASSFILE_SEED:-/etc/ha-control/pgpass}"
-      HA_CONTROL_BACKUP_DIR: /backups
-      HA_CONTROL_MAX_LAG_BYTES: "16777216"
-      HA_CONTROL_SSH_KEY: /root/.ssh/id_rsa
-      HA_CONTROL_API_PORT: "8080"
-      # The management console. The credential comes from the
-      # environment - never from cluster.yaml and never from the
-      # browser. With no credential set the console stays CLOSED:
-      # the management API answers 503 and only /healthz works, so
-      # the container healthcheck keeps passing either way.
-      HA_CONTROL_UI_USERNAME: "${HA_CONTROL_UI_USERNAME:-admin}"
-      HA_CONTROL_UI_PASSWORD: "${HA_CONTROL_UI_PASSWORD:-}"
-      HA_CONTROL_UI_PASSWORD_HASH: "${HA_CONTROL_UI_PASSWORD_HASH:-}"
-      HA_CONTROL_UI_PASSWORD_FILE: "${HA_CONTROL_UI_PASSWORD_FILE:-}"
-      HA_CONTROL_UI_SESSION_SECRET: "${HA_CONTROL_UI_SESSION_SECRET:-}"
-      HA_CONTROL_UI_SESSION_TTL: "${HA_CONTROL_UI_SESSION_TTL:-3600}"
-      HA_CONTROL_UI_MAX_ATTEMPTS: "${HA_CONTROL_UI_MAX_ATTEMPTS:-5}"
-      HA_CONTROL_UI_LOCKOUT_SECONDS: "${HA_CONTROL_UI_LOCKOUT_SECONDS:-900}"
-      # Read-only mode: the cluster can be looked at, but nothing can
-      # be changed - not the topology, not the shared key, not a
-      # bootstrap.
-      HA_CONTROL_UI_READ_ONLY: "${HA_CONTROL_UI_READ_ONLY:-}"
-      # Force the Secure flag on the session cookie on or off. Empty
-      # means "follow the proxy's X-Forwarded-Proto".
-      HA_CONTROL_UI_SECURE_COOKIE: "${HA_CONTROL_UI_SECURE_COOKIE:-}"
-      # Traefik is in front of the app, so the forwarding headers are
-      # the ones to believe.
-      HA_CONTROL_TRUST_PROXY: "1"
-      # The SSH credential store. It holds the shared key pair and any
-      # staged initial credential. It is a root-owned volume, outside
-      # the repository, and never committed.
+      HA_CONTROL_STORE: /var/lib/ha-control/cluster.db.enc
       HA_CONTROL_SSH_SECRET_DIR: /etc/ha-control/secrets
-      # Initial credentials are for one connection only. While this is
-      # on they are never written to disk: the operator supplies one
-      # to the bootstrap request, or mounts it as a secret file.
-      HA_CONTROL_SSH_INITIAL_EPHEMERAL: "${HA_CONTROL_SSH_INITIAL_EPHEMERAL:-1}"
-      # How long the per-server status is cached, in seconds.
-      HA_CONTROL_SERVER_TTL: "${HA_CONTROL_SERVER_TTL:-30}"
-      # The deadline for the whole per-server status. A node that does
-      # not answer in time is reported as timed out, and the rest of
-      # the cluster is still shown.
-      HA_CONTROL_SERVER_TIMEOUT: "${HA_CONTROL_SERVER_TIMEOUT:-45}"
-      # Where the host keys are recorded. It has to be somewhere the
-      # app can write: the compose mounts /root/.ssh read-only, so ssh
-      # cannot keep its own file there.
-      HA_CONTROL_KNOWN_HOSTS: "${HA_CONTROL_KNOWN_HOSTS:-/etc/ha-control/secrets/known_hosts}"
-      # An initial credential, from the environment, for a node's first
-      # connection. A per-node variable wins:
-      # HA_CONTROL_INITIAL_CREDENTIAL_PRIMARY_1. A mounted secret file
-      # in the secrets volume is the better place for it.
-      HA_CONTROL_INITIAL_CREDENTIAL: "${HA_CONTROL_INITIAL_CREDENTIAL:-}"
-      # How long the status snapshot and the fencing probe are cached.
-      HA_CONTROL_STATUS_TTL: "${HA_CONTROL_STATUS_TTL:-5}"
-      # TLS for the connections to PostgreSQL and the pooler. Unset
-      # keeps what the topology says (prefer when it says nothing);
-      # verify-full needs the CA certificate, e.g. the one
-      # 'ha-control tls init-ca' writes into the secrets volume.
-      HA_CONTROL_PG_SSLMODE: "${HA_CONTROL_PG_SSLMODE:-}"
-      HA_CONTROL_PG_SSLROOTCERT: "${HA_CONTROL_PG_SSLROOTCERT:-}"
-      HA_CONTROL_SSH_PROBE_TTL: "${HA_CONTROL_SSH_PROBE_TTL:-60}"
-      # The node store. The topology lives here, encrypted, and the
-      # console owns it: an address that changed is edited in the
-      # console, not in the read-only cluster.yaml.
-      #
-      # cluster.yaml stays the seed: the first time the app starts with
-      # a key set, the store is seeded from it and becomes the live
-      # topology. Without a key the seed file remains the source of
-      # truth, so setting this alone changes nothing.
-      HA_CONTROL_STORE: "${HA_CONTROL_STORE:-/var/lib/ha-control/cluster.db.enc}"
-      HA_CONTROL_STORE_KEY: "${HA_CONTROL_STORE_KEY:-}"
-      HA_CONTROL_STORE_KEY_FILE: "${HA_CONTROL_STORE_KEY_FILE:-}"
-      HA_CONTROL_MONITOR_INTERVAL: "${HA_CONTROL_MONITOR_INTERVAL:-30}"
-      HA_CONTROL_ALERT_WEBHOOK: "${HA_CONTROL_ALERT_WEBHOOK:-}"
-      HA_CONTROL_ALERT_WEBHOOK_SECRET: "${HA_CONTROL_ALERT_WEBHOOK_SECRET:-}"
-      HA_CONTROL_METRICS_TOKEN: "${HA_CONTROL_METRICS_TOKEN:-}"
+      HA_CONTROL_KNOWN_HOSTS: /etc/ha-control/secrets/known_hosts
+      HA_CONTROL_PGPASSFILE: /etc/ha-control/secrets/pgpass
+      HA_CONTROL_PGPASSFILE_SEED: /etc/ha-control/pgpass
+      HA_CONTROL_BACKUP_DIR: /backups
+      HA_CONTROL_API_PORT: "8080"
+    ports:
+      # Bound to localhost: reach it through your reverse proxy or an SSH
+      # tunnel. Change to "8080:8080" only on a trusted private network.
+      - "127.0.0.1:8080:8080"
     volumes:
-      # Absolute source paths. A relative source (`./cluster.yaml`) makes
-      # Docker create an empty DIRECTORY when the file is not in the
-      # compose's own directory - the app then reads a directory instead
-      # of a file and the status API returns 500.
+      # Seed files from the host, read-only. Use absolute paths: a
+      # relative source that does not exist makes Docker create an empty
+      # directory in its place, and the app then fails to read it.
       - /etc/ha-control/cluster.yaml:/etc/ha-control/cluster.yaml:ro
       - /etc/ha-control/pgpass:/etc/ha-control/pgpass:ro
-      - /root/.ssh:/root/.ssh:ro
-      - backups:/backups
+      # State. Back up ha-control-secrets and ha-control-state.
       - ha-control-secrets:/etc/ha-control/secrets
-      # The encrypted node store: the topology the console edits.
       - ha-control-state:/var/lib/ha-control
-    labels:
-      - traefik.enable=true
-      - traefik.docker.network=dokploy-network
-      - traefik.http.services.ha-control.loadbalancer.server.port=8080
-      - traefik.http.routers.ha-control.rule=Host(`ha-control.service.example.com`)
-      - traefik.http.routers.ha-control.entrypoints=websecure
-      - traefik.http.routers.ha-control.service=ha-control
-      - traefik.http.routers.ha-control.tls=true
-      - traefik.http.routers.ha-control.tls.certresolver=${CERT_RESOLVER:-letsencrypt}
+      - ha-control-backups:/backups
+      # Optional: an SSH key you already use for your servers, if you do
+      # not want to bootstrap them onto the app's own shared key. Point
+      # a node's ssh_key (or HA_CONTROL_SSH_KEY) at the file inside.
+      # - /root/.ssh/ha-control:/root/.ssh/ha-control:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=5)"]
       interval: 30s
@@ -136,17 +60,15 @@ services:
       retries: 3
       start_period: 20s
 
-networks:
-  dokploy-network:
-    external: true
-
 volumes:
-  backups:
-    name: ha-control-backups
-  # The credential store: the shared key pair and the onboarding
-  # markers. It is a root-owned volume, outside the repository.
+  # The shared SSH key, known_hosts, the live pgpass, the cluster CA,
+  # PgDog's logins and the Tailscale key. The most important volume.
   ha-control-secrets:
     name: ha-control-secrets
-  # The encrypted node store: the topology the console edits.
+  # The encrypted topology (cluster.db.enc).
   ha-control-state:
     name: ha-control-state
+  # Pre-switch dumps of a primary that runs in a container. A host
+  # install is dumped on its own server instead.
+  ha-control-backups:
+    name: ha-control-backups

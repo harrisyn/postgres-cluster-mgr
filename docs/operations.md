@@ -1,0 +1,661 @@
+# Operations guide
+
+Each operation in depth. The [README](../README.md) gives the short path,
+and this guide explains what each step does and why.
+
+- [The console](#the-console)
+- [Setup in detail](#setup-in-detail)
+- [Installing PostgreSQL on a node](#installing-postgresql-on-a-node)
+- [Adopting and upgrading](#adopting-and-upgrading)
+- [Replication: adding, switching, rejoining, in sync](#replication-adding-switching-rejoining-in-sync)
+- [Emergency and automatic failover](#emergency-and-automatic-failover)
+- [Read copies](#read-copies)
+- [Tailscale network](#tailscale-network)
+- [Credentials](#credentials)
+- [PgDog](#pgdog)
+- [Monitoring and alerts](#monitoring-and-alerts)
+- [Per-server status](#per-server-status)
+- [Trying it against a simulated cluster](#trying-it-against-a-simulated-cluster)
+
+## The console
+
+The console is served on the same port as the API, at `/ui/`. Its fonts
+are bundled, so it makes no third-party requests. The address keeps your
+place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
+
+| Page | What is on it |
+| --- | --- |
+| Overview | headline numbers, Attention (ranked problems and security findings), a compact architecture tree |
+| Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with traffic animated. Click any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
+| Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
+| Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |
+| Read copies | copies of chosen databases: state, lag, row counts, resync, remove |
+| Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
+| Network | the optional Tailscale network |
+| Setup | readiness checks and the guided build (also `ha-control init`) |
+| Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key |
+| Activity | who signed in and what was attempted, with the outcome (in memory) |
+
+**Attention** puts the conditions the control plane can't work around on
+the front page rather than in a log. The two that matter most:
+
+- *Can't fence the primary over SSH*: a planned switch is **refused**,
+  because a primary you can't stop may still be taking writes.
+- *`wal_log_hints` is off*: rejoining the old primary after a switch needs
+  a full copy rather than a rewind.
+
+Every change follows the same shape: a plan that lists every step (the
+destructive ones marked), then a typed confirmation (usually a node name),
+then a background job with a live log.
+
+`HA_CONTROL_UI_READ_ONLY=1` keeps everything visible and refuses every
+change: no switch, no replica, no topology edit, no key replacement, no
+bootstrap.
+
+## Setup in detail
+
+The fastest path from a few hosts to a hardened, replicated cluster is
+the **Setup** page (or `ha-control init` in a terminal, which asks the
+same questions). Define at least the primary in the topology and give the
+control plane SSH access first (README steps 2 and 7). Then:
+
+1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE` *and*
+   `HA_CONTROL_STORE_KEY`: the store is ignored without a key), the
+   pgpass file is writable, every node has an SSH key, and whether a
+   CA exists yet (the setup creates one if not).
+2. **Is there already a database on the primary?**
+   - *No* - choose the version to install (the newest supported one is
+     recommended; the list comes from postgresql.org's release data).
+   - *Yes* - the console connects to it and shows its version, how many
+     minor and major releases it is behind, its end-of-life date, its
+     databases, size and extensions. Then either **keep** it (new nodes
+     are installed with the same major) or **upgrade side by side**:
+     the new version is installed next to it, `pg_upgradecluster`
+     copies everything onto the original port, and the old cluster is
+     kept, stopped, on a spare port for rollback (see below).
+3. **Which nodes become replicas** - each is installed with the same
+   version and cloned from the primary.
+4. **Who may connect** - the control plane's address and, optionally,
+   the application networks. `pg_hba.conf` accepts only `hostssl` +
+   `scram-sha-256` from these and between the nodes.
+5. **A pooler (optional)** - the PgDog host, a pinned image, and an
+   application login and database. The database is created (and owned
+   by that login) if it does not exist.
+
+Then **Review the plan**: every operation and the steps inside it,
+with the warnings, before anything runs. Typing the primary's name
+runs it as a background job with a live log. The operations, in order:
+
+| Operation | What happens |
+|---|---|
+| CA | create the cluster CA, if there is none |
+| pin / upgrade | record the version every node is installed with, or upgrade the existing primary first |
+| primary | provision (new) or harden (existing) it: TLS, scram, pg_hba, the three least-privilege roles |
+| least privilege | the control plane switches to `ha_monitor` / `ha_admin` and `sslmode=verify-full` against the CA |
+| replicas | clone each one over verify-full TLS and wait for it to stream |
+| application login | create the database if needed and the login, password kept in the credential store |
+| PgDog | deploy it with TLS required from clients and verify-full to the nodes |
+
+Every answer is checked again on the server, and the whole plan is
+built before anything runs, so a refusal (an unsupported or end-of-life
+version, a container primary, a replica that is not in the topology)
+shows on the review screen rather than half way through. A run stops at
+the first failure and names what completed; every step checks before
+it changes, so it is safe to run again after fixing the cause. Run it
+again later to add replicas or the pooler.
+
+`ha-control init --answers answers.json` takes the same fields as the
+console (`mode`, `version`, `action`, `upgrade_to`, `upgrade_method`,
+`replicas`, `control_cidrs`, `app_cidrs`, `pooler`) for scripted
+setups; without `--yes` it prints the plan and stops.
+
+## Installing PostgreSQL on a node
+
+```bash
+ha-control tls init-ca                     # once, if there is no CA yet
+ha-control provision --node db-1 --version 17 --control-cidr 10.0.0.10/32 \
+                     --app-cidr 10.0.1.0/24          # the plan
+ha-control provision ... --yes                       # do it
+```
+
+The node has to be in the topology and reachable over SSH as root.
+Debian and Ubuntu are supported; PostgreSQL 15 to 19 (14 is past end of life).
+
+| Step | What happens |
+|---|---|
+| preflight | the OS, the architecture, what is installed already |
+| repository | the PGDG apt repository; its signing key is fetched over HTTPS and refused unless its fingerprint is the pinned `B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8` |
+| packages | `postgresql-<version>`; a primary's cluster is created with data checksums, a replica's is cloned (below) |
+| tls | the node's certificate from the cluster CA, sent over SSH stdin into `/etc/postgresql-tls` (key 0600, owned by postgres) |
+| configuration | a `conf.d` drop-in (TLS 1.2+, `scram-sha-256`, `wal_log_hints`, replication, connection logging, `listen_addresses` limited to the node) and a `hostssl`-only `pg_hba.conf`; the old one is kept as a timestamped backup |
+| restart | the cluster's unit, enabled |
+| roles | `ha_monitor`, `ha_admin`, `replicator` with least privilege; passwords generated here, sent only as SCRAM verifiers, saved to the pgpass file (0600) |
+| verify | a connection with the cluster's TLS policy, checking TLS, `wal_log_hints`, `password_encryption` and the version |
+
+A **replica** (`--role replica`, the default for a non-primary node)
+gets the same packages, certificate, configuration and `pg_hba.conf`,
+but its data comes from the primary:
+
+| Step | What happens |
+|---|---|
+| primary access | the same `pg_hba.conf` is installed on the primary (backed up) and reloaded, so it accepts replication from the new node |
+| slot | a physical replication slot for the node on the primary |
+| clone | `pg_createcluster`, then `pg_basebackup -R` over verify-full TLS as `replicator`; the password is in a 0600 passfile on the replica, never in `primary_conninfo` or on a command line. An existing cluster that is not a replica is refused, never overwritten; a failed clone drops its slot |
+| configuration, restart | as on the primary |
+| verify | the node is `streaming` in the primary's `pg_stat_replication`, in recovery, and reachable over TLS |
+
+It stops at the first failed step and says which steps completed;
+every step checks before it changes, so it is safe to run again.
+Running it again also rotates the three role passwords. The pgpass
+file (`HA_CONTROL_PGPASSFILE`) has to be writable, which is why the
+compose keeps the live copy in the secrets volume and mounts the host
+file only as a read-only seed.
+
+## Adopting and upgrading
+
+```bash
+ha-control adopt --node db-1                    # version, how far behind, databases, extensions
+ha-control adopt --node db-1 --maintain --yes   # keep it: new nodes get the same major
+ha-control upgrade --node db-1 --to 19          # or upgrade: the plan
+ha-control upgrade --node db-1 --to 19 --yes
+ha-control upgrade-rollback --node db-1 --from 16 --yes
+ha-control upgrade-finalize --node db-1 --from 16 --confirm db-1
+```
+
+`adopt` compares the running version with PostgreSQL's release data
+(fetched from postgresql.org, with a built-in snapshot when the control
+plane cannot reach it): minor releases behind, major versions behind,
+and whether it is still supported. *Maintaining* pins the cluster to
+that major, and provisioning then refuses any other major for a new
+node - streaming replicas have to match their primary.
+
+`upgrade` is side by side, with `pg_upgradecluster` from the PGDG
+packages:
+
+1. install the new major next to the old one (the old one keeps running);
+2. record the databases, roles and extensions;
+3. `pg_upgradecluster -m upgrade`: a new cluster on a spare port,
+   `pg_upgrade` in **copy** mode (it checks compatibility before it
+   changes anything, and never modifies the old data directory), then
+   the new cluster takes the original port and the old one is kept,
+   stopped and set to manual start, on the spare port;
+4. make sure the hardened configuration and `pg_hba.conf` came across;
+5. verify the new version answers on the original port, over TLS, with
+   every database, role and extension that was there before;
+6. `vacuumdb --analyze-in-stages`.
+
+| Option | |
+|---|---|
+| `--method upgrade` | copy mode (default): writes stop while it copies |
+| `--method clone` | reflinks on XFS/Btrfs: as safe as copy, nearly instant |
+| `--method dump` | pg_dumpall/restore: slowest, most tolerant; pause the pooler, writes during the dump are lost |
+| link mode | **refused** - the old cluster is unusable once the new one starts, so there would be no rollback |
+| `--detach-replicas` | required when the node has replicas: they cannot follow a newer primary and are rebuilt afterwards |
+
+**Rollback** stops the new cluster, swaps the ports back, starts the
+old one and restores its autostart. Writes made on the new version are
+not carried back. **Finalize** drops the old cluster - it refuses while
+the new one is not online, and asks for the node name to be typed.
+
+## Replication: adding, switching, rejoining, in sync
+
+```bash
+ha-control add-replica --name db-3 --host 10.1.0.7              # the plan
+ha-control add-replica --name db-3 --host 10.1.0.7 --yes
+ha-control add-replica --name copy --host 10.1.0.5 --port 5433 --yes   # on the primary's server
+ha-control switch --to db-3
+ha-control rejoin db-1 --yes                    # pg_rewind, the default
+ha-control rejoin db-1 --method reclone --yes   # set the data aside, clone afresh
+ha-control sync-check                           # exits 1 unless every replica is in sync
+```
+
+**Physical replicas copy the whole server and are the failover
+targets.** A replica copy of only some databases is a different kind
+(logical replication), which can be read but not promoted.
+
+**Adding a replica** installs the cluster's PostgreSQL major from
+PGDG, gives the node a certificate from the cluster CA, and clones the
+primary with `pg_basebackup` over verify-full TLS as the `replicator`
+role. The password sits in a 0600 passfile on the replica, never in
+`primary_conninfo`. Each replica has its own slot. The node is saved to
+the topology before the clone, so a clone that stops half way can be
+run again, and the clone never overwrites data it did not create. If
+PgDog is configured, its config is re-applied so it starts sending the
+new replica reads.
+
+**A replica on the same server** runs as its own Debian cluster
+(`/etc/postgresql/<major>/<name>`, default `r_<node>`), with its own
+port, data directory, systemd unit and certificate directory
+(`/etc/postgresql-tls/<name>/`). It protects against a broken cluster,
+not a lost server, so it is not offered as a failover target unless you
+say so, and the plan says why.
+
+**A switch** now:
+
+1. dumps every database **on the primary itself** as the local
+   `postgres` user, into `/var/backups/ha-control/<time>-<node>/`
+   (0700). The control plane's least-privilege roles cannot read
+   application tables, and the data never crosses the network;
+2. sets the old primary read-only and **fences** it: only the cluster
+   on that node's port is stopped (a same-server replica keeps
+   running), and it is set to manual start, so a reboot cannot bring
+   it back as a second primary;
+3. waits for the target to replay everything, then promotes it;
+4. gives every other replica a slot on the new primary and repoints it
+   as the `replicator` over verify-full TLS, then reloads (no restart);
+5. saves the new primary to the topology.
+
+**Rejoining** turns the old primary back into a replica of the new one:
+
+- `rewind` (default) runs `pg_rewind` against the new primary, as the
+  replicator over verify-full TLS, then marks the node a standby on its
+  own slot and turns the read-only flag off. It needs `wal_log_hints` or
+  data checksums, which provisioned clusters have.
+- `reclone` moves the old data directory aside (renamed with a
+  timestamp, **kept, not deleted**) and clones afresh.
+
+pg_rewind reads data files through four functions
+(`pg_ls_dir`, `pg_stat_file`, `pg_read_binary_file` ×2). They are
+granted to the replicator, together with a `hostssl postgres
+replicator` pg_hba row for the nodes' addresses only. That adds no
+access to data: the REPLICATION attribute already lets the role copy
+every data file with a base backup. A cluster set up before this gets
+the grants and the row in the rejoin's first step.
+
+**In sync** is proven from WAL, which for physical replication is
+exact. A replica is in sync when it has:
+
+- the primary's system identifier (it is a copy of this cluster);
+- the primary's timeline;
+- `streaming` in `pg_stat_replication`;
+- every database the primary has;
+- replayed up to the primary's WAL position at the moment the check
+  began (it gets a few seconds to get there).
+
+The console runs the check on the Replication page, and the
+Replication badge counts the replicas that fail it.
+
+Verified against real PostgreSQL 16 clusters: a same-server replica,
+a switch to it, a pg_rewind rejoin of the old primary, a third replica,
+a switch back (repointing the third), and a fresh-clone rejoin. All
+three clusters ended with identical data.
+
+### Registering servers that already run PostgreSQL
+
+Not every node has to be built by HA Control. **Add a node** (on the
+Architecture or Servers page) first reads the server over SSH, read-only:
+its network interfaces and default route, whether Tailscale is up,
+`pg_lsclusters`, PostgreSQL containers with their published ports, and
+listening ports. It then suggests:
+
+- **runtime**: `host` (bare metal or VM), `container` (plain Docker, by
+  container name) or `swarm` (a Docker Swarm service, by service name);
+- **network**: whether the other servers should reach this one over the
+  LAN, the tailnet or its public address, and why;
+- the name, port and addresses.
+
+How each runtime is fenced (stopped so it can't come back as a second
+primary):
+
+| Runtime | Fence |
+| --- | --- |
+| `host` | only the cluster on the node's port is stopped and set to manual start in `start.conf`, so a reboot can't bring it back. A same-server replica keeps running. |
+| `container` | its restart policy is set to `no`, then it is stopped and checked |
+| `swarm` | `docker service update --replicas 0 <service>` on the node's host (a Swarm manager) |
+
+Containers and Swarm services are monitored, switched, fenced and failed
+over like any other node, but new replicas are only built on hosts.
+
+## Emergency and automatic failover
+
+The planned switch needs the old primary to cooperate: it is made
+read-only, stopped, and only then is the replica promoted. A real switch
+on PostgreSQL 16 paused writes for about 0.6 seconds and lost nothing.
+The Replication page shows each step live, with its timing and the
+measured write pause, and offers to rejoin the old primary straight
+from the result.
+
+When the primary's server is gone, that cooperation is impossible. The
+Replication page then shows an emergency failover (also `ha-control
+failover`). It works from other evidence:
+
+- The primary must not answer SQL. If it does, the planned switch is
+  the way.
+- No replica may still be streaming from it. A streaming WAL receiver
+  means it is alive, whatever the control plane can see.
+- If its server answers SSH, PostgreSQL there is stopped and set to
+  manual start. If not, you type `<name> is down`, your statement that
+  it is powered off or cut off, and it is recorded in the activity log.
+- The replica that received the most WAL is promoted, after it replays
+  everything it has. Only writes that never reached any replica are
+  lost, and the result shows the position it got to.
+
+Either way, the old primary is then **fenced** in the topology:
+
+- PgDog's configuration leaves it out.
+- The monitor checks every round, and if a fenced node starts up
+  writable, it stops it again. On a real test this took under two
+  seconds.
+- Rejoining it as a replica clears the mark, and PgDog sends it reads
+  again.
+
+### Automatic failover (opt-in, with witnesses)
+
+Off by default. On the Replication page, the Automatic failover panel
+turns it on (you type `automatic` to confirm), sets the grace period
+(30 seconds by default, never under 15) and one choice: what to do when
+the old primary's server can't be reached to stop it.
+
+When it is on, it promotes a replica by itself only when every one of
+these holds:
+
+1. The primary failed every monitor check for the whole grace period.
+2. The **witnesses agree**: each replica's own server is asked over SSH
+   whether it can reach the primary's port (`pg_isready`), and a
+   majority of those that answer must say no. The control plane alone
+   never decides, so a broken link between the control plane and the
+   primary does nothing while the replicas still see it.
+3. The emergency failover's own checks pass (no replica still
+   streaming, the most advanced replica is chosen).
+4. The old primary was stopped over SSH, unless you ticked "fail over
+   even if the old server can't be reached". Without the tick, a server
+   that is completely gone still waits for your one click.
+5. No automatic attempt in the last 10 minutes, successful or not. A
+   cluster that keeps failing needs a person, not a loop.
+
+Every decision, including "not now, because...", goes to the activity
+log once, and a failover goes to the alert webhook with the witness
+votes. On a real test (PostgreSQL 16, primary killed with
+`stop -m immediate`, grace 15s) the replica was primary 27 seconds after
+the crash, the promotion itself took 0.45s, and the old primary was left
+stopped and set to manual start.
+
+## Read copies
+
+```bash
+ha-control copy add --name reports --host 10.1.0.9 --database appdb            # the plan
+ha-control copy add --name reports --host 10.1.0.9 --database appdb --restart-ok --yes
+ha-control copy list            # per database: streaming / copying / stopped, and lag
+ha-control copy counts reports  # exact row counts, table by table, on both sides
+ha-control copy resync reports --yes   # after a switch or a schema change
+ha-control copy remove reports --yes   # stop feeding it; its data stays on its server
+```
+
+A read copy is the second kind of replica. It is its own PostgreSQL
+cluster, on any server (or a second cluster on one you already use).
+It holds only the databases you choose and is kept current by logical
+replication. It can be read and **is never promoted**. It lives in its
+own list in the topology, not among the nodes, so the switch, the
+monitor's physical rules and PgDog's automatic primary detection never
+mistake a writable copy for a primary.
+
+How it is built (the Read copies page shows each step before it runs):
+
+1. **The copy** is installed and hardened like a primary: PGDG
+   packages, a CA certificate, TLS 1.2+, scram-sha-256, a hostssl-only
+   pg_hba, and its own ha_monitor and ha_admin.
+2. **Logical decoding**: `wal_level = logical` in a drop-in on every
+   node. If it was off, each node is restarted once, replicas first and
+   the primary last (a few seconds without writes). The plan refuses
+   until you accept that.
+3. **One role, `ha_logical`**: LOGIN REPLICATION plus
+   `pg_read_all_data`, and nothing else. Its password is generated and
+   sent only as a SCRAM verifier. pg_hba lets it reach only the copied
+   databases, only from the copies' addresses, only over TLS.
+4. **The schema** is dumped on the primary as the local postgres user
+   and restored into a fresh database on the copy. A database that
+   ha-control did not create is never dropped.
+5. **A publication** of every table on the primary, and **a
+   subscription** on the copy over verify-full TLS. The password is in
+   a 0600 passfile, so it is in neither the catalog nor a command. Each
+   database has its own slot.
+6. It waits until every table is copied and streaming.
+
+Logical replication carries row changes, not DDL or sequence values.
+After a schema change on the primary, resync the copy. After a switch,
+the copy's slots are left on the old primary, so the console flags it
+("fed by db-1, which is no longer the primary") and **Resync** points
+it at the new one. A resync empties the copied tables and fills them
+again.
+
+Verified against real PostgreSQL 16: a copy of one database out of two,
+live inserts arriving, matching row counts per table, a resync, and a
+remove that left no slot behind.
+
+## Tailscale network
+
+Use this when the servers have no private network to reach each other
+on (different providers, different regions). The Network page, or
+`ha-control mesh`, joins every server to your tailnet and moves the
+server-to-server traffic onto it: streaming replication, pg_rewind,
+read copies and PgDog. The control plane keeps reaching the servers on
+their own addresses, over SSH and TLS as before, so it does not have to
+join the tailnet.
+
+1. In the Tailscale admin console, make a **reusable, pre-approved auth
+   key** for a tag that only these servers carry (`tag:ha-control` by
+   default). Your tailnet policy should let that tag reach itself on the
+   PostgreSQL ports.
+2. Store it on the Network page (or `ha-control mesh key`, which reads it
+   from stdin). It is written 0600 on the app host, and only its
+   fingerprint is shown from then on.
+3. Preview, tick "restart is OK", type `mesh`, and build it.
+
+What runs, per server:
+
+- **install:** Tailscale is installed from its apt repository after the
+  signing key is checked against a pinned fingerprint. Override it with
+  `HA_CONTROL_TAILSCALE_FINGERPRINT` if Tailscale rotates its key.
+  There is no `curl | sh`.
+- **join:** `tailscale up` with the key read from a file in a 0700
+  directory under /run. The key arrives on stdin, so it never appears on
+  a command line, and it is deleted on exit. The server joins with
+  Tailscale SSH, DNS and routes off, and gets its 100.x address
+  recorded.
+- **move:** the certificate is reissued to name the mesh address, so
+  verify-full keeps working. PostgreSQL listens on the mesh address as
+  well, and pg_hba admits each server's mesh /32 as well as its own
+  address, still hostssl with scram-sha-256. This takes one restart per
+  server: replicas go first and the primary last.
+- **then:** the passfiles learn the mesh addresses, replicas are
+  repointed with a reload, read copies' subscriptions are re-pointed,
+  and PgDog's config is re-rendered if its server is on the mesh.
+- **verify:** every replica must be streaming from its mesh address.
+
+Running it again is safe. A server that is already on the tailnet is
+left alone, and servers that have already moved are not restarted. A
+replica added later clones over the primary's own address; Re-apply
+puts it on the mesh.
+
+## Credentials
+
+The Credentials page (and `ha-control credentials`) lists every login
+ha-control holds, and never shows a password: each one appears as a
+12-digit fingerprint (the start of its SHA-256), when it was last set,
+and where it is used.
+
+**Control-plane roles** (`ha_monitor`, `ha_admin`, `replicator`, and
+`ha_logical` once there are read copies) can be rotated. A rotation:
+
+1. generates a new 256-bit random password and sets it on the primary
+   as a SCRAM verifier (PostgreSQL never receives the password itself;
+   replication carries the verifier to every replica),
+2. saves it to the control plane's pgpass file for every node,
+3. for `replicator` and `ha_logical`, rewrites the 0600 passfile the
+   servers themselves read (sent base64 on stdin, never on a command
+   line), and
+4. proves it works: a fresh login for the control-plane roles, every
+   replica back to streaming for `replicator`.
+
+Open connections keep working, and replicas reconnect on their own.
+The role's name has to be typed to confirm.
+
+**App logins** are the logins your applications use through PgDog. A
+new login gets CONNECT on one database and nothing else. Its password
+is shown once, in the response to the request that made it (TLS,
+`Cache-Control: no-store`), and never again: not in the job log, the
+activity log or any later page. It is cleared if you leave the page.
+Giving a login a new password, or removing it, needs its name typed.
+Removing revokes the database grants ha-control made and drops the
+role; if it still owns tables, the drop is refused rather than taking
+the data with it.
+
+The SSH key panel below manages the one shared key pair every server
+is reached with (see The credential bootstrap).
+
+## PgDog
+
+```bash
+ha-control pgdog user add --name app --database appdb --yes     # an application login
+ha-control pgdog deploy --image ghcr.io/pgdogdev/pgdog:v0.1.65  # the plan
+ha-control pgdog deploy --image ghcr.io/pgdogdev/pgdog:v0.1.65 --yes
+ha-control pgdog apply --yes        # after a topology change: re-render and RELOAD
+```
+
+The config is generated from the topology: one `[[databases]]` entry
+per database per node, all `role = "auto"`, so PgDog follows the
+primary through a switch by itself. TLS is required both ways -
+`tls_client_required = true` for applications, and
+`tls_verify = "verify_full"` against the cluster CA for the servers.
+PgDog listens on the pooler's own address, never `0.0.0.0`.
+
+Besides the CLI, PgDog can be installed from Setup or from the
+Architecture page, which can also **connect an existing PgDog** (its admin
+password goes only into the 0600 pgpass file) or disconnect it. The
+pooler host needs Docker and systemd. If it isn't one of the database
+servers, the control plane reaches it as root with `HA_CONTROL_SSH_KEY`.
+
+| Property | How it is handled |
+|---|---|
+| Image | pinned to a release tag or a digest; `main` and `latest` are refused |
+| Service | `pgdog.service`: Docker with `--read-only`, `--cap-drop ALL`, `no-new-privileges`, as an unprivileged `pgdog` user |
+| Application logins | created on the primary with only `CONNECT` on their database; PostgreSQL stores a SCRAM verifier, PgDog gets the password in `users.toml` (0600) |
+| Passwords | generated, never on a command line, kept in the credential store (`pgdog/`, 0600); `--show-password` prints one only to a terminal |
+| Admin database | password generated and written to the pgpass file, so the console can read PgDog's view |
+
+## Monitoring and alerts
+
+The app samples the cluster in the background every
+`HA_CONTROL_MONITOR_INTERVAL` seconds (30 by default; `0` turns it
+off) and keeps 24 hours of history in memory. Each sample records:
+
+* every node: whether it answers, and whether it is a writable primary;
+* every replica's state and lag in bytes and seconds, read from the primary;
+* every physical slot and the WAL it holds back;
+* each node's disk usage (over SSH, every tenth sample);
+* certificate and CA expiry.
+
+The console's **Alerts** panel shows what is firing, each replica's lag
+against the limit over the last hour or 24 hours, and the recent alert
+changes.
+
+| Alert | When | Severity |
+|---|---|---|
+| `primary-down` | no node accepts writes | critical |
+| `split-brain` | more than one node accepts writes | critical |
+| `node-down:<n>` | a node does not answer | critical for the configured primary, warning otherwise |
+| `not-streaming:<n>` | a replica answers but is not streaming from the primary | critical |
+| `lag:<n>` | replay lag over `HA_CONTROL_ALERT_LAG_BYTES` (default: the cluster's `max_lag_bytes`) or `HA_CONTROL_ALERT_LAG_SECONDS` (60) | warning |
+| `slot-wal:<s>` | an inactive slot holds more than `HA_CONTROL_ALERT_SLOT_BYTES` (8 GiB), or over 80% of `max_slot_wal_keep_size` | warning / critical |
+| `slot-lost:<s>` | a slot's WAL was removed (`wal_status = lost`) | critical |
+| `disk:<n>` | over `HA_CONTROL_ALERT_DISK_WARN` (85%) / `_CRIT` (95%) | warning / critical |
+| `connections:<n>` | over 90% of `max_connections` | warning |
+| `cert:<n>` | a node certificate or the CA expires within 21 / 7 days | warning / critical |
+| `eol` | the major version is within 180 days of, or past, end of life | warning / critical |
+
+An alert fires only after its condition holds for `HA_CONTROL_ALERT_FOR`
+samples in a row (2), so one slow query does not page anyone. It
+resolves on the first clean sample. Firing and resolving go to the
+activity log and, when `HA_CONTROL_ALERT_WEBHOOK` is set, to a webhook.
+
+**The webhook** must be `https://` (plain `http` is accepted only for
+localhost), and its URL may not carry credentials. Each POST is JSON
+(`event`, `at`, `cluster`, `alert`) and is signed:
+
+```
+X-HA-Control-Timestamp: 1796766766
+X-HA-Control-Signature: sha256=HMAC_SHA256(secret, "<timestamp>.<body>")
+```
+
+The receiver should recompute the signature with
+`HA_CONTROL_ALERT_WEBHOOK_SECRET` (or `..._SECRET_FILE`) and reject old
+timestamps. Delivery is retried three times. The panel's **Send a test
+notification** button checks the wiring.
+
+**Prometheus**: `GET /metrics` serves the latest sample:
+`ha_control_node_up`, `_node_writable`, `_replication_streaming`,
+`_replication_lag_bytes`, `_replication_lag_seconds`,
+`_slot_retained_bytes`, `_disk_used_percent`,
+`_certificate_days_left`, `_alerts_firing{severity}`, and the sample's
+timestamp and duration. It needs its own read-only credential, because
+a scraper cannot do the console's cookie and CSRF exchange: set
+`HA_CONTROL_METRICS_TOKEN` and scrape with
+`Authorization: Bearer <token>`. Without a token the endpoint does not
+exist. The console session does not open it.
+
+## Per-server status
+
+The **Servers** view shows, for each node: disk usage, memory usage,
+whether PostgreSQL is running, whether it is in recovery or read-only,
+its version, the replication lag where it applies, and the last few
+lines of the PostgreSQL log.
+
+It is collected over the same SSH transport the rest of the app uses,
+and it is read-only — nothing in the collector can change the cluster.
+It is cached for `HA_CONTROL_SERVER_TTL` seconds (30 by default) and
+it has its own endpoint (`/api/servers`), so the main status stays
+cheap.
+
+The whole collection has a deadline, `HA_CONTROL_SERVER_TIMEOUT`
+(45 seconds by default). **The database is inside it too**: the
+cluster snapshot that goes with the per-server status is a query, and a
+query that hangs is given the time that is left rather than its own
+timeout. A node that does not answer in time is reported as timed out,
+and the rest of the cluster is still shown — one slow node, or one slow
+database, cannot hold the whole answer up.
+
+A node that cannot be reached says so. It does not show zeroes.
+
+**Where the log comes from**, in this order:
+
+1. a node that runs PostgreSQL in a container (`service:` in
+   `cluster.yaml`) → `docker logs --tail N <container>`;
+2. otherwise the file PostgreSQL itself reports, `pg_current_logfile()`,
+   read with `tail -n N`;
+3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
+
+At most 60 lines are *shown*, each one is truncated to 400 characters,
+and anything that looks like a credential — `password=`, a URL with a
+password in it, an MD5 or SHA-256 digest, a private key block — is
+redacted before the line leaves the process.
+
+More is *read* than is shown (1000 lines), and the redaction runs on
+that whole text before the window is cut. A private key that starts
+above the 60 lines the console displays is still a private key, and
+the block can only be recognised — and removed as a whole — if the text
+above the window was read too. The markers are matched without regard
+to their case.
+
+One consequence is worth knowing: a block whose `END` marker is
+missing — a truncated log — has no end that can be found, so
+**everything from the `BEGIN` marker onwards is dropped**, including
+the log lines that came after it. That is a lot of log to lose over
+one truncated key, and it is the safe way round: a key that is not
+shown is better than a key that is.
+
+
+
+## Trying it against a simulated cluster
+
+To work on the console without touching a real cluster:
+
+```bash
+HA_CONTROL_CONFIG=tools/mock-cluster.yaml \
+HA_CONTROL_UI_PASSWORD=demo-password-for-the-mock \
+python tools/mock_cluster.py
+```
+
+`MOCK_SSH_OK=1` makes the mock pretend the primary can be reached over SSH,
+which exercises the preview and the typed confirmation. `MOCK_BOOTSTRAP=1`
+makes it accept only an initial credential on the primary, and then only the
+shared key once that has been installed, which exercises the SSH bootstrap.
