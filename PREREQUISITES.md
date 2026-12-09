@@ -1,135 +1,128 @@
-# Prerequisites for the HA control plane
+# Prerequisites
 
-The app is built and tested. Two things must be in place before a
-switch can be performed, and one is outstanding.
+What has to be true before HA Control can manage your servers, and how to
+check each item. The [README](README.md) walks through the setup itself.
 
-## 0. The console's credential
+## The control-plane host
 
-The management console is closed until a credential is configured in
-the container's environment:
+- Linux with Docker Engine and the Compose v2 plugin (`docker compose version`).
+- About 256 MB of RAM and a little disk for the three volumes.
+- Network reach to **every** database server on SSH (22) and on each
+  PostgreSQL port, and to the PgDog host on SSH.
+- Optional: outbound HTTPS to `www.postgresql.org`, for current release and
+  end-of-life data. Without it a built-in snapshot is used.
+- A TLS reverse proxy (Caddy, nginx, Traefik) if the console is reached over
+  any network you don't fully trust.
 
-```
-HA_CONTROL_UI_USERNAME=admin
-HA_CONTROL_UI_PASSWORD=...        # or HA_CONTROL_UI_PASSWORD_HASH / _FILE
-HA_CONTROL_UI_SESSION_SECRET=...  # so a restart does not sign everybody out
-```
+It doesn't have to be a database server, and it shouldn't be the primary.
+If it were, losing that server would take out both the database and the
+tool you'd use to fail over.
 
-Without one, the management API answers `503` and refuses everything;
-`/healthz` keeps working, so the container healthcheck still passes.
-See `deploy/.env.example` for the full list.
+Check from the control-plane host:
 
-## 1. The `ha_admin` role (done on the primary)
-
-Applied to the primary. The standby needs the same role, but a standby
-is read-only and cannot create roles - so the role must be applied to
-the standby **while it is a primary**, i.e. right after it is promoted
-and before it is ever demoted again.
-
-The SQL is in `sql/create-admin-role.sql`.
-
-Two things about this PostgreSQL 17.7 build that the SQL accounts for:
-
-- **There is no `pg_promote` predefined role.** `pg_promote()` is
-  executable only by the bootstrap superuser by default, so the role
-  needs `GRANT EXECUTE ON FUNCTION pg_promote(boolean, integer)`.
-- **There is no `pg_write_all_settings` predefined role.** It was
-  proposed for PostgreSQL 17 but never implemented, so `ALTER SYSTEM`
-  is a **superuser-only** operation and no role grants it. The app
-  therefore writes `postgresql.auto.conf` over SSH and then calls
-  `pg_reload_conf()`.
-
-Verified on the primary:
-
-```
-ha_admin super=false createdb=true repl=true
-  alter_system=true signal=true promote=true
+```bash
+nc -zv 10.0.0.11 22
+nc -zv 10.0.0.11 5432
 ```
 
-The role is not a superuser.
+## Database servers
 
-## 2. The secrets file
+### Servers HA Control installs PostgreSQL on
 
-`/etc/ha-control/pgpass`, in libpq's `.pgpass` format, mode 0600:
+These are new clusters, new replicas and read copies.
 
+| Requirement | Why | Check |
+| --- | --- | --- |
+| A current Debian or Ubuntu release | it uses the PGDG apt packages and the Debian cluster layout (`pg_createcluster`, `pg_upgradecluster`) | `. /etc/os-release; echo $ID $VERSION_CODENAME` |
+| SSH as root, or as a login with sudo, by password or key, for the first connection | it installs the shared key (recommended: for a dedicated `ha-control` account with passwordless sudo), then uses only that | `ssh you@10.0.0.11 sudo -v` |
+| systemd | units are enabled, stopped and started | `systemctl --version` |
+| Outbound HTTPS to `apt.postgresql.org` and `www.postgresql.org` | packages, and the signing key (checked against a pinned fingerprint) | `curl -sI https://apt.postgresql.org` |
+| Free port(s) for PostgreSQL | 5432, or what you choose; a same-server replica needs another one | `ss -ltn` |
+| Disk for a full copy of the primary | replicas are full physical copies | `df -h /var/lib/postgresql` |
+
+Supported PostgreSQL majors to install: **15, 16, 17, 18 and 19**.
+
+### An existing database you adopt
+
+| Requirement | Why |
+| --- | --- |
+| A login the control plane can use from its host, with its password in the pgpass seed | to detect the version and harden it. A superuser is simplest. After Setup the control plane uses its own `ha_monitor` / `ha_admin` roles. |
+| `pg_hba.conf` lets that login in from the control-plane host | so it can connect at all. Setup then replaces `pg_hba.conf` with a `hostssl`-only one (the old one is backed up). |
+| SSH as root, or a login with sudo, to its server | to harden, fence and rejoin |
+| A host install on Debian/Ubuntu, if you want it hardened, upgraded or cloned | the provisioning steps use the Debian layout |
+
+A primary running in **Docker** or **Docker Swarm** can be adopted too. It
+is monitored, switched and fenced (a container is stopped with its restart
+policy turned off, a Swarm service is scaled to 0) but not hardened, and
+replicas can't be cloned from it. For Swarm, the node's host must be a Swarm
+manager.
+
+### A clean role reversal: `wal_log_hints` or data checksums
+
+`pg_rewind`, which turns an old primary back into a replica cheaply, needs
+`wal_log_hints = on` or data checksums. Clusters HA Control installs have
+both. On an adopted cluster, Setup turns `wal_log_hints` on, which needs a
+restart. Without either, rejoining an old primary means a full fresh copy.
+
+```sql
+SHOW wal_log_hints;  SHOW data_checksums;
 ```
-10.0.0.1:5432:*:ha_monitor:<password>
-10.0.0.2:6544:*:ha_monitor:<password>
-10.0.0.1:5432:*:ha_admin:<password>
-10.0.0.2:6544:*:ha_admin:<password>
-dbpool.example.com:6545:*:pgdog_admin:<password>
-```
 
-The app points libpq at it with `PGPASSFILE`, so no password is ever
-passed on a command line (where it would show up in `ps`).
+### Recommended: WAL archiving and backups
 
-## 3. SSH to the primary - OUTSTANDING
+A switchover or failover doesn't replace backups. Point-in-time recovery
+after a mistake needs WAL archiving (pgBackRest, WAL-G or similar). HA
+Control doesn't configure that yet (see the [roadmap](docs/ROADMAP.md)).
 
-**The switch is blocked until this is fixed.** The app refuses to
-promote a new primary without being able to fence the old one, because
-an unreachable primary might still be running and accepting writes.
+## Network between the servers
 
-The current state:
+| From | To | Port | For |
+| --- | --- | --- | --- |
+| control plane | every database server | 22 | SSH |
+| control plane | every database server | PostgreSQL port | monitoring, promote, audit |
+| control plane | PgDog host | 22, PgDog port | deploy, status |
+| each replica / read copy | primary | PostgreSQL port | streaming and logical replication, `pg_rewind` |
+| PgDog | every database server | PostgreSQL port | pooled connections |
+| applications | PgDog | PgDog port (e.g. 6432) | your app traffic |
 
-- The primary's SSH port (22) **is** open on the private VLAN from
-  the standby host and from the app host.
-- **No key we hold authenticates to it.** The keys on the standby host
-  (`/root/.ssh/`) and the keys in the operator's key directory were all
-  tried against `10.0.0.1` and against the public address
-  `192.0.2.1`, as `root` and as `ubuntu`. None were accepted.
+If the servers can only reach each other over the internet, use the
+optional Tailscale network (below) rather than opening PostgreSQL to the
+world. `pg_hba.conf` only admits the addresses you list in Setup, over TLS,
+with `scram-sha-256`.
 
-What is needed: install a public key in the primary's
-`/root/.ssh/authorized_keys`, then copy the matching private key to
-the app host and point the node's `ssh_key` at it.
+## PgDog host (optional)
 
-### Where the app must run
+- Docker and systemd (`docker version`, `systemctl --version`).
+- Able to pull the PgDog image you pin (from `ghcr.io` by default).
+- If it isn't one of the database servers: root SSH with a key you mount
+  into the control-plane container and name in `HA_CONTROL_SSH_KEY`.
 
-The app needs to reach **both** nodes over SSH:
+## Tailscale (optional)
 
-- the primary, to fence it (`systemctl stop postgresql`) and to write
-  its `postgresql.auto.conf`;
-- the standby, to write its `primary_conninfo` when the roles are
-  reversed.
+- A Tailscale account and tailnet.
+- A **reusable, pre-approved** auth key, tagged (default `tag:ha-control`).
+- A tailnet policy that lets that tag reach itself on the PostgreSQL ports.
+- Outbound HTTPS from each server to `pkgs.tailscale.com`.
 
-The standby is a Docker Swarm service
-(`my-postgres-replica`), so fencing it means
-`docker service update --replicas 0 <service>`, and the app must run
-on a node in the swarm - **the app host**, where the Dokploy UI now lives.
+## Secrets you will generate
 
-SSH to the primary must therefore work **from the app host**, and the
-private key must be present on the app host at the path in `cluster.yaml`
-(`/root/.ssh/id_rsa`).
+| Secret | How | Where it goes |
+| --- | --- | --- |
+| Console password | `openssl rand -base64 24` | `HA_CONTROL_UI_PASSWORD` (or a hash or file) |
+| Store key | `openssl rand -base64 32` | `HA_CONTROL_STORE_KEY`, **plus a copy in your password manager** |
+| Webhook secret (optional) | `openssl rand -hex 32` | Settings → Monitoring, and your receiver |
+| Metrics token (optional) | `openssl rand -hex 32` | Settings → Monitoring, and your Prometheus |
 
-### Why the app runs on the app host and not the standby host
+Everything else (the SSH key, the session key, the CA, role and PgDog
+passwords) is generated by HA Control and kept in the secrets volume or the
+encrypted store.
 
-- the app host is where the Dokploy UI and the `dokploy` swarm service run,
-  so the app can be deployed as a Dokploy compose alongside everything
-  else.
-- the app host can already reach both PostgreSQL nodes on the private VLAN:
-  `10.0.0.1:5432` and `10.0.0.2:6544` are both open from there.
-- the app host's SSH **to the standby** works via the `kick_deploy_key`
-  that is already installed there for cross-node administration.
+## Setting up roles by hand (optional)
 
-## 4. The other prerequisite for a clean role reversal
-
-`wal_log_hints` is `off` and data checksums are `off` on both nodes.
-Without either, `pg_rewind` cannot find the common divergence point,
-so demoting the old primary means a **full 48 GB base backup** rather
-than a rewind.
-
-The app reports this on every `status` run, as a warning on every
-switch plan, and in the console's Attention panel. A switch does not
-turn the old primary back into a replica - it is left stopped and
-read-only, and it has to be rebuilt from a base backup before it is
-allowed to serve writes again.
-
-Enabling `wal_log_hints` on the primary requires a restart of the
-primary, which is a separate, deliberate operation - it is not
-something the app does on its own.
-
-## 5. Archiving
-
-`archive_mode` is `off` on the primary and `archive_command` is
-`(disabled)`. A switch is still safe without it (the standby streams
-in real time), but WAL archiving is what makes a point-in-time
-recovery possible after a mistake. Enabling it on both nodes is
-recommended before relying on the switch procedure.
+Setup creates the control plane's roles for you. If you would rather manage
+roles yourself on an existing cluster, `ha-control security roles-sql`
+prints idempotent SQL for `ha_monitor`, `ha_admin` and `replicator`, with no
+passwords in it. `sql/create-admin-role.sql` is a commented reference for
+the `ha_admin` grants. Note that `pg_promote()` needs an explicit `GRANT
+EXECUTE`, and `ALTER SYSTEM` is superuser-only, which is why configuration
+is written over SSH.
