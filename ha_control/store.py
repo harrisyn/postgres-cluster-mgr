@@ -268,6 +268,10 @@ class Store:
                          "NOT NULL DEFAULT 'main'")
         if "mesh_ip" not in cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN mesh_ip TEXT")
+        if "network" not in cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN network TEXT")
+        if "runtime" not in cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN runtime TEXT")
 
     def _cluster_from(self, conn: sqlite3.Connection) -> Cluster:
         meta = {k: v for k, v in conn.execute(
@@ -276,11 +280,12 @@ class Store:
         for row in conn.execute(
             "SELECT name, host, port, public_host, ssh_user, ssh_key, "
             "superuser, admin_user, service, process_name, databases, "
-            "allowed_roles, pg_cluster, mesh_ip FROM nodes ORDER BY position, name"
+            "allowed_roles, pg_cluster, mesh_ip, network, runtime FROM nodes "
+            "ORDER BY position, name"
         ):
             (name, host, port, public_host, ssh_user, ssh_key, superuser,
              admin_user, service, process_name, databases,
-             allowed_roles, pg_cluster, mesh_ip) = row
+             allowed_roles, pg_cluster, mesh_ip, network, runtime) = row
             nodes.append(Node(
                 name=name,
                 host=host,
@@ -296,6 +301,8 @@ class Store:
                 allowed_roles=json.loads(allowed_roles or '["replica"]'),
                 pg_cluster=pg_cluster or "main",
                 mesh_ip=mesh_ip or None,
+                network=network or None,
+                runtime=runtime or None,
             ))
         pooler = None
         row = conn.execute(
@@ -358,13 +365,14 @@ class Store:
                 json.dumps(n.databases), json.dumps(n.allowed_roles),
                 position,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                n.pg_cluster or "main", n.mesh_ip,
+                n.pg_cluster or "main", n.mesh_ip, n.network, n.runtime,
             ))
         conn.executemany(
             "INSERT INTO nodes (name, host, port, public_host, ssh_user, "
             "ssh_key, superuser, admin_user, service, process_name, "
             "databases, allowed_roles, position, updated_at, pg_cluster, "
-            "mesh_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "mesh_ip, network, runtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?, ?)",
             rows)
         if cluster.pooler:
             conn.execute(

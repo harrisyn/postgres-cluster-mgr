@@ -180,11 +180,7 @@ def postgres_running(node: Node, deadline: float | None = None) -> dict:
     is asked about its processes.
     """
     if node.is_service:
-        ok, out = _run(node,
-                       "docker ps --filter "
-                       f"label=com.docker.swarm.service.name={node.service} "
-                       "--format '{{.Names}}' | head -1",
-                       deadline=deadline)
+        ok, out = _run(node, node.container_query(), deadline=deadline)
         if not ok:
             return {"available": False,
                     "reason": _reason(deadline, "docker did not answer"),
@@ -239,10 +235,7 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
     fetch = max(LOG_FETCH_LINES, limit)
 
     if node.is_service:
-        ok, out = _run(node, "docker ps --filter "
-                              f"label=com.docker.swarm.service.name="
-                              f"{node.service} --format '{{{{.Names}}}}' "
-                              "| head -1", deadline=deadline)
+        ok, out = _run(node, node.container_query(), deadline=deadline)
         container = out.strip() if ok else ""
         if container:
             ok, out = _run(node, f"docker logs --tail {fetch} "

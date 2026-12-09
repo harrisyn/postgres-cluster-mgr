@@ -278,7 +278,11 @@ def hba_conf(cluster: Cluster, control_cidrs: list[str],
         out = [one(n.host)]
         if getattr(n, "mesh_ip", None):
             out.append(one(n.mesh_ip))
-        return out
+        # Over the internet a peer arrives from its public address.
+        if getattr(n, "network", None) == "public" and \
+                getattr(n, "public_host", None):
+            out.append(one(n.public_host))
+        return list(dict.fromkeys(out))
 
     if not control_cidrs:
         raise v.ValidationError("name the control plane's address (CIDR)")

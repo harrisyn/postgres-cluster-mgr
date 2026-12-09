@@ -88,6 +88,7 @@
     <nav class="nav">
       <p class="nav__group">Cluster</p>
       <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
+      <a class="nav__item" href="#/architecture" data-nav="architecture"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="1.5" width="5" height="3.5" rx="1"/><rect x="1.5" y="11" width="4.5" height="3.5" rx="1"/><rect x="10" y="11" width="4.5" height="3.5" rx="1"/><path d="M8 5v3M3.75 11V8h8.5v3"/></svg><span>Architecture</span><span class="nav__badge" id="badge-architecture" hidden></span></a>
       <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
       <a class="nav__item" href="#/replication" data-nav="replication"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M4 6v2a4 4 0 0 0 4 4h2"/></svg><span>Replication</span><span class="nav__badge" id="badge-replication" hidden></span></a>
       <a class="nav__item" href="#/copies" data-nav="copies"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6" cy="4" rx="4" ry="1.75"/><path d="M2 4v6c0 1 1.8 1.75 4 1.75"/><path d="M10 7.5 14 7.5M12 5.5l2 2-2 2"/><path d="M10 4v2"/></svg><span>Read copies</span><span class="nav__badge" id="badge-copies" hidden></span></a>
@@ -135,9 +136,25 @@
         <div class="panel__head">
           <h2 class="panel__title">Topology</h2>
           <p class="panel__note" id="cluster-note"></p>
+          <a class="btn btn--secondary btn--sm" href="#/architecture">Open the architecture</a>
         </div>
-        <div class="rail" id="rail"></div>
-        <div class="pooler" id="pooler"></div>
+        <div class="panel__body panel__body--flush" data-arch-mount="compact"></div>
+        <div class="rail" id="rail" data-retired="1" hidden></div>
+        <div class="pooler" id="pooler" data-retired="1" hidden></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="architecture" hidden>
+      <section class="panel" id="panel-arch">
+        <div class="panel__head arch-toolbar">
+          <h2 class="panel__title">Architecture</h2>
+          <p class="panel__note">Click any part to see how to connect to it; edit or add nodes from here</p>
+          <button class="btn btn--ghost btn--sm" id="arch-pause" type="button">Pause flow</button>
+          <button class="btn btn--ghost btn--sm" id="arch-mode" type="button">Compact</button>
+          <button class="btn btn--secondary btn--sm" id="arch-refresh" type="button">Refresh</button>
+          <button class="btn btn--primary btn--sm" id="arch-add" type="button">Add a node</button>
+        </div>
+        <div class="panel__body panel__body--flush" data-arch-mount="full"></div>
       </section>
     </div>
 
@@ -287,8 +304,22 @@
   </div>
 </section>
 
+<div class="drawer-scrim" id="arch-scrim" hidden></div>
+<aside class="drawer" id="arch-drawer" role="dialog" aria-labelledby="arch-drawer-title" hidden>
+  <header class="drawer__head">
+    <div>
+      <p class="crumbs drawer__crumbs"></p>
+      <h2 class="drawer__title" id="arch-drawer-title"></h2>
+    </div>
+    <button class="btn btn--ghost btn--sm drawer__close" type="button" aria-label="Close">✕</button>
+  </header>
+  <div class="drawer__tabbar"></div>
+  <div class="drawer__body"></div>
+</aside>
+
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
 <script src="/static/app.js"></script>
+<script src="/static/arch.js"></script>
 </body>
 </html>
