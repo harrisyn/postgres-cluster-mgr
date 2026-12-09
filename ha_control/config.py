@@ -278,6 +278,9 @@ class Cluster:
 
     @property
     def primary_node(self) -> Node:
+        if self.is_empty:
+            raise ConfigError("there are no servers yet - add the first one "
+                              "in Setup")
         return self.node(self.primary)
 
     @property
@@ -287,7 +290,16 @@ class Cluster:
     def node_for_role(self, role: str) -> list[Node]:
         return [n for n in self.nodes if n.can_be(role)]
 
+    @property
+    def is_empty(self) -> bool:
+        """A fresh install: no servers yet. Setup adds the first one."""
+        return not self.nodes and not self.primary
+
     def validate(self) -> None:
+        if self.is_empty and not self.logical and (
+                self.pooler is None or not self.pooler.enabled):
+            # Nothing to check yet, and nothing that could split.
+            return
         if not self.nodes:
             raise ConfigError("no nodes are configured")
 

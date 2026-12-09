@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -449,6 +450,62 @@ class CredentialStore:
 
     # -- the key to use for a connection ---------------------------------
 
+    # -- servers onboarded by address -------------------------------------
+
+    @property
+    def accounts_path(self) -> Path:
+        return self.dir / "accounts.json"
+
+    def accounts(self) -> dict:
+        """`{"user@host": {"mode", "sudo", "at"}}` - which account on
+        which server holds the shared key. Not a secret, but it decides
+        what runs as root, so it lives in the 0700 directory."""
+        try:
+            data = json.loads(self.accounts_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def record_account(self, host: str, user: str, mode: str,
+                       sudo: bool) -> None:
+        d = self._writable()
+        data = self.accounts()
+        data[f"{user}@{host}"] = {
+            "mode": mode, "sudo": bool(sudo),
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        tmp = d / ".accounts.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+        os.replace(tmp, self.accounts_path)
+
+    def forget_account(self, host: str, user: str) -> None:
+        data = self.accounts()
+        if data.pop(f"{user}@{host}", None) is not None:
+            d = self._writable()
+            tmp = d / ".accounts.json.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=1, sort_keys=True)
+            os.replace(tmp, self.accounts_path)
+
+    def account(self, user: str, host: str) -> dict | None:
+        return self.accounts().get(f"{user}@{host}")
+
+    def account_for_host(self, host: str) -> str | None:
+        for key in self.accounts():
+            u, _, h = key.partition("@")
+            if h == host:
+                return u
+        return None
+
+    def elevates(self, user: str, host: str) -> bool:
+        """Do commands for this account run through `sudo -n`?"""
+        if user == "root":
+            return False
+        rec = self.account(user, host)
+        return bool(rec and rec.get("sudo"))
+
     def resolve_key(self, node) -> str | None:
         """The private key to use for an ordinary connection to a node.
 
@@ -457,6 +514,14 @@ class CredentialStore:
         its configuration names.
         """
         name = getattr(node, "name", node)
+        host = getattr(node, "host", None)
+        user = getattr(node, "ssh_user", None)
+        if host and user and self.account(str(user), str(host)):
+            if not self.has_shared_key():
+                raise CredentialError(
+                    f"{user}@{host} is onboarded with the shared key, but "
+                    "the shared key is not in the credential store any more")
+            return str(self.shared_key_path)
         if self.is_onboarded(str(name)):
             if not self.has_shared_key():
                 raise CredentialError(

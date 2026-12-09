@@ -51,6 +51,8 @@ from . import pgdog as pgdog_mod
 from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
+from . import serveraccess as serveraccess_mod
+from .api_access import AccessRoutes
 from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
@@ -708,7 +710,7 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(AccessRoutes, BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
 
@@ -957,6 +959,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/servers":
             self._api_servers()
             return
+        if path in ("/api/servers/access", "/api/settings"):
+            try:
+                if path == "/api/settings":
+                    self._api_settings()
+                else:
+                    self._api_access_state()
+            except AuthError as exc:
+                self._auth_error(exc)
+            return
         if path == "/api/setup":
             self._api_setup()
             return
@@ -1003,6 +1014,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/switch/plan":
                 self._api_switch_plan()
+                return
+            access = {
+                "/api/servers/keys": self._api_key_upload,
+                "/api/servers/keys/remove": self._api_key_remove,
+                "/api/servers/check": self._api_access_check,
+                "/api/servers/access/plan": self._api_access_plan,
+                "/api/servers/access": self._api_access_bootstrap,
+                "/api/servers/exec": self._api_exec,
+                "/api/settings": self._api_settings_save,
+            }.get(path)
+            if access is not None:
+                access()
                 return
             if path == "/api/switch":
                 self._api_switch()
@@ -1119,7 +1142,8 @@ class Handler(BaseHTTPRequestHandler):
                 replication.ReplicationError, logical_mod.LogicalError,
                 creds_mod.CredentialError, mesh_mod.MeshError,
                 failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError,
-                discover_mod.DiscoverError, pgdog_mod.PgDogError) as exc:
+                discover_mod.DiscoverError, pgdog_mod.PgDogError,
+                serveraccess_mod.AccessError, sshkeys.CredentialError) as exc:
             self._error(409, str(exc), code="blocked")
             return
         except transport_mod.SSHError as exc:
@@ -1519,7 +1543,14 @@ class Handler(BaseHTTPRequestHandler):
         def change(cluster):
             if cluster.has_node(name):
                 raise ValueError(f"there is already a node named {name!r}")
-            cluster.nodes.append(Node(name=name, **fields))
+            first = cluster.is_empty
+            node = Node(name=name, **fields)
+            if first:
+                # A fresh install: the first server is the primary.
+                cluster.primary = name
+                if "primary" not in node.allowed_roles:
+                    node.allowed_roles = ["primary", "replica"]
+            cluster.nodes.append(node)
 
         try:
             cluster = store.mutate(change)
