@@ -88,9 +88,15 @@ def fence_script(node: Node) -> str:
         "  set -- $line",
         # manual: a reboot must not bring an old primary back as a writer.
         '  echo manual > "/etc/postgresql/$1/$2/start.conf"',
-        '  pg_ctlcluster "$1" "$2" stop -m fast || '
+        # A crashed primary is already down, and stopping a stopped
+        # cluster exits non-zero: that is the goal reached, not a failure.
+        '  if pg_ctlcluster "$1" "$2" status >/dev/null 2>&1; then',
+        '    pg_ctlcluster "$1" "$2" stop -m fast || '
         'pg_ctlcluster "$1" "$2" stop -m immediate',
-        '  echo "stopped $1/$2 and set it to manual start"',
+        '    echo "stopped $1/$2 and set it to manual start"',
+        "  else",
+        '    echo "$1/$2 was already stopped; set it to manual start"',
+        "  fi",
         "else",
         "  systemctl stop postgresql",
         "  echo 'stopped postgresql'",

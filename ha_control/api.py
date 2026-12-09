@@ -45,6 +45,7 @@ from . import logical as logical_mod
 from . import credentials as creds_mod
 from . import mesh as mesh_mod
 from . import failover as failover_mod
+from . import autofail as autofail_mod
 from . import security as security_mod
 from . import serverstatus
 from . import sshkeys
@@ -925,6 +926,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mesh":
             self._api_mesh()
             return
+        if path == "/api/failover/auto":
+            self._api_autofail()
+            return
         if path == "/metrics":
             self._metrics()
             return
@@ -980,6 +984,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/failover":
                 self._api_failover()
+                return
+            if path == "/api/failover/auto":
+                self._api_autofail_set()
                 return
             if path == "/api/mesh/key":
                 self._api_mesh_key()
@@ -2056,6 +2063,57 @@ class Handler(BaseHTTPRequestHandler):
                 f"PgDog was not re-applied ({exc}); it still finds the new "
                 "primary on its own, but lists the old one")
 
+    # -- automatic failover ------------------------------------------------
+
+    def _api_autofail(self) -> None:
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        cluster = cfg.load()
+        af = getattr(self.server, "autofail", None)
+        out = af.state(cluster) if af else autofail_mod.settings(cluster)
+        out["monitoring"] = af is not None
+        out["read_only"] = bool(self.server.read_only)
+        self._json(200, out)
+
+    def _api_autofail_set(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        store = self._editable_store()
+        if store is None:
+            return
+        enabled = bool(data.get("enabled"))
+        try:
+            grace = int(data.get("grace") or autofail_mod.DEFAULT_GRACE)
+        except (TypeError, ValueError):
+            raise ValueError("the grace period is a number of seconds") from None
+        if not autofail_mod.MIN_GRACE <= grace <= 3600:
+            raise ValueError(f"the grace period has to be between "
+                             f"{autofail_mod.MIN_GRACE} and 3600 seconds")
+        if enabled and str(data.get("confirm") or "").strip() != "automatic":
+            self._error(400, "type automatic to confirm")
+            return
+        if enabled and getattr(self.server, "autofail", None) is None:
+            self._error(409, "monitoring is off (HA_CONTROL_MONITOR_INTERVAL=0), "
+                             "so nothing would watch the primary", code="blocked")
+            return
+        new = {"enabled": enabled, "grace": grace,
+               "unfenced_ok": bool(data.get("unfenced_ok"))}
+
+        def put(c):
+            c.auto_failover = new
+        store.mutate(put)
+        self.server.activity.add(
+            sess.username or "operator", "auto-failover -> settings", "ok",
+            ("on" if enabled else "off") + f", grace {grace}s"
+            + (", promotes even if the old server cannot be stopped"
+               if new["unfenced_ok"] else ""))
+        self._json(200, new)
+
     # -- emergency failover --------------------------------------------------
 
     def _api_failover_plan(self) -> None:
@@ -2465,9 +2523,38 @@ def serve() -> None:
                 cluster, writers,
                 log=lambda name, st, msg: srv.activity.add(
                     "monitor", f"fence -> {name}", st, msg))
+        def af_save(fn):
+            store = store_mod.get_store()
+            if store is None:
+                raise RuntimeError("the topology is read-only (no node store)")
+            store.mutate(fn)
+            fresh = cfg.load()
+            if fresh.pooler is not None and fresh.pooler.enabled:
+                try:
+                    from . import pgdog
+                    pgdog.execute(fresh, pgdog.plan_apply(fresh), log=lambda m: None)
+                except Exception as exc:  # noqa: BLE001
+                    srv.activity.add("auto-failover", "pgdog", "failed", str(exc))
+            srv.cached_snapshot(force=True)
+
+        def af_notify(ev):
+            if notifier is None:
+                return
+            payload = {"source": "ha-control", **ev,
+                       "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            threading.Thread(target=notifier.send, args=(payload,),
+                             daemon=True, name="failover-webhook").start()
+
+        srv.autofail = autofail_mod.AutoFailover(af_save, activity=srv.activity.add,
+                                                 notify=af_notify)
+
+        def on_sample(cluster, sample):
+            if srv.read_only:
+                return
+            srv.autofail.observe(cluster, sample)
         srv.monitor = monitor_mod.Monitor(
             cfg.load, interval=interval, notifier=notifier,
-            activity=srv.activity.add, guard=guard)
+            activity=srv.activity.add, guard=guard, on_sample=on_sample)
         srv.monitor.start()
         print(f"ha-control: monitoring every {interval:g}s"
               + (", alerts to the webhook" if notifier else ""), flush=True)
