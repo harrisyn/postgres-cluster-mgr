@@ -87,6 +87,7 @@
     </div>
     <nav class="nav">
       <p class="nav__group">Cluster</p>
+      <a class="nav__item" href="#/setup" data-nav="setup"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span id="nav-setup-label">Get started</span><span class="nav__badge" id="badge-setup" hidden></span></a>
       <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
       <a class="nav__item" href="#/architecture" data-nav="architecture"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="1.5" width="5" height="3.5" rx="1"/><rect x="1.5" y="11" width="4.5" height="3.5" rx="1"/><rect x="10" y="11" width="4.5" height="3.5" rx="1"/><path d="M8 5v3M3.75 11V8h8.5v3"/></svg><span>Architecture</span><span class="nav__badge" id="badge-architecture" hidden></span></a>
       <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
@@ -94,7 +95,6 @@
       <a class="nav__item" href="#/copies" data-nav="copies"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6" cy="4" rx="4" ry="1.75"/><path d="M2 4v6c0 1 1.8 1.75 4 1.75"/><path d="M10 7.5 14 7.5M12 5.5l2 2-2 2"/><path d="M10 4v2"/></svg><span>Read copies</span><span class="nav__badge" id="badge-copies" hidden></span></a>
       <a class="nav__item" href="#/monitoring" data-nav="monitoring"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg><span>Monitoring</span><span class="nav__badge" id="badge-monitoring" hidden></span></a>
       <p class="nav__group">Manage</p>
-      <a class="nav__item" href="#/setup" data-nav="setup"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span>Setup</span><span class="nav__badge" id="badge-setup" hidden></span></a>
       <a class="nav__item" href="#/network" data-nav="network"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3" r="1.75"/><circle cx="3" cy="12.5" r="1.75"/><circle cx="13" cy="12.5" r="1.75"/><path d="M7 4.5 4 11M9 4.5l3 6.5M4.75 12.5h6.5"/></svg><span>Network</span><span class="nav__badge" id="badge-network" hidden></span></a>
       <a class="nav__item" href="#/credentials" data-nav="credentials"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4 13.5 2.5M11 5l2 2"/></svg><span>Credentials</span><span class="nav__badge" id="badge-credentials" hidden></span></a>
       <a class="nav__item" href="#/activity" data-nav="activity"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Activity</span><span class="nav__badge" id="badge-activity" hidden></span></a>
@@ -155,6 +155,7 @@
           <button class="btn btn--secondary btn--sm" id="arch-refresh" type="button">Refresh</button>
           <button class="btn btn--primary btn--sm" id="arch-add" type="button">Add a node</button>
         </div>
+        <div class="setup-banner" id="arch-setup-banner" hidden></div>
         <div class="panel__body panel__body--flush" data-arch-mount="full"></div>
       </section>
     </div>
@@ -248,13 +249,23 @@
     </div>
 
     <div class="page" data-page="setup" hidden>
-      <section class="panel" id="panel-setup">
-        <div class="panel__head">
-          <h2 class="panel__title">Build the cluster</h2>
-          <p class="panel__note" id="setup-note">Install or adopt PostgreSQL, harden it, add replicas and the pooler</p>
-        </div>
-        <div class="panel__body" id="setup-body"></div>
-      </section>
+      <div class="journey">
+        <section class="panel journey__main" id="panel-setup">
+          <div class="panel__head">
+            <h2 class="panel__title" id="setup-title">Build your cluster, one step at a time</h2>
+            <p class="panel__note" id="setup-note">Add your servers; we look at what is on them and take it from there</p>
+          </div>
+          <div class="stepper" id="setup-stepper" aria-label="Progress"></div>
+          <div class="panel__body" id="setup-body"></div>
+        </section>
+        <aside class="panel journey__side" id="panel-setup-arch" aria-label="Your architecture so far">
+          <div class="panel__head">
+            <h2 class="panel__title">Your architecture so far</h2>
+            <a class="btn btn--ghost btn--sm" href="#/architecture">Open</a>
+          </div>
+          <div class="panel__body panel__body--flush" data-arch-mount="compact"></div>
+        </aside>
+      </div>
     </div>
 
     <div class="page" data-page="network" hidden>

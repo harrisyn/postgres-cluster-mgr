@@ -59,32 +59,61 @@ bootstrap.
 ## Setup in detail
 
 The fastest path from a few hosts to a hardened, replicated cluster is
-the **Setup** page (or `ha-control init` in a terminal, which asks the
-same questions). Add at least the primary and give the control plane SSH
-access first (README step 7). Then:
+the **Get started** page (it becomes **Setup** once the cluster is
+built), or `ha-control init` in a terminal. It is one guided path with
+the architecture drawn beside it; each step opens when the one before
+it is done:
 
-1. **Readiness** - the topology can be saved (`HA_CONTROL_STORE` *and*
-   `HA_CONTROL_STORE_KEY`: the store is ignored without a key), the
-   pgpass file is writable, every node has an SSH key, and whether a
-   CA exists yet (the setup creates one if not).
-2. **Is there already a database on the primary?**
-   - *No* - choose the version to install (the newest supported one is
-     recommended; the list comes from postgresql.org's release data).
-   - *Yes* - the console connects to it and shows its version, how many
-     minor and major releases it is behind, its end-of-life date, its
+1. **Check the basics** - the topology can be saved (`HA_CONTROL_STORE`
+   *and* `HA_CONTROL_STORE_KEY`: the store is ignored without a key),
+   the pgpass file is writable, the control plane has its own SSH key
+   (one click creates it), and whether a CA exists yet (the setup
+   creates one if not).
+2. **Add your servers** - the add-a-server drawer (README step 7):
+   address, how to get in the first time, test the connection. A blank
+   server is fine. While the cluster is being built, servers are only
+   added; nothing is installed yet.
+3. **See what is on them** - `POST /api/setup/scan` reads every server
+   with the read-only discovery script (`ha_control/discover.py`):
+   Debian clusters from `pg_lsclusters` (a standby shows
+   `online,recovery`), PostgreSQL containers and Swarm services, a
+   server started by hand (`postgres -D`), something listening on 5432,
+   PgDog (process, unit file, container), and the control plane's
+   address as the server sees it (`SSH_CONNECTION`).
+   `ha_control/journey.py` turns that into one state: *found_primary*,
+   *ask_which* (a container or a port it cannot see inside, or two
+   writable servers), *only_replicas*, *unreachable*, or *none*.
+4. **Your database** -
+   - *found*: if the writable database is not on the node marked
+     primary, `POST /api/setup/primary` moves the mark (refused once the
+     cluster is built: after that only a switchover changes it). Then
+     the console connects to it and shows its version, how many minor
+     and major releases it is behind, its end-of-life date, its
      databases, size and extensions. Then either **keep** it (new nodes
      are installed with the same major) or **upgrade side by side**:
      the new version is installed next to it, `pg_upgradecluster`
      copies everything onto the original port, and the old cluster is
      kept, stopped, on a spare port for rollback (see below).
-3. **Which nodes become replicas** - each is installed with the same
-   version and cloned from the primary.
-4. **Who may connect** - the control plane's address and, optionally,
-   the application networks. `pg_hba.conf` accepts only `hostssl` +
-   `scram-sha-256` from these and between the nodes.
-5. **A pooler (optional)** - the PgDog host, a pinned image, and an
-   application login and database. The database is created (and owned
-   by that login) if it does not exist.
+   - *ask_which*: pick the one the applications write to (a container
+     also sets the node's runtime and service), or install a new one.
+   - *none*: install (choose the version; the newest supported one is
+     recommended), add the server it is on, or say which server, port
+     and runtime it uses.
+5. **Standby copies** - each is installed with the same version and
+   cloned from the primary.
+6. **Connection pooler** - connect the PgDog that was found, install
+   one (host, pinned image, application login and database; the
+   database is created and owned by that login if it does not exist),
+   or skip.
+7. **Who may connect** - prefilled with the control plane's address as
+   the servers reported it, plus optional application networks.
+   `pg_hba.conf` accepts only `hostssl` + `scram-sha-256` from these and
+   between the nodes.
+8. **Review and build**.
+
+Testing a connection with the shared key records that account as
+holding it (`accounts.json`), so every later connection to that server
+uses the shared key without asking again.
 
 Then **Review the plan**: every operation and the steps inside it,
 with the warnings, before anything runs. Typing the primary's name

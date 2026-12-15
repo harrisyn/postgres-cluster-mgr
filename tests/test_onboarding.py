@@ -340,3 +340,9 @@ def test_readiness_asks_for_the_store_when_none_is_set(env, monkeypatch):
     monkeypatch.delenv("HA_CONTROL_STORE", raising=False)
     checks = {c.key: c for c in ob.readiness(_cluster(), editable=False)}
     assert checks["editable"].detail.startswith("set HA_CONTROL_STORE")
+
+
+def test_readiness_says_whether_the_shared_key_exists(env):
+    checks = {c.key: c for c in ob.readiness(_cluster(), editable=True)}
+    assert not checks["shared_key"].ok and not checks["shared_key"].blocking
+    assert "create it" in checks["shared_key"].detail

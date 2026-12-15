@@ -163,6 +163,18 @@ class AccessRoutes:
                                      f"connect -> {host}", "failed", str(exc))
             self._error(409, str(exc), code="blocked")
             return
+        if cred.kind == "shared" and not self.server.read_only:
+            # It signed in with the shared key, so that account holds it:
+            # remember it, so every later connection uses the shared key
+            # (and sudo, when it has passwordless sudo) without asking.
+            store = sshkeys.get_store()
+            if store.account(user, host) is None:
+                try:
+                    store.record_account(host, user, mode="login",
+                                         sudo=out.get("sudo") == "nopasswd")
+                    out["recorded"] = True
+                except Exception:  # noqa: BLE001 - the check itself passed
+                    pass
         self.server.activity.add(sess.username or "operator",
                                  f"connect -> {host}", "ok",
                                  f"signed in as {user} ({cred.kind})")

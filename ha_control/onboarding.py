@@ -103,6 +103,15 @@ def readiness(cluster: Cluster | None, editable: bool) -> list[Check]:
         "editable", "The topology can be saved", editable,
         "the setup's changes are saved to the topology" if editable else
         _store_hint()))
+    try:
+        has_shared = sshkeys.get_store().has_shared_key()
+    except Exception:  # noqa: BLE001 - shown as missing
+        has_shared = False
+    checks.append(Check(
+        "shared_key", "The control plane has its own SSH key", has_shared,
+        "every server is reached with it" if has_shared else
+        "none yet: create it here or on the Credentials page; each server "
+        "you add is set up to trust it", blocking=False))
     missing = [n.name for n in cluster.nodes if not sshkeys.resolve_key(n)]
     checks.append(Check(
         "ssh", "The control plane has an SSH key for every node", not missing,
