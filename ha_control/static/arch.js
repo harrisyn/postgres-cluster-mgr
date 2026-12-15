@@ -725,6 +725,8 @@ async function refreshAll() {
     typeof loadNodes === 'function' ? loadNodes() : null,
     typeof loadStatus === 'function' ? loadStatus(true) : null]);
   if (typeof loadActivity === 'function') loadActivity();
+  // The guided setup follows every change to the servers.
+  if (typeof setupReloadAndScan === 'function') setupReloadAndScan();
 }
 
 async function loadArchNodes() {
@@ -823,8 +825,7 @@ function connectView(a) {
         <div class="netcards">${CONNECT_KINDS.map(card).join('')}</div></div>
       ${how}
       <div class="actions">
-        ${kind === 'shared' ? '<button type="submit" class="btn btn--primary btn--sm" id="btn-arch-discover">Read the server</button>' : ''}
-        <button type="button" class="btn ${kind === 'shared' ? 'btn--secondary' : 'btn--primary'} btn--sm" id="btn-arch-check">Test the connection</button>
+        ${kind === 'shared' ? '<button type="submit" class="btn btn--primary btn--sm" id="btn-arch-discover">Test the connection</button>' : '<button type="button" class="btn btn--primary btn--sm" id="btn-arch-check">Test the connection</button>'}
         <button type="button" class="btn btn--ghost btn--sm" data-arch-manual="1">Enter it by hand</button>
       </div>
       ${errBox}
@@ -858,6 +859,7 @@ function installView(a) {
         <input class="field__input" id="arch-access-confirm" data-want="${esc(a.host)}" placeholder="type ${esc(a.host)} to confirm" spellcheck="false" autocomplete="off">
         <button type="button" class="btn btn--primary btn--sm" id="btn-arch-access-go" disabled>Install the shared key</button>
       </div>
+      ${a.conn === 'shared' ? '<div class="actions actions--start"><button type="button" class="btn btn--ghost btn--sm" id="btn-arch-read-anyway">Keep signing in as root</button><span class="hint">Works, but a dedicated account is safer.</span></div>' : ''}
     </div>`;
 }
 
@@ -938,6 +940,33 @@ async function checkConnection(btn) {
   renderDrawer();
 }
 
+/* With the shared key already on the server: test the connection, then
+   read the server straight away. Signed in as root, we first offer a
+   dedicated account instead (or carry on as root). */
+async function connectAndRead(btn) {
+  const a = arch.add;
+  addrFields();
+  a.error = null; a.checked = null; a.plan = null;
+  if (btn) busy(btn, true);
+  try {
+    if (!a.host) throw new Error('the server address is needed');
+    a.checked = await jpost('/api/servers/check', { host: a.host, user: a.ssh_user, auth: { kind: 'shared' } });
+    a.offerService = a.checked.user === 'root' || a.checked.uid === '0';
+    if (a.offerService) { await loadPlan(); renderDrawer(); return; }
+    await readServer();
+  } catch (err) {
+    a.error = err.message;
+  }
+  renderDrawer();
+}
+
+async function readServer() {
+  const a = arch.add;
+  const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
+  Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
+    network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
+}
+
 async function loadPlan() {
   const a = arch.add;
   try { a.plan = await jpost('/api/servers/access/plan', { mode: a.mode || 'service', user: a.ssh_user }); } catch (err) { a.plan = null; toast(err.message, 'bad'); }
@@ -1008,7 +1037,10 @@ function addDetails() {
   // A fresh install: the first server is the primary; there is nothing
   // to clone yet.
   const firstServer = !((arch.data || {}).nodes || []).length;
-  if (firstServer) a.kind = 'register';
+  // While the cluster is being built, servers are only added here; the
+  // guided setup installs and copies PostgreSQL once they are all in.
+  const building = !!(state.setup && state.setup.info && !state.setup.info.configured);
+  if (firstServer || building) a.kind = 'register';
   if (!a.network) a.network = s.network || 'lan';
   const kindCard = (k, title, desc) => `
     <label class="netcard${a.kind === k ? ' is-on' : ''}"><input type="radio" name="arch-add-kind" value="${k}" ${a.kind === k ? 'checked' : ''}>
@@ -1022,8 +1054,8 @@ function addDetails() {
         ${runtimeCards('arch-add-runtime', a.runtime)}</div>
       <div class="field"><span class="field__label">What should it be?</span>
         <div class="netcards netcards--two">
-          ${firstServer ? kindCard('register', 'The first server: the primary', 'It becomes the primary. If PostgreSQL is not installed yet, Setup installs it next.') : a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
-          ${firstServer ? '' : kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
+          ${firstServer ? kindCard('register', 'The first server', 'Added as it is. Next we look at what is on it; if PostgreSQL is not there yet, the setup installs it.') : building ? kindCard('register', 'Part of the cluster', 'Added as it is. The setup then makes it a standby copy, or uses the database already on it.') : a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
+          ${firstServer || building ? '' : kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
         </div></div>
       <div class="formgrid formgrid--two">
         ${a.runtime !== 'host' ? `
@@ -1104,10 +1136,11 @@ async function addSubmit(form) {
       if (!body.pg_cluster || body.runtime !== 'host') delete body.pg_cluster;
       await jpost('/api/nodes', body);
       const wasFirst = !((arch.data || {}).nodes || []).length;
-      toast(wasFirst ? `${p.name} is the primary - Setup takes it from here` : `${p.name} is in the topology`, 'ok');
+      const building = !!(state.setup && state.setup.info && !state.setup.info.configured);
+      toast(building ? `${p.name} is added - now we look at what is on it` : `${p.name} is in the topology`, 'ok');
       closeDrawer();
+      if (wasFirst || building) location.hash = '#/setup';
       await refreshAll();
-      if (wasFirst) { location.hash = '#/setup'; if (typeof loadSetup === 'function') loadSetup(); }
     } else {
       const { runtime, service, ...rp } = p;
       a.plan = await jpost('/api/replicas/plan', rp);
@@ -1164,8 +1197,8 @@ function poolSetupView() {
     form = `
       <form class="formgrid" id="arch-pool-connect" autocomplete="off">
         <div class="formgrid formgrid--two">
-          <label class="field"><span class="field__label">Address</span><input class="field__input" name="host" list="arch-hosts" spellcheck="false" required></label>
-          <label class="field"><span class="field__label">Port</span><input class="field__input" name="port" value="6432" inputmode="numeric"></label>
+          <label class="field"><span class="field__label">Address</span><input class="field__input" name="host" list="arch-hosts" value="${esc(p.host || '')}" spellcheck="false" required></label>
+          <label class="field"><span class="field__label">Port</span><input class="field__input" name="port" value="${esc(p.port || 6432)}" inputmode="numeric"></label>
           <label class="field"><span class="field__label">Admin database</span><input class="field__input" name="admin_db" value="pgdog_admin" spellcheck="false"></label>
           <label class="field"><span class="field__label">Admin user</span><input class="field__input" name="admin_user" value="pgdog_admin" spellcheck="false"></label>
           <label class="field field--wide"><span class="field__label">Admin password <span class="hint">(optional, stored in the pgpass file only)</span></span>
@@ -1294,6 +1327,11 @@ function archClick(ev) {
   if ((b = hit('[data-arch-back]'))) { arch.add.step = b.getAttribute('data-arch-back'); renderDrawer(); return true; }
   if ((b = hit('#btn-arch-key-upload'))) { uploadKey(b); return true; }
   if ((b = hit('#btn-arch-check'))) { checkConnection(b); return true; }
+  if ((b = hit('#btn-arch-read-anyway'))) {
+    busy(b, true);
+    readServer().catch((err) => { arch.add.error = err.message; }).finally(() => renderDrawer());
+    return true;
+  }
   if ((b = hit('#btn-arch-access-go'))) { installKey(b); return true; }
   if (hit('#btn-arch-replica-go')) {
     const a = arch.add;
@@ -1339,21 +1377,7 @@ async function archSubmit(ev) {
   if (form.id === 'arch-edit') { ev.preventDefault(); saveNode(form); return; }
   if (form.id === 'arch-add-addr') {
     ev.preventDefault();
-    const f = new FormData(form);
-    const a = arch.add;
-    a.host = String(f.get('host') || '').trim();
-    a.ssh_user = String(f.get('ssh_user') || 'root').trim() || 'root';
-    a.error = null;
-    const btn = form.querySelector('[type="submit"]');
-    busy(btn, true);
-    try {
-      const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
-      Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
-        network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
-    } catch (err) {
-      a.error = err.message;
-    }
-    renderDrawer();
+    connectAndRead(form.querySelector('[type="submit"]'));
     return;
   }
   if (form.id === 'arch-add-form') { ev.preventDefault(); addSubmit(form); return; }

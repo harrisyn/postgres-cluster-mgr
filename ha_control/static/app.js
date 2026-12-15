@@ -1756,6 +1756,9 @@ function startActivityPoll() {
 state.setup = {
   info: null, form: null, detected: null, plan: null, job: null,
   poll: null, busy: false, error: null,
+  scan: null, scanKey: null, scanning: false, scanError: null,
+  pick: null, where: null,
+  manual: { node: '', port: '5432', runtime: 'host', service: '' },
 };
 
 function setupDefaults(info) {
@@ -1771,6 +1774,8 @@ function setupDefaults(info) {
     control_cidrs: '',
     app_cidrs: '',
     pooler_on: false,
+    pooler_choice: '',
+    cidrTouched: false,
     pooler: { host: '', port: '6432', image: 'ghcr.io/pgdogdev/pgdog:', app_user: '', app_database: '' },
   };
 }
@@ -1780,9 +1785,13 @@ async function loadSetup() {
     const info = await api('/api/setup');
     state.setup.info = info;
     if (!state.setup.form) state.setup.form = setupDefaults(info);
+    if (!state.setup.manual.node && (info.nodes || []).length) state.setup.manual.node = info.nodes[0].name;
     if (!info.configured && !currentPage()) location.hash = '#/setup';
     setBadge('setup', info.configured ? 0 : 1, true);
     renderSetup();
+    // First visit with servers already added: look at them straight away.
+    if (!info.configured && (info.nodes || []).length && !state.setup.scan && !state.setup.scanning
+        && !state.setup.scanError) setupScan(null, true);
   } catch (err) {
     if (err.status !== 401) toast(err.message, 'bad');
   }
@@ -1839,113 +1848,550 @@ function renderDetected(d) {
     </div>`;
 }
 
+/* The guided path. Each step says what it is for in plain words, shows
+   what is already done, and opens only when the one before it is done:
+
+     1  the basics          readiness (the store, the passfile, our key)
+     2  your servers        added through the same drawer as the tree:
+                            address, how to get in, test the connection
+     3  what is on them     a read-only look at every server
+     4  your database       keep or upgrade what was found, or install
+     5  standby copies      which servers become replicas
+     6  PgDog               connect the one we found, install one, or skip
+     7  who may connect     prefilled with the address we came from
+     8  review and run                                                   */
+
+const STEP_TITLES = [
+  ['basics', 'Check the basics'],
+  ['servers', 'Add your servers'],
+  ['found', 'See what is on them'],
+  ['database', 'Your database'],
+  ['replicas', 'Standby copies'],
+  ['pooler', 'Connection pooler'],
+  ['access', 'Who may connect'],
+  ['review', 'Review and build'],
+];
+
+function nodesKey(info) {
+  return (info.nodes || []).map((n) => `${n.name}@${n.host}:${n.port}${n.primary ? '*' : ''}`).join(',');
+}
+
+function setupProgress(info, st) {
+  const f = st.form;
+  const scan = st.scan && st.scanKey === nodesKey(info) ? st.scan : null;
+  const basics = (info.checks || []).filter((c) => c.key !== 'topology');
+  const basicsOk = basics.every((c) => c.ok || !c.blocking) && sharedKeyOk(info);
+  const dbOk = info.configured || (f.mode === 'new' && !!f.version)
+    || (f.mode === 'existing' && !!st.detected && !st.detected.in_recovery);
+  const done = {
+    basics: basicsOk,
+    servers: (info.nodes || []).length > 0,
+    found: info.configured || (!!scan && scan.state !== 'unreachable'),
+    database: dbOk,
+    replicas: dbOk,
+    pooler: dbOk,
+    access: info.configured || !!String(f.control_cidrs || '').trim(),
+    review: info.configured,
+  };
+  let current = STEP_TITLES.findIndex(([k]) => !done[k]);
+  if (current < 0) current = STEP_TITLES.length - 1;
+  return { done, current, scan, basics };
+}
+
+function sharedKeyOk(info) {
+  const c = (info.checks || []).find((x) => x.key === 'shared_key');
+  return !c || c.ok;
+}
+
+function renderStepper(prog) {
+  const el = $('#setup-stepper');
+  if (!el) return;
+  el.innerHTML = `<ol class="stepper__list">${STEP_TITLES.map(([k, title], i) => {
+    const fin = prog.done[k] && i < prog.current;
+    const cls = fin ? 'is-done' : (i === prog.current ? 'is-current' : '');
+    return `<li class="stepper__item ${cls}"><a href="#/setup" data-setup-goto="${esc(k)}"><span class="stepper__dot">${fin ? '✓' : i + 1}</span><span class="stepper__label">${esc(title)}</span></a></li>`;
+  }).join('')}</ol>`;
+}
+
+function jstep(i, key, prog, lede, body) {
+  const [, title] = STEP_TITLES[i];
+  const state = i > prog.current ? 'is-next' : (i === prog.current ? 'is-current' : (prog.done[key] ? 'is-done' : ''));
+  const open = i <= prog.current;
+  return `
+    <section class="jstep ${state}" id="setup-step-${esc(key)}">
+      <header class="jstep__head">
+        <span class="jstep__num">${state === 'is-done' ? '✓' : i + 1}</span>
+        <div>
+          <h3 class="jstep__title">${esc(title)}</h3>
+          ${open ? `<p class="jstep__lede">${lede}</p>` : '<p class="jstep__lede">Opens when the step before it is done.</p>'}
+        </div>
+      </header>
+      ${open ? `<div class="jstep__body">${body}</div>` : ''}
+    </section>`;
+}
+
+function errBox(title, msg) {
+  return msg ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">${esc(title)}</h3></div><p class="blocked__msg">${esc(msg)}</p></div>` : '';
+}
+
+/* --- step 1 --- */
+function basicsBody(prog, info) {
+  if (prog.done.basics && prog.current > 0) {
+    const notes = prog.basics.filter((c) => !c.ok);
+    return `<p class="saybox saybox--ok">Everything the control plane needs is in place.</p>
+      ${notes.length ? `<ul class="ticks">${notes.map((c) => `<li class="is-warn"><span><b>${esc(c.label)}</b> — ${esc(c.detail)}</span></li>`).join('')}</ul>` : ''}`;
+  }
+  const rows = prog.basics.map((c) => `
+    <li class="${c.ok ? '' : (c.blocking ? 'is-bad' : 'is-warn')}">
+      <span><b>${esc(c.label)}</b> — ${esc(c.detail)}</span>
+    </li>`).join('');
+  const needKey = !sharedKeyOk(info);
+  return `<ul class="ticks">${rows}</ul>
+    ${needKey && !state.readOnly ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-sharedkey">Create the control plane's key</button>
+      <span class="hint">A new key pair, made here. The private half never leaves the encrypted store.</span></div>` : ''}`;
+}
+
+/* --- step 2 --- */
+function serverRows(info, scan) {
+  const byName = {};
+  ((scan && scan.servers) || []).forEach((s) => { byName[s.name] = s; });
+  return (info.nodes || []).map((n) => {
+    const s = byName[n.name];
+    return `
+      <div class="srv">
+        <div class="srv__id"><b>${esc(n.name)}</b> <code>${esc(n.host)}</code>${n.primary && (scan || info.configured) ? ' <span class="chip chip--sm chip--primary">primary</span>' : ''}</div>
+        <div class="srv__what">${s ? serverFinding(s) : '<span class="hint">not looked at yet</span>'}</div>
+        <button class="btn btn--ghost btn--sm" type="button" data-setup-edit="${esc(n.name)}">Edit</button>
+      </div>`;
+  }).join('');
+}
+
+function serversBody(info, scan) {
+  const n = (info.nodes || []).length;
+  return `
+    ${n ? `<div class="srvlist">${serverRows(info, scan)}</div>` : `
+    <div class="emptybox">
+      <p><b>Start with the server that holds your database today.</b> Starting from scratch? Any server will do: a brand-new one with nothing installed is fine, PostgreSQL is installed for you.</p>
+      <p class="hint">You need its address and a way in the first time: a password (used once), a private key, or our key if it is already there. We test the connection before anything else.</p>
+    </div>`}
+    ${state.readOnly ? '' : `<div class="actions actions--start">
+      <button class="btn ${n ? 'btn--secondary' : 'btn--primary'} btn--sm" type="button" id="btn-setup-add">${n ? 'Add another server' : 'Add your first server'}</button>
+      ${n === 1 ? '<span class="hint">One server works. A second one gives you a standby copy that can take over.</span>' : ''}
+    </div>`}`;
+}
+
+/* --- step 3 --- */
+function instText(i) {
+  const where = {
+    host: `PostgreSQL ${esc(i.version)} (${esc(i.cluster)}) on port ${esc(i.port)}`,
+    container: `a PostgreSQL container <code>${esc(i.name)}</code>${i.port ? ` on port ${esc(i.port)}` : ''}`,
+    swarm: `a PostgreSQL Swarm service <code>${esc(i.name)}</code>${i.port ? ` on port ${esc(i.port)}` : ''}`,
+    process: `PostgreSQL started by hand from <code>${esc(i.data_dir)}</code>`,
+    port: `something answering on port ${esc(i.port)}`,
+  }[i.where] || 'PostgreSQL';
+  const role = {
+    primary: '<span class="chip chip--sm chip--ok">accepts writes</span>',
+    replica: '<span class="chip chip--sm">standby copy</span>',
+    stopped: '<span class="chip chip--sm chip--warn">stopped</span>',
+    unknown: '<span class="chip chip--sm chip--warn">not sure what it is</span>',
+  }[i.role] || '';
+  return `${where} ${role}`;
+}
+
+function serverFinding(s) {
+  if (!s.reachable) return `<span class="srv__bad">Could not sign in: ${esc(s.error || 'no answer')}</span>`;
+  const bits = (s.instances || []).map(instText);
+  if (!bits.length && (s.installed || []).length) bits.push(`PostgreSQL ${esc(s.installed.join(', '))} installed, nothing running`);
+  if (s.pgdog && s.pgdog.running) bits.push(`PgDog running${s.pgdog.port ? ` on port ${esc(s.pgdog.port)}` : ''}`);
+  if (s.blank) bits.push('Nothing installed yet <span class="chip chip--sm chip--info">ready for a fresh install</span>');
+  return `${bits.join('<br>') || 'Nothing we recognise'}<span class="hint srv__os">${esc(s.os || '')}</span>`;
+}
+
+function foundBody(info, st, scan) {
+  if (info.configured && !scan) return `<p class="hint">Your cluster is built. Look again whenever you add a server.</p>
+    <div class="actions actions--start"><button class="btn btn--secondary btn--sm" type="button" id="btn-setup-scan">Look at my servers</button></div>`;
+  return `
+    ${scan ? `<p class="saybox saybox--${scan.state === 'unreachable' ? 'bad' : 'ok'}">${esc(scan.summary)}</p>` : '<p>We sign in to each server and only look: nothing is installed, started or changed.</p>'}
+    ${scan && scan.unreachable.length && scan.state !== 'unreachable' ? `<p class="hint">We could not sign in to ${esc(scan.unreachable.join(', '))}. Fix it with <b>Edit</b> above, then look again.</p>` : ''}
+    ${errBox('Could not look', st.scanError)}
+    <div class="actions actions--start"><button class="btn ${scan ? 'btn--secondary' : 'btn--primary'} btn--sm" type="button" id="btn-setup-scan">${st.scanning ? 'Looking…' : (scan ? 'Look again' : 'Look at my servers')}</button></div>`;
+}
+
+/* --- step 4 --- */
+function candidateLabel(c) {
+  return `<b>${esc(c.node)}</b> · ${instText(c)}`;
+}
+
+function databaseBody(info, st, scan) {
+  const f = st.form;
+  if (info.configured) return `<p>PostgreSQL ${esc(info.pg_version)} runs on <b>${esc(info.primary)}</b>, with verify-full TLS.</p>`;
+  if (!scan) return '';
+  const primary = (info.nodes || []).find((n) => n.primary) || {};
+  let lead = '';
+  if (scan.state === 'found_primary') {
+    const p = scan.primary;
+    if (scan.primary_needs_update) {
+      return `<p>The database that accepts writes is on <b>${esc(p.node)}</b>${p.port ? ` (port ${esc(p.port)})` : ''}. We will treat that server as the primary.</p>
+        <div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" data-setup-primary="${esc(p.node)}" data-port="${esc(p.port || '')}">Use ${esc(p.node)} as the primary</button></div>`;
+    }
+    lead = `<p>Your database is on <b>${esc(p.node)}</b>. We connect to it to read its version, size and settings, then you choose to keep it as it is or upgrade it.</p>`;
+    return lead + existingBody(st, primary);
+  }
+  if (scan.state === 'ask_which' && st.where !== 'install') {
+    const opts = scan.candidates.map((c, i) => `
+      <label class="choice${String(st.pick) === String(i) ? ' is-on' : ''}"><input type="radio" name="setup-pick" value="${i}" ${String(st.pick) === String(i) ? 'checked' : ''} data-setup-pick="${i}">
+        <span class="choice__title">${candidateLabel(c)}</span>
+        <p class="choice__desc">${c.where === 'port' ? 'We can see the port but not what is behind it.' : 'This is where my applications write.'}</p></label>`).join('');
+    return `<p>Which one is the main database, the one your applications write to?</p>
+      <div class="choices choices--one">${opts}
+        <label class="choice${st.where === 'install' ? ' is-on' : ''}"><input type="radio" name="setup-pick" value="install" data-setup-pick="install">
+          <span class="choice__title">None of these. Install a fresh PostgreSQL</span>
+          <p class="choice__desc">What is running there is left alone; the new one gets its own port.</p></label>
+      </div>
+      ${st.pick !== null && st.pick !== undefined && st.pick !== 'install' ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-usepick">That is my main database</button></div>` : ''}`;
+  }
+  if (scan.state === 'only_replicas') {
+    return `<p>We only found standby copies (${esc(scan.standbys.map((s) => s.node).join(', '))}). They follow a primary on a server you have not added yet.</p>
+      <div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-add">Add the primary's server</button></div>`;
+  }
+  // Nothing found (or the operator chose to install).
+  const where = st.where || 'install';
+  const card = (k, title, desc) => `
+    <label class="choice${where === k ? ' is-on' : ''}"><input type="radio" name="setup-where" value="${k}" ${where === k ? 'checked' : ''} data-setup-where="${k}">
+      <span class="choice__title">${esc(title)}</span><p class="choice__desc">${esc(desc)}</p></label>`;
+  let more = '';
+  if (where === 'install') {
+    if (f.mode !== 'new') { f.mode = 'new'; }
+    more = `
+      <label class="field">
+        <span class="field__label">PostgreSQL version</span>
+        <select class="field__input" data-setup="version">${verOptions(info, f.version)}</select>
+      </label>
+      <p class="hint">Installed from the official PostgreSQL packages on <b>${esc(primary.name || 'the first server')}</b>${(info.nodes || []).length > 1 ? ' and on every server you make a standby copy' : ''}. The newest supported version is picked for you.</p>`;
+  } else if (where === 'elsewhere') {
+    more = `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-add">Add that server</button></div>`;
+  } else if (where === 'different') {
+    const opts = (info.nodes || []).map((n) => `<option value="${esc(n.name)}" ${st.manual.node === n.name ? 'selected' : ''}>${esc(n.name)} (${esc(n.host)})</option>`).join('');
+    more = `
+      <div class="formgrid formgrid--two">
+        <label class="field"><span class="field__label">Which server</span><select class="field__input" data-setup-manual="node">${opts}</select></label>
+        <label class="field"><span class="field__label">Port</span><input class="field__input" data-setup-manual="port" value="${esc(st.manual.port)}" inputmode="numeric" placeholder="5432"></label>
+        <label class="field"><span class="field__label">How it runs</span><select class="field__input" data-setup-manual="runtime">
+          <option value="host" ${st.manual.runtime === 'host' ? 'selected' : ''}>Installed on the server</option>
+          <option value="container" ${st.manual.runtime === 'container' ? 'selected' : ''}>In a Docker container</option>
+          <option value="swarm" ${st.manual.runtime === 'swarm' ? 'selected' : ''}>As a Docker Swarm service</option></select></label>
+        ${st.manual.runtime !== 'host' ? `<label class="field"><span class="field__label">Container or service name</span><input class="field__input" data-setup-manual="service" value="${esc(st.manual.service)}" spellcheck="false" placeholder="postgres"></label>` : ''}
+      </div>
+      <div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-manual">Save and look again</button></div>`;
+  }
+  return `
+    ${scan.state === 'ask_which' ? '' : '<p>We did not find a running PostgreSQL. Where is your database?</p>'}
+    <div class="choices choices--one">
+      ${card('install', 'There is none yet. Install it for me', 'The usual choice for new servers. You pick the version; the rest is done for you.')}
+      ${card('elsewhere', 'It is on a server I have not added', 'Add that server, and we look at it too.')}
+      ${card('different', 'It is on one of these servers, but set up differently', 'A different port, or inside a Docker container. Tell us where.')}
+    </div>
+    ${more}`;
+}
+
+function verOptions(info, sel, min) {
+  const versions = (info.versions && info.versions.versions) || [];
+  return versions.filter((v) => !min || v.major > min).map((v) =>
+    `<option value="${esc(v.major)}" ${String(sel) === String(v.major) ? 'selected' : ''}>PostgreSQL ${esc(v.major)} (latest ${esc(v.latest)}, supported until ${esc(v.eol || '?')})${v.major === info.versions.recommended ? ' — recommended' : ''}</option>`).join('');
+}
+
+function existingBody(st, primary) {
+  const f = st.form;
+  if (f.mode !== 'existing') f.mode = 'existing';
+  const d = st.detected;
+  const major = d ? d.major : null;
+  return `
+    <div class="actions actions--start" style="margin-top:0">
+      <button class="btn ${d ? 'btn--ghost' : 'btn--primary'} btn--sm" type="button" id="btn-setup-detect">${d ? 'Read it again' : `Connect to ${esc(primary.name || 'the primary')}`}</button>
+    </div>
+    ${errBox('Could not connect', st.detectError)}
+    ${st.detectError ? '<p class="hint">The control plane signs in to PostgreSQL with its admin login. If the database has a password, add it on the Credentials page (or the pgpass file), then try again.</p>' : ''}
+    ${renderDetected(d)}
+    ${d && d.in_recovery ? '<p class="saybox saybox--bad">This one is a standby copy, not the primary. Pick the server that accepts writes.</p>' : ''}
+    ${d && !d.in_recovery ? `
+    <div class="choices">
+      ${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major}`, 'Leave the database as it is. New servers get the same version.')}
+      ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back.')}
+    </div>
+    ${f.action === 'upgrade' ? `
+    <div class="formrow formrow--2">
+      <label class="field">
+        <span class="field__label">Upgrade to</span>
+        <select class="field__input" data-setup="upgrade_to">${verOptions(st.info, f.upgrade_to || '', major)}</select>
+      </label>
+      <label class="field">
+        <span class="field__label">How</span>
+        <select class="field__input" data-setup="upgrade_method">
+          <option value="upgrade" ${f.upgrade_method === 'upgrade' ? 'selected' : ''}>Copy (safest; needs room for a second copy)</option>
+          <option value="clone" ${f.upgrade_method === 'clone' ? 'selected' : ''}>Clone (near-instant on XFS/Btrfs reflinks)</option>
+          <option value="dump" ${f.upgrade_method === 'dump' ? 'selected' : ''}>Dump and restore (slowest; pause writes)</option>
+        </select>
+      </label>
+    </div>` : ''}` : ''}`;
+}
+
+/* --- step 5 --- */
+function replicasBody(info, st) {
+  const f = st.form;
+  const others = (info.nodes || []).filter((n) => !n.primary);
+  const primary = (info.nodes || []).find((n) => n.primary) || {};
+  st.replicaSeen = st.replicaSeen || {};
+  others.forEach((n) => {
+    if (!st.replicaSeen[n.name]) { st.replicaSeen[n.name] = true; if (!f.replicas.includes(n.name)) f.replicas.push(n.name); }
+  });
+  f.replicas = f.replicas.filter((r) => others.some((n) => n.name === r));
+  if (!others.length) {
+    return `<p>With one server there is no standby. If it fails, the database is down until it is back.</p>
+      ${state.readOnly ? '' : '<div class="actions actions--start"><button class="btn btn--secondary btn--sm" type="button" id="btn-setup-add">Add a server for a standby copy</button><span class="hint">Or carry on; you can add one later.</span></div>'}`;
+  }
+  return `<p>Each server ticked here gets a live copy of ${esc(primary.name)} that can take over if it fails.</p>
+    <div class="checkrow" style="flex-wrap:wrap">${others.map((n) => `
+      <label class="check"><input type="checkbox" data-setup-replica="${esc(n.name)}" ${f.replicas.includes(n.name) ? 'checked' : ''}> ${esc(n.name)} <span class="hint" style="margin:0">${esc(n.host)}</span></label>`).join('')}</div>
+    <p class="hint">Same PostgreSQL version, copied over an encrypted (verify-full TLS) connection.</p>`;
+}
+
+/* --- step 6 --- */
+function poolerBody(info, st, scan) {
+  const f = st.form;
+  if (info.pooler) return `<p>PgDog at <code>${esc(info.pooler.host)}:${esc(info.pooler.port)}</code> is connected.</p>`;
+  const found = (scan && scan.pgdog) || [];
+  const p = f.pooler;
+  const hosts = [...new Set((info.nodes || []).map((n) => n.host))];
+  const choiceP = (k, title, desc) => `
+    <label class="choice${f.pooler_choice === k ? ' is-on' : ''}"><input type="radio" name="pooler_choice" value="${k}" ${f.pooler_choice === k ? 'checked' : ''} data-setup="pooler_choice">
+      <span class="choice__title">${esc(title)}</span><p class="choice__desc">${esc(desc)}</p></label>`;
+  return `
+    <p>PgDog sits in front of the database. Your applications connect to it, and it sends writes to the primary and spreads reads over the standbys. After a switch it follows the new primary, so the applications keep the same address.</p>
+    ${found.length ? `<p class="saybox saybox--ok">We found PgDog running on <b>${esc(found[0].node)}</b>${found[0].port ? `, port ${esc(found[0].port)}` : ''}.</p>` : ''}
+    <div class="choices">
+      ${found.length ? choiceP('connect', 'Use the PgDog we found', 'We connect to its admin console and keep its list of databases up to date.') : ''}
+      ${choiceP('install', 'Install PgDog for me', 'On one of your servers, locked down, with TLS on both sides.')}
+      ${choiceP('skip', 'Not now', 'Applications connect straight to the primary. You can add PgDog later.')}
+    </div>
+    ${f.pooler_choice === 'connect' && found.length ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-pgdog-connect" data-host="${esc(found[0].host)}" data-port="${esc(found[0].port || 6432)}">Connect PgDog</button></div>` : ''}
+    ${f.pooler_choice === 'install' ? `
+    <div class="formgrid formgrid--two">
+      <label class="field"><span class="field__label">Which server</span>
+        <select class="field__input" data-setup-pooler="host"><option value="">Choose…</option>${hosts.map((h) => `<option value="${esc(h)}" ${p.host === h ? 'selected' : ''}>${esc(h)}</option>`).join('')}</select></label>
+      <label class="field"><span class="field__label">Port</span>
+        <input class="field__input" data-setup-pooler="port" value="${esc(p.port)}" inputmode="numeric"></label>
+      <label class="field"><span class="field__label">Application login</span>
+        <input class="field__input" data-setup-pooler="app_user" value="${esc(p.app_user)}" placeholder="app" spellcheck="false"></label>
+      <label class="field"><span class="field__label">Application database</span>
+        <input class="field__input" data-setup-pooler="app_database" value="${esc(p.app_database)}" placeholder="app" spellcheck="false"></label>
+      <label class="field field--wide"><span class="field__label">PgDog image (a pinned release)</span>
+        <input class="field__input" data-setup-pooler="image" value="${esc(p.image)}" spellcheck="false"></label>
+    </div>
+    <p class="hint">The login gets a generated password, kept in the credential store. If the database does not exist it is created for that login.</p>` : ''}`;
+}
+
+/* --- step 7 --- */
+function accessBody(st, scan) {
+  const f = st.form;
+  const sug = scan && scan.suggested_control_cidr;
+  if (sug && !f.control_cidrs && !f.cidrTouched) f.control_cidrs = sug;
+  return `
+    <p>Only these addresses may reach the database, and only over TLS with a password. Everything else is refused.</p>
+    <div class="formrow formrow--2">
+      <label class="field"><span class="field__label">This control plane</span>
+        <input class="field__input" data-setup="control_cidrs" value="${esc(f.control_cidrs)}" placeholder="10.0.0.10/32" spellcheck="false"></label>
+      <label class="field"><span class="field__label">Your applications <span class="hint">(optional)</span></span>
+        <input class="field__input" data-setup="app_cidrs" value="${esc(f.app_cidrs)}" placeholder="10.0.2.0/24" spellcheck="false"></label>
+    </div>
+    ${sug ? `<p class="hint">Filled in with the address your servers see us coming from (${esc(sug)}). The servers always reach each other.</p>` : '<p class="hint">Write an address with /32 for one machine, or a network like 10.0.2.0/24.</p>'}`;
+}
+
+/* --- step 8 --- */
+function reviewBody(info, st) {
+  if (info.configured) {
+    return `<p>Your cluster is built. Run the setup again to add standby copies or the pooler; every step checks before it changes, so it is safe to repeat.</p>
+      <div class="actions actions--start">
+        <button class="btn btn--secondary btn--sm" type="button" id="btn-setup-review">Review the plan again</button>
+        <a class="btn btn--ghost btn--sm" href="#/monitoring">Go to monitoring</a></div>`;
+  }
+  return `<p>Nothing has run yet. Next you see every step that will run, in order, and confirm it.</p>
+    <div class="actions actions--start"><button class="btn btn--primary" type="button" id="btn-setup-review">Review the plan</button></div>`;
+}
+
 function renderSetup() {
   const panel = $('#panel-setup');
   const body = $('#setup-body');
   const st = state.setup;
   const info = st.info;
-  if (!info) return;
+  if (!info || !body) return;
   panel.hidden = false;
+  const label = $('#nav-setup-label');
+  if (label) label.textContent = info.configured ? 'Setup' : 'Get started';
+  PAGES.setup[1] = info.configured ? 'Setup' : 'Get started';
+  PAGES.setup[0] = 'Cluster';
+  if (currentPage() === 'setup') showPage('setup');
   $('#setup-note').textContent = info.configured
-    ? `Configured: PostgreSQL ${info.pg_version}, verify-full TLS. Re-run it to add replicas or the pooler.`
-    : 'Install or adopt PostgreSQL, harden it, add replicas and the pooler';
+    ? `Built: PostgreSQL ${info.pg_version} on ${info.primary}, verify-full TLS. Come back here to grow it.`
+    : 'Add your servers; we look at what is on them and take it from there';
+  const prog = setupProgress(info, st);
+  renderStepper(prog);
+  renderArchBanner(info, prog);
 
   if (st.job) { body.innerHTML = renderSetupJob(st.job); return; }
   if (st.plan) { body.innerHTML = renderSetupPlan(st.plan); return; }
 
+  const scan = prog.scan;
   const f = st.form;
-  const primary = (info.nodes || []).find((n) => n.primary) || {};
-  const others = (info.nodes || []).filter((n) => !n.primary);
-  const versions = (info.versions && info.versions.versions) || [];
-  const verOptions = (sel, min) => versions.filter((v) => !min || v.major > min).map((v) =>
-    `<option value="${esc(v.major)}" ${String(sel) === String(v.major) ? 'selected' : ''}>PostgreSQL ${esc(v.major)} (latest ${esc(v.latest)}, supported until ${esc(v.eol || '?')})${v.major === info.versions.recommended ? ' — recommended' : ''}</option>`).join('');
-
-  let modeBody = '';
-  if (f.mode === 'new') {
-    modeBody = `
-      <label class="field">
-        <span class="field__label">Version to install on every node</span>
-        <select class="field__input" data-setup="version">${verOptions(f.version)}</select>
-      </label>`;
-  } else if (f.mode === 'existing') {
-    const d = st.detected;
-    const major = d ? d.major : null;
-    modeBody = `
-      <div class="actions" style="margin-top:0">
-        <button class="btn btn--primary btn--sm" type="button" id="btn-setup-detect">${d ? 'Detect again' : `Connect to ${esc(primary.name)} and detect`}</button>
-      </div>
-      ${st.detectError ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Could not connect</h3></div><p class="blocked__msg">${esc(st.detectError)}</p></div>` : ''}
-      ${renderDetected(d)}
-      ${d ? `
-      <div class="choices">
-        ${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major}`, 'Leave the database as it is; new nodes are installed with the same version.')}
-        ${choice('action', 'upgrade', f.action, 'Upgrade side by side', 'Install a newer version next to it on a spare port, copy everything with pg_upgrade, swap the ports and restart. The old cluster stays, stopped, for rollback.')}
-      </div>
-      ${f.action === 'upgrade' ? `
-      <div class="formrow formrow--2">
-        <label class="field">
-          <span class="field__label">Upgrade to</span>
-          <select class="field__input" data-setup="upgrade_to">${verOptions(f.upgrade_to || '', major)}</select>
-        </label>
-        <label class="field">
-          <span class="field__label">How</span>
-          <select class="field__input" data-setup="upgrade_method">
-            <option value="upgrade" ${f.upgrade_method === 'upgrade' ? 'selected' : ''}>Copy (safest; needs room for a second copy)</option>
-            <option value="clone" ${f.upgrade_method === 'clone' ? 'selected' : ''}>Clone (near-instant on XFS/Btrfs reflinks)</option>
-            <option value="dump" ${f.upgrade_method === 'dump' ? 'selected' : ''}>Dump and restore (slowest; pause writes)</option>
-          </select>
-        </label>
-      </div>` : ''}` : ''}`;
-  }
-
-  const replicaBody = others.length
-    ? `<div class="checkrow" style="flex-wrap:wrap">${others.map((n) => `
-        <label class="check"><input type="checkbox" data-setup-replica="${esc(n.name)}" ${f.replicas.includes(n.name) ? 'checked' : ''}> ${esc(n.name)} <span class="hint" style="margin:0">${esc(n.host)}:${esc(n.port)}</span></label>`).join('')}</div>
-       <p class="hint">Each one is installed with the same version and cloned from ${esc(primary.name)} over verify-full TLS. To add a host, define it in Nodes first.</p>`
-    : '<p class="hint">Only the primary is defined. Add replica hosts in the Nodes panel to clone them here, or carry on with a single node.</p>';
-
-  const p = f.pooler;
-  const poolerBody = `
-    <label class="check"><input type="checkbox" data-setup="pooler_on" ${f.pooler_on ? 'checked' : ''}> Put PgDog in front of the cluster</label>
-    ${f.pooler_on ? `
-    <div class="formgrid formgrid--two">
-      <label class="field"><span class="field__label">Pooler host</span>
-        <input class="field__input" data-setup-pooler="host" value="${esc(p.host)}" placeholder="10.0.0.9" autocomplete="off" spellcheck="false"></label>
-      <label class="field"><span class="field__label">Port</span>
-        <input class="field__input" data-setup-pooler="port" value="${esc(p.port)}" inputmode="numeric"></label>
-      <label class="field"><span class="field__label">Image (pinned tag or digest)</span>
-        <input class="field__input" data-setup-pooler="image" value="${esc(p.image)}" spellcheck="false"></label>
-      <label class="field"><span class="field__label">Application login</span>
-        <input class="field__input" data-setup-pooler="app_user" value="${esc(p.app_user)}" placeholder="app" spellcheck="false"></label>
-      <label class="field"><span class="field__label">Application database</span>
-        <input class="field__input" data-setup-pooler="app_database" value="${esc(p.app_database)}" placeholder="app" spellcheck="false"></label>
-    </div>
-    <p class="hint">The login gets a generated password (kept in the credential store). If the database does not exist it is created and owned by that login.</p>` : ''}`;
-
-  const ready = info.ready;
+  if (f.pooler_choice === 'install') f.pooler_on = true; else f.pooler_on = false;
   body.innerHTML = `
-    <div class="setup">
-      ${setupStep(1, 'Is everything in place?', renderSetupReadiness(info)
-        + (ready ? '' : '<p class="hint">Fix the items marked ✕ before running the setup. You can still answer the questions and review the plan.</p>'))}
-      ${setupStep(2, `Is there already a PostgreSQL database on ${primary.name || 'the primary'}?`, `
-        <div class="choices">
-          ${choice('mode', 'new', f.mode, 'No, build a new cluster', `Install PostgreSQL on ${primary.name || 'the primary'} and every replica from the official PGDG packages.`)}
-          ${choice('mode', 'existing', f.mode, 'Yes, start from it', `Connect to ${primary.name || 'the primary'} (${primary.host || ''}), see its version and how far behind it is, then keep or upgrade it.`)}
-        </div>
-        ${modeBody}`)}
-      ${f.mode ? setupStep(3, 'Which nodes become replicas?', replicaBody) : ''}
-      ${f.mode ? setupStep(4, 'Who may connect?', `
-        <div class="formrow formrow--2">
-          <label class="field"><span class="field__label">Control plane address (CIDR) — required</span>
-            <input class="field__input" data-setup="control_cidrs" value="${esc(f.control_cidrs)}" placeholder="10.0.0.10/32" spellcheck="false"></label>
-          <label class="field"><span class="field__label">Application networks (CIDR, optional)</span>
-            <input class="field__input" data-setup="app_cidrs" value="${esc(f.app_cidrs)}" placeholder="10.0.2.0/24" spellcheck="false"></label>
-        </div>
-        <p class="hint">pg_hba accepts only TLS and scram-sha-256, only from these networks and between the nodes. Everything else is refused.</p>`) : ''}
-      ${f.mode ? setupStep(5, 'Add a connection pooler?', poolerBody) : ''}
-      ${f.mode ? `<div class="actions"><button class="btn btn--primary" type="button" id="btn-setup-review">Review the plan</button></div>` : ''}
-      ${st.error ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Blocked</h3></div><p class="blocked__msg">${esc(st.error)}</p></div>` : ''}
+    <div class="journey__steps">
+      ${jstep(0, 'basics', prog, 'A few things the control plane needs before it can work on your servers.', basicsBody(prog, info))}
+      ${jstep(1, 'servers', prog, 'Every server that will be part of your database setup. We connect to each one as you add it.', serversBody(info, scan))}
+      ${jstep(2, 'found', prog, 'We check each server for PostgreSQL and PgDog, and which database your applications write to.', foundBody(info, st, scan))}
+      ${jstep(3, 'database', prog, 'Keep the database you have, upgrade it, or install a new one.', databaseBody(info, st, scan))}
+      ${jstep(4, 'replicas', prog, 'Copies on your other servers, ready to take over. Optional.', replicasBody(info, st))}
+      ${jstep(5, 'pooler', prog, 'One address for your applications that always finds the primary. Optional.', poolerBody(info, st, scan))}
+      ${jstep(6, 'access', prog, 'Which machines may connect to the database.', accessBody(st, scan))}
+      ${jstep(7, 'review', prog, 'See exactly what will happen, then confirm.', reviewBody(info, st))}
+      ${errBox('Blocked', st.error)}
     </div>`;
+}
+
+function renderArchBanner(info, prog) {
+  const b = $('#arch-setup-banner');
+  if (!b) return;
+  if (info.configured) { b.hidden = true; return; }
+  const [, title] = STEP_TITLES[prog.current];
+  b.hidden = false;
+  b.innerHTML = `<span><b>Setup is not finished.</b> Next: step ${prog.current + 1}, ${esc(title.toLowerCase())}.</span>
+    <a class="btn btn--primary btn--sm" href="#/setup">Continue the setup</a>`;
+}
+
+async function setupScan(button, quiet) {
+  const st = state.setup;
+  if (st.scanning) return;
+  st.scanning = true;
+  st.scanError = null;
+  if (button) busy(button, true);
+  if (!quiet) renderSetup();
+  try {
+    st.scan = await api('/api/setup/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    st.scanKey = nodesKey(st.info);
+    st.pick = null;
+    // A fresh look settles the obvious answers; the operator can still change them.
+    if (st.scan.state === 'found_primary' && !st.scan.primary_needs_update) { st.form.mode = 'existing'; st.where = null; }
+    else if (st.scan.state === 'none') { st.form.mode = 'new'; st.where = st.where || 'install'; }
+    else { st.form.mode = ''; st.detected = null; st.where = null; }
+    if ((st.scan.pgdog || []).length && !st.form.pooler_choice) st.form.pooler_choice = 'connect';
+  } catch (err) {
+    st.scanError = err.message;
+  }
+  st.scanning = false;
+  renderSetup();
+}
+
+async function setupReloadAndScan(force) {
+  const info = await api('/api/setup').catch(() => null);
+  if (!info) return;
+  const st = state.setup;
+  st.info = info;
+  if (!st.manual.node && (info.nodes || []).length) st.manual.node = info.nodes[0].name;
+  const changed = st.scanKey !== nodesKey(info);
+  if (!info.configured && (info.nodes || []).length && (force || changed)) await setupScan(null, true);
+  else renderSetup();
+}
+
+async function setupUsePrimary(node, port, extra) {
+  try {
+    if (extra) await jpost(`/api/nodes/${encodeURIComponent(node)}`, extra);
+    await jpost('/api/setup/primary', port ? { node, port: Number(port) } : { node });
+    toast(`${node} holds the primary`, 'ok');
+    state.setup.detected = null;
+    state.setup.where = null;
+    await setupReloadAndScan(true);
+    if (typeof refreshAll === 'function') refreshAll();
+  } catch (err) {
+    toast(err.message, 'bad');
+  }
+}
+
+async function setupSharedKey(button) {
+  busy(button, true);
+  try {
+    await jpost('/api/credentials/shared-key', { action: 'generate' });
+    toast('the control plane has its own key now', 'ok');
+    if (typeof loadAccess === 'function') await loadAccess();
+    if (typeof loadCredentials === 'function') loadCredentials();
+    await setupReloadAndScan();
+  } catch (err) {
+    toast(err.message, 'bad');
+    busy(button, false);
+  }
+}
+
+function setupClick(ev) {
+  const t = (sel) => ev.target.closest(sel);
+  let b;
+  if ((b = t('[data-setup-goto]'))) {
+    ev.preventDefault();
+    const el = document.getElementById(`setup-step-${b.dataset.setupGoto}`);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return true;
+  }
+  if (t('#btn-setup-add')) { openDrawer('add'); return true; }
+  if ((b = t('[data-setup-edit]'))) { openDrawer('node', b.dataset.setupEdit, 'edit'); return true; }
+  if ((b = t('#btn-setup-scan'))) { setupScan(b); return true; }
+  if ((b = t('#btn-setup-sharedkey'))) { setupSharedKey(b); return true; }
+  if ((b = t('[data-setup-primary]'))) { busy(b, true); setupUsePrimary(b.dataset.setupPrimary, b.dataset.port); return true; }
+  if ((b = t('#btn-setup-usepick'))) {
+    const c = state.setup.scan.candidates[Number(state.setup.pick)];
+    if (!c) return true;
+    busy(b, true);
+    const extra = (c.where === 'container' || c.where === 'swarm') ? { runtime: c.where, service: c.name } : null;
+    setupUsePrimary(c.node, c.port, extra);
+    return true;
+  }
+  if ((b = t('#btn-setup-manual'))) {
+    const m = state.setup.manual;
+    busy(b, true);
+    const extra = { runtime: m.runtime };
+    if (m.runtime !== 'host') extra.service = m.service;
+    setupUsePrimary(m.node, m.port || 5432, extra);
+    return true;
+  }
+  if ((b = t('#btn-setup-pgdog-connect'))) {
+    arch.pool = { mode: 'connect', host: b.dataset.host, port: b.dataset.port };
+    openDrawer('pool-setup');
+    return true;
+  }
+  return false;
+}
+
+function onJourneyInput(ev) {
+  const t = ev.target;
+  const st = state.setup;
+  if (!st.form) return false;
+  const pick = t.getAttribute('data-setup-pick');
+  const where = t.getAttribute('data-setup-where');
+  const man = t.getAttribute('data-setup-manual');
+  if (pick !== null) {
+    if (pick === 'install') { st.where = 'install'; st.pick = null; st.form.mode = 'new'; } else { st.pick = pick; st.where = null; st.form.mode = ''; }
+    renderSetup();
+    return true;
+  }
+  if (where !== null) {
+    st.where = where;
+    st.form.mode = where === 'install' ? 'new' : '';
+    renderSetup();
+    return true;
+  }
+  if (man !== null) {
+    st.manual[man] = t.value;
+    if (t.tagName === 'SELECT') renderSetup();
+    return true;
+  }
+  if (t.getAttribute('data-setup') === 'control_cidrs') st.form.cidrTouched = true;
+  return false;
 }
 
 function setupPayload() {
@@ -2565,7 +3011,12 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Confirm inputs unlock their button when the name matches exactly.
-  document.addEventListener('change', (ev) => { onSetupInput(ev); });
+  document.addEventListener('change', (ev) => {
+    if (onJourneyInput(ev)) return;
+    onSetupInput(ev);
+    // Leaving the address field settles that step.
+    if (ev.target.getAttribute && ev.target.getAttribute('data-setup') === 'control_cidrs') renderSetup();
+  });
 
   document.addEventListener('input', (ev) => {
     if (ev.target.type !== 'radio' && ev.target.type !== 'checkbox'
@@ -2810,6 +3261,7 @@ document.addEventListener('DOMContentLoaded', () => {
         .finally(() => busy(b, false));
       return;
     }
+    if (setupClick(ev)) return;
     if (sb('#btn-setup-detect')) { setupDetect(sb('#btn-setup-detect')); return; }
     if (sb('#btn-setup-review')) { setupReview(sb('#btn-setup-review')); return; }
     if (sb('#btn-setup-run')) { setupRun(sb('#btn-setup-run')); return; }

@@ -103,6 +103,80 @@ primary without ever producing two of them.
 - Still open: remove a node cleanly, synchronous replication as an
   option, monitoring rules for read copies.
 
+## Onboarding for people who are not database specialists (December 2026)
+
+The Setup page is now one guided path, with the live architecture
+beside it, instead of a questionnaire that asked about the database
+before any server was known:
+
+1. **Check the basics**: the store, the passfile, and the control
+   plane's own SSH key (created there with one click).
+2. **Add your servers**: address, how to get in the first time (our
+   key, a password used once, or an uploaded key), and a connection
+   test. A blank server with nothing installed is a normal starting
+   point.
+3. **See what is on them**: a read-only look at every server for
+   PostgreSQL (Debian clusters, containers, hand-started servers),
+   PgDog, and which database accepts writes (`pg_lsclusters` shows a
+   standby as `online,recovery`). What cannot be told apart is asked,
+   not guessed.
+4. **Your database**: keep or upgrade what was found, say where it is
+   when it was not found, or install a new one.
+5. Standby copies, 6. PgDog (connect the one found, install, or skip),
+   7. who may connect (prefilled with the address the servers see us
+   from), 8. review the plan and confirm.
+
+## Next: from high availability to performance
+
+Monitoring today covers availability: health, replication lag, slots,
+disk, certificates. The next phase makes the tool tell people how to
+make their databases faster, and offer to do it for them:
+
+- **Query and performance monitoring.** Per-database throughput,
+  latency, cache hit ratio, connections, locks and waits, long-running
+  and idle-in-transaction sessions, bloat and vacuum progress, with
+  trends next to the existing lag history.
+- **Extension recommendations.** Say which extensions would give more
+  visibility and why, with an install that goes through the usual plan
+  and typed confirmation: `pg_stat_statements` first, then
+  `auto_explain`, `pg_stat_kcache`, `pg_wait_sampling`, `pg_qualstats`
+  and `hypopg` where the packages exist. Each one shows its
+  `shared_preload_libraries` change and the restart it needs.
+- **Query review.** The slowest and most frequent statements from
+  `pg_stat_statements`, with their plans (`EXPLAIN`, never `ANALYZE`
+  on a write), sequential scans on large tables, and unused or
+  duplicate indexes.
+- **Missing indexes, found and fixed.** Candidate indexes from
+  `pg_qualstats` predicates and sequential-scan statistics, checked
+  with `hypopg` hypothetical indexes before anything is built, then
+  created with `CREATE INDEX CONCURRENTLY` on the primary as a planned,
+  confirmed operation (and a rollback: drop it).
+- **Recommendations page.** One list of "do this to speed up", each
+  with the evidence, the expected effect, the exact change, and a
+  button that previews and then applies it.
+
+## Later: scale out with PgDog sharding
+
+PgDog can shard by a key across several primaries. Long term, the
+tool plans a sharded layout (choose the key per table, the number of
+shards), provisions each shard as its own replicated cluster, moves
+data with logical replication, and configures PgDog's sharded routing.
+Every shard keeps the same failover, fencing and monitoring as a
+single cluster does today.
+
+## Later: cloud providers
+
+Today the tool sets up servers you already have (any Linux host it
+can reach over SSH). A later phase adds integrations with the
+well-known platforms (AWS, DigitalOcean, Azure first; others after
+research): given credentials with the right, narrow permissions, it
+launches right-sized instances, puts them on a private network
+together (VPC / VNet, security groups or firewalls limited to the
+cluster), attaches storage, and then runs the same guided setup on
+them. Credentials stay in the encrypted store, scoped to the least
+the provider allows, and every resource it creates is listed so it can
+be removed again.
+
 ## Security rules that every PR keeps
 
 - No plaintext secret in a file in the repo, a log line, a URL, an

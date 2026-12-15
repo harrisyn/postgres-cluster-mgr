@@ -46,6 +46,17 @@ ls -1 /usr/lib/postgresql 2>/dev/null | head -n 20 | sed 's/^/pg_installed=/'
 if command -v ss >/dev/null 2>&1; then
   ss -ltnH 2>/dev/null | awk '{print "listen=" $4}' | head -n 200
 fi
+# PostgreSQL that is not in the Debian layout: a server process with -D.
+ps -eo args 2>/dev/null | grep -E '^[^ ]*(postgres|postmaster) .*-D ' | grep -v grep | head -n 5 | sed 's/^/pg_proc=/'
+# PgDog, however it runs.
+command -v pgdog >/dev/null 2>&1 && echo "pgdog_bin=yes"
+if command -v pgrep >/dev/null 2>&1 && pgrep -x pgdog >/dev/null 2>&1; then echo "pgdog_proc=yes"; fi
+for u in /etc/systemd/system/pgdog.service /lib/systemd/system/pgdog.service; do
+  [ -e "$u" ] && echo "pgdog_unit=present" && break
+done
+# Where the control plane reached this server from (its address as the
+# server sees it), so the setup can suggest who may connect.
+echo "client=${SSH_CONNECTION%% *}"
 if command -v docker >/dev/null 2>&1; then
   echo "docker=yes"
   docker ps --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.swarm.service.name"}}' 2>/dev/null | head -n 50 | sed 's/^/container=/'
@@ -79,6 +90,24 @@ def _container(val: str) -> dict | None:
             "swarm_service": service if _NAME_RE.match(service or "") else None}
 
 
+def _pgdog_container(val: str) -> dict | None:
+    """One `docker ps` line, if it is PgDog."""
+    parts = val.split("|")
+    if len(parts) < 3 or "pgdog" not in parts[1].lower():
+        return None
+    name = parts[0].strip()
+    if not _NAME_RE.match(name):
+        return None
+    published = None
+    for m in re.finditer(r"(?:[\d.]+|\[[0-9a-f:]*\]|::)?:(\d+)->6432/tcp", parts[2]):
+        published = int(m.group(1))
+        break
+    return {"name": name, "image": parts[1].strip()[:200], "port": published}
+
+
+_DATA_DIR_RE = re.compile(r"\s-D\s+(/[A-Za-z0-9._/@+-]{1,250})")
+
+
 class DiscoverError(RuntimeError):
     """The server could not be read."""
 
@@ -99,7 +128,9 @@ def parse(out: str, target: str | None = None) -> dict:
     facts: dict = {"hostname": None, "fqdn": None, "os": None,
                    "addresses": [], "default_iface": None, "gateway": None,
                    "tailscale": None, "postgres": [], "pg_installed": [],
-                   "listening": [], "docker": False, "containers": []}
+                   "listening": [], "docker": False, "containers": [],
+                   "pg_processes": [], "pgdog": None, "client_ip": None}
+    pgdog: dict = {}
     lines = out.splitlines()
     ts_json: list[str] = []
     in_ts = False
@@ -163,6 +194,25 @@ def parse(out: str, target: str | None = None) -> dict:
             c = _container(val)
             if c and len(facts["containers"]) < 20:
                 facts["containers"].append(c)
+            pc = _pgdog_container(val)
+            if pc and "container" not in pgdog:
+                pgdog["container"] = pc
+        elif key == "pg_proc":
+            m = _DATA_DIR_RE.search(val)
+            if m and len(facts["pg_processes"]) < 5:
+                d = m.group(1)
+                if ".." not in d and d not in [p["data_dir"] for p in facts["pg_processes"]]:
+                    facts["pg_processes"].append({"data_dir": d})
+        elif key == "pgdog_bin" and val.strip() == "yes":
+            pgdog["binary"] = True
+        elif key == "pgdog_proc" and val.strip() == "yes":
+            pgdog["running"] = True
+        elif key == "pgdog_unit" and val.strip() == "present":
+            pgdog["service"] = True
+        elif key == "client":
+            ip = _ip((val.split() or [""])[0])
+            if ip is not None:
+                facts["client_ip"] = str(ip)
 
     if ts_json:
         try:
@@ -183,6 +233,18 @@ def parse(out: str, target: str | None = None) -> dict:
                 "magic_dns": bool(tail.get("MagicDNSEnabled")),
             }
     facts["listening"].sort()
+    if pgdog:
+        c = pgdog.get("container")
+        running = bool(pgdog.get("running") or c)
+        port = (c or {}).get("port") or (6432 if 6432 in facts["listening"] else None)
+        facts["pgdog"] = {
+            "running": running,
+            "how": "container" if c else ("service" if pgdog.get("service") else
+                                          ("process" if pgdog.get("running") else "installed")),
+            "listening": 6432 in facts["listening"],
+            "port": port if running else None,
+            "container": (c or {}).get("name"),
+        }
     facts["target"] = target
     return facts
 

@@ -283,20 +283,26 @@ root access to every server.
 Open the console (`https://ha.example.com/` or `http://localhost:8080/`)
 and sign in with `HA_CONTROL_UI_USERNAME` and the password.
 
-A fresh install says **No servers yet** and points you to the Architecture
-page to add the first one (next step). After that, **Setup**'s readiness
-checks tell you what is still missing:
+A fresh install opens on **Get started**, the guided setup. It walks
+through eight steps in order, with your architecture drawn beside it as it
+grows: check the basics, add your servers, see what is on them, your
+database, standby copies, the connection pooler, who may connect, and
+review and build. A step opens when the one before it is done, and the
+Architecture page shows where you left off until the setup is finished.
+
+Step 1 (**Check the basics**) tells you what is still missing:
 
 | Check | Fix |
 | --- | --- |
-| Nodes are defined | add the first server (step 7) |
+| The control plane has its own SSH key | press **Create the control plane's key** |
 | The topology can be saved | set `HA_CONTROL_STORE_KEY` and restart |
 | Generated passwords can be saved | `HA_CONTROL_PGPASSFILE` must point into the secrets volume |
 | The control plane has an SSH key for every node | finish step 7 for each server |
 | A certificate authority exists | nothing to do: Setup creates one |
 
-The sidebar pages are Overview, Architecture, Servers, Replication, Read
-copies, Monitoring, Network, Setup, Credentials, Settings and Activity.
+The sidebar pages are Get started (Setup once the cluster is built),
+Overview, Architecture, Servers, Replication, Read copies, Monitoring,
+Network, Credentials, Activity and Settings.
 Anything in **Settings** asks for your password again before it saves.
 
 ---
@@ -307,9 +313,12 @@ Every server ends up trusting **one shared key pair** that the control
 plane generates. Its private key never leaves the secrets volume and is
 never shown.
 
-1. **Credentials → SSH key → Generate** (once). You get its fingerprint
-   and public key.
-2. **Architecture → Add a node.** Give the server's address and choose how
+1. **Create the key** in step 1 of Get started (or **Credentials → SSH key →
+   Generate**), once. You get its fingerprint and public key.
+2. **Get started → Add your servers** (or **Architecture → Add a node**).
+   Start with the server that holds your database today; if you are
+   starting from scratch, any server will do, including a brand-new one
+   with nothing installed. Give the server's address and choose how
    the control plane gets in **the first time**:
    - *the shared key is already there* (you added the public key yourself);
    - *a password, once*: for root, or for a login with sudo. It is used for
@@ -320,7 +329,8 @@ never shown.
      vault, decrypted only into memory-backed `/dev/shm` for one connection,
      and only its fingerprint is ever shown.
 3. **Test the connection.** It reports the account, the OS, and whether it
-   can get root. Nothing changes on the server.
+   can get root. Nothing changes on the server. When our key was already
+   there, the account is remembered and the server is read straight away.
 4. **Install the shared key.** The recommended choice is a **dedicated
    `ha-control` account**: password locked, key restricted (`restrict`, and
    `from=` the control plane's networks once Setup knows them), with
@@ -333,7 +343,8 @@ never shown.
 5. The console reads the server (interfaces, Tailscale, PostgreSQL
    clusters, containers) and suggests its name, port, how other servers
    should reach it, and whether it runs on the host, in Docker or in Swarm.
-   **The first server you add becomes the primary.**
+   While the cluster is being built, servers are only added here; the
+   setup decides what each one becomes.
 
 The first connection records the server's SSH host key. A later change of
 that key is refused, which is how a swapped server is caught.
@@ -347,17 +358,32 @@ time, has a time limit, and scrubs the output).
 
 ## 8. Build the cluster with Setup
 
-Open **Setup → Build the cluster** (or run `ha-control init` in the
-container). It asks a few questions, shows the whole plan, and only runs
-when you type the primary's name.
+Once your servers are in, **Get started** carries on (or run `ha-control
+init` in the container). It shows the whole plan before anything runs, and
+only runs when you type the primary's name.
 
-**1. Is there already a database on the primary?**
+**See what is on them.** The console signs in to every server and only
+looks: PostgreSQL clusters (and which one accepts writes; a standby shows as
+in recovery), PostgreSQL in Docker or Swarm, a server started by hand,
+PgDog, and the address the servers see the control plane coming from. Then
+it says, in one sentence, what it found:
 
-- **No: a new cluster.** Pick the version (15 to 19; the newest is
+- **one database accepts writes**: that server is the primary (if it is not
+  the one you added first, one click makes it so);
+- **something it cannot see inside** (a container, a port) or **two that
+  accept writes**: it asks which one your applications write to;
+- **only standbys**: add the server their primary is on;
+- **nothing**: that is fine, it installs PostgreSQL for you. You can also
+  say the database is on a server you have not added, or on one of these
+  servers on another port or in a container.
+
+**Your database.**
+
+- **Install a new one.** Pick the version (15 to 19; the newest is
   recommended). It is installed from the official PGDG apt repository, with a
   signing key checked against a pinned fingerprint and data checksums
   turned on.
-- **Yes: adopt it.** The console connects as the node's `superuser`
+- **Keep or upgrade the one found.** The console connects as the node's `superuser`
   (default `postgres`; set `superuser:` in `cluster.yaml` for another
   login) with the password from your pgpass seed, and shows the version, how far behind it is, its end-of-life date,
   databases, size and extensions. Then either:
@@ -370,16 +396,17 @@ when you type the primary's name.
   An adopted primary that runs in Docker or Swarm is monitored and managed
   as it is, without host hardening, and replicas can't be cloned from it.
 
-**2. Which servers become replicas.** Each is installed with the same
+**Standby copies.** Each is installed with the same
 version and cloned from the primary over `verify-full` TLS.
 
-**3. Who may connect.** The control plane's address as the database servers
-see it (for example `10.0.0.5/32`), and optionally your application
+**Who may connect.** The control plane's address as the database servers
+see it, filled in from what they reported (for example `10.0.0.5/32`), and optionally your application
 networks. `pg_hba.conf` then accepts only `hostssl` with `scram-sha-256` from
 those addresses and between the servers.
 
-**4. A pooler (optional).** The PgDog host, a pinned image tag, and the
-first application login and database.
+**A pooler (optional).** Use the PgDog that was found, install one (pick
+the server, a pinned image tag, the first application login and database),
+or skip it for now.
 
 What the run does, in order:
 

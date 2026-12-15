@@ -47,6 +47,7 @@ from . import mesh as mesh_mod
 from . import failover as failover_mod
 from . import autofail as autofail_mod
 from . import discover as discover_mod
+from . import journey as journey_mod
 from . import pgdog as pgdog_mod
 from . import topology as topology_mod
 from . import security as security_mod
@@ -1155,6 +1156,12 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             if path == "/api/setup/detect":
                 self._api_setup_detect()
                 return
+            if path == "/api/setup/scan":
+                self._api_setup_scan()
+                return
+            if path == "/api/setup/primary":
+                self._api_setup_primary()
+                return
             if path == "/api/setup/plan":
                 self._api_setup_plan()
                 return
@@ -1984,6 +1991,48 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         cluster = cfg.load()
         d = upgrade_mod.detect(cluster.primary_node)
         self._json(200, d.view())
+
+    def _api_setup_scan(self) -> None:
+        """Read every server (read-only) and say what is on them."""
+        sess = self._require_session_and_csrf()
+        cluster = cfg.load()
+        out = journey_mod.scan(cluster)
+        self.server.activity.add(
+            sess.username or "operator", "setup scan", "ok",
+            f"read {len(out['servers'])} server(s): {out['state']}")
+        self._json(200, out)
+
+    def _api_setup_primary(self) -> None:
+        """Before the build: say which server holds the primary."""
+        sess = self._require_session_and_csrf()
+        data = self._read_json()
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+        name = _v.node_name(str(data.get("node") or "").strip())
+        port = data.get("port")
+        if port is not None:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                raise ValueError("the port has to be a number") from None
+        try:
+            cluster = store.mutate(lambda c: journey_mod.choose_primary(c, name, port))
+        except KeyError:
+            self._error(404, f"there is no node named {name!r}")
+            return
+        except cfg.ConfigError as exc:
+            self._error(400, str(exc))
+            return
+        self.server.activity.add(sess.username or "operator",
+                                 f"primary chosen -> {name}", "ok",
+                                 "before the setup: the primary is on this server")
+        self._json(200, {"primary": cluster.primary,
+                         "port": cluster.node(name).port})
 
     def _setup_from(self, data: dict):
         choices = onboarding.choices_from(data.get("choices") or data)

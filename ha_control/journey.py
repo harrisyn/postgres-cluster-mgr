@@ -1,0 +1,247 @@
+"""The guided setup: look at every server, then say what to do next.
+
+The Setup page leads a new operator through one path:
+
+    1  what is in place        (onboarding.readiness)
+    2  add the servers         (the add-a-server drawer: address, how to
+                                get in, test the connection)
+    3  what is on them         (this module: scan + survey)
+    4  the database            keep / upgrade what was found, or install
+    5  replicas, pooler, who may connect, review and run (onboarding.build)
+
+`scan()` reads every server in the topology with the same read-only
+discovery script the drawer uses (nothing is installed, started or
+changed), and `survey()` turns those facts into plain answers a
+non-specialist can act on:
+
+- which PostgreSQL servers exist, and which one accepts writes (the
+  primary) - from `pg_lsclusters`, where a standby shows "recovery";
+- what could not be told apart (a container or a hand-started server),
+  so the page asks instead of guessing;
+- whether PgDog already runs anywhere;
+- a blank server - nothing installed - is fine: the setup installs
+  PostgreSQL on it.
+
+`survey()` is pure so the decision rules are easy to test.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+from . import discover
+from . import sshkeys
+from . import transport as t
+from .config import Cluster, ROLE_PRIMARY
+
+_DEBIAN_DIR = re.compile(r"^/var/lib/postgresql/\d+/[^/]+/?$")
+
+
+def _instances(facts: dict) -> list[dict]:
+    """Every PostgreSQL found on one server, with what is known of it."""
+    out: list[dict] = []
+    for p in facts.get("postgres") or []:
+        status = str(p.get("status") or "")
+        online = status.startswith("online")
+        role = ("replica" if "recovery" in status else "primary") if online else "stopped"
+        out.append({"where": "host", "version": p.get("version"),
+                    "cluster": p.get("cluster"), "port": p.get("port"),
+                    "running": online, "role": role})
+    for c in facts.get("containers") or []:
+        out.append({"where": "swarm" if c.get("swarm_service") else "container",
+                    "name": c.get("swarm_service") or c.get("name"),
+                    "image": c.get("image"), "port": c.get("port"),
+                    "running": True, "role": "unknown"})
+    if not out:
+        # A server started by hand, outside the Debian layout.
+        for p in facts.get("pg_processes") or []:
+            if _DEBIAN_DIR.match(p.get("data_dir") or ""):
+                continue
+            out.append({"where": "process", "data_dir": p.get("data_dir"),
+                        "port": 5432 if 5432 in (facts.get("listening") or []) else None,
+                        "running": True, "role": "unknown"})
+    if not out and 5432 in (facts.get("listening") or []):
+        out.append({"where": "port", "port": 5432, "running": True,
+                    "role": "unknown"})
+    return out
+
+
+def _server(node, facts: dict | None, error: str | None, primary: str) -> dict:
+    base = {"name": node.name, "host": node.host, "port": node.port,
+            "configured_primary": node.name == primary,
+            "reachable": facts is not None, "error": error}
+    if facts is None:
+        return base | {"instances": [], "installed": [], "pgdog": None,
+                       "blank": False}
+    inst = _instances(facts)
+    pgdog = facts.get("pgdog")
+    installed = sorted(set(facts.get("pg_installed") or []))
+    return base | {
+        "hostname": facts.get("hostname"),
+        "os": facts.get("os"),
+        "instances": inst,
+        "installed": installed,
+        "pgdog": pgdog,
+        "docker": bool(facts.get("docker")),
+        "blank": not inst and not installed and not pgdog,
+        "client_ip": facts.get("client_ip"),
+    }
+
+
+def _cidr(ip: str | None) -> str | None:
+    try:
+        a = ipaddress.ip_address(ip or "")
+    except ValueError:
+        return None
+    return f"{a}/{32 if a.version == 4 else 128}"
+
+
+def survey(cluster: Cluster, results: dict) -> dict:
+    """Plain answers from what each server reported.
+
+    `results` maps a node name to its discovery facts, or to an error
+    string when the server could not be read.
+    """
+    servers = []
+    for n in cluster.nodes:
+        r = results.get(n.name)
+        if isinstance(r, dict):
+            servers.append(_server(n, r, None, cluster.primary))
+        else:
+            servers.append(_server(n, None, str(r or "not read yet"), cluster.primary))
+
+    writable, unknown, standbys = [], [], []
+    for s in servers:
+        for i in s["instances"]:
+            pick = {"node": s["name"], "host": s["host"]} | i
+            if i["role"] == "primary":
+                writable.append(pick)
+            elif i["role"] == "unknown":
+                unknown.append(pick)
+            elif i["role"] == "replica":
+                standbys.append(pick)
+
+    if not writable:
+        # Something we cannot see inside, on the server marked primary and
+        # on its port: the operator put it there (or chose it). Take it as
+        # the primary; connecting to it next proves it is not a standby.
+        mine = [u for u in unknown if u["node"] == cluster.primary and u["where"] != "port"
+                and u.get("port") == _port_of(cluster, cluster.primary)]
+        if len(mine) == 1:
+            writable = [mine[0] | {"assumed": True}]
+            unknown = [u for u in unknown if u is not mine[0]]
+
+    unreachable = [s["name"] for s in servers if not s["reachable"]]
+    primary = None
+    if len(writable) == 1 and not unknown:
+        state = "found_primary"
+        primary = writable[0]
+    elif writable or unknown:
+        # Two servers accept writes, or something we cannot see inside:
+        # the operator says which one the applications write to.
+        state = "ask_which"
+    elif standbys:
+        state = "only_replicas"
+    elif unreachable and len(unreachable) == len(servers):
+        state = "unreachable"
+    else:
+        state = "none"
+
+    needs_move = bool(primary and (primary["node"] != cluster.primary or (
+        primary.get("port") and primary["port"] != _port_of(cluster, primary["node"]))))
+
+    pgdogs = [{"node": s["name"], "host": s["host"]} | s["pgdog"]
+              for s in servers if s.get("pgdog") and s["pgdog"].get("running")]
+    client = next((s.get("client_ip") for s in servers if s.get("client_ip")), None)
+
+    return {
+        "servers": servers,
+        "state": state,
+        "primary": primary,
+        "primary_needs_update": needs_move,
+        "candidates": writable + unknown,
+        "standbys": standbys,
+        "unreachable": unreachable,
+        "pgdog": pgdogs,
+        "blank": [s["name"] for s in servers if s.get("blank")],
+        "suggested_control_cidr": _cidr(client),
+        "mode": {"found_primary": "existing", "none": "new"}.get(state),
+        "summary": _summary(state, primary, servers, unreachable),
+    }
+
+
+def _port_of(cluster: Cluster, name: str) -> int | None:
+    return cluster.node(name).port if cluster.has_node(name) else None
+
+
+def _summary(state: str, primary: dict | None, servers: list[dict],
+             unreachable: list[str]) -> str:
+    n = len(servers)
+    some = f"{n} server{'s' if n != 1 else ''}"
+    if state == "found_primary" and primary.get("assumed"):
+        return (f"PostgreSQL is running on {primary['node']}, where you said "
+                "your database is. We check it is the primary when we connect.")
+    if state == "found_primary":
+        where = f"{primary['node']}"
+        ver = f"PostgreSQL {primary['version']} " if primary.get("version") else "PostgreSQL "
+        return (f"{ver}is running on {where} and accepts writes, so it is "
+                "your primary. You can keep it as it is or upgrade it.")
+    if state == "ask_which":
+        return ("PostgreSQL is running, but we cannot tell on our own which "
+                "copy your applications write to. Pick it below.")
+    if state == "only_replicas":
+        return ("We only found standby copies. The primary they follow is on "
+                "a server that is not added yet - add it.")
+    if state == "unreachable":
+        return (f"We could not sign in to {', '.join(unreachable)}. Check the "
+                "address and the key, then look again.")
+    return (f"No PostgreSQL on {'the server' if n == 1 else 'any of the ' + some}. "
+            "That is fine: the setup installs it for you.")
+
+
+def scan(cluster: Cluster, timeout: int = 25) -> dict:
+    """Read every server (read-only) and survey the result."""
+    store = sshkeys.get_store()
+
+    def one(node):
+        try:
+            key = t._key_for(node)
+            if not key and store.has_shared_key():
+                # Added by address with the shared key already on it.
+                key = str(store.shared_key_path)
+            res = discover.run(node.host, node.ssh_user, key,
+                               None, timeout=timeout)
+            return node.name, res["facts"]
+        except Exception as exc:  # noqa: BLE001 - shown to the operator
+            return node.name, str(exc)[:400]
+
+    results: dict = {}
+    if cluster.nodes:
+        with ThreadPoolExecutor(max_workers=min(8, len(cluster.nodes))) as pool:
+            for name, r in pool.map(one, cluster.nodes):
+                results[name] = r
+    return survey(cluster, results)
+
+
+def choose_primary(cluster: Cluster, name: str, port: int | None = None) -> None:
+    """Before the cluster is built: mark which server holds the primary.
+
+    Refused once the setup has run - after that the primary changes
+    only by a switchover or a failover, which fence the old one.
+    """
+    if cluster.pg_version and cluster.sslmode == "verify-full":
+        raise ValueError("the cluster is already set up; change the primary "
+                         "with a switchover on the Replication page")
+    node = cluster.node(name)          # KeyError -> 404
+    if port is not None:
+        if not 1 <= int(port) <= 65535:
+            raise ValueError("the port has to be between 1 and 65535")
+        for other in cluster.nodes:
+            if other is not node and other.host == node.host and other.port == port:
+                raise ValueError(f"{other.name} already uses {node.host}:{port}")
+        node.port = int(port)
+    if ROLE_PRIMARY not in node.allowed_roles:
+        node.allowed_roles = [ROLE_PRIMARY] + [r for r in node.allowed_roles
+                                                if r != ROLE_PRIMARY]
+    cluster.primary = name
