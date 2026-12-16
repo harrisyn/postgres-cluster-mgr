@@ -575,6 +575,29 @@ function tailnetView(t, nodeName) {
     <p class="hint">The tailnet is set up on the <a href="#/network" data-arch-close>Network</a> page. The auth key is kept on the control plane and never shown.</p>`;
 }
 
+/* PgDog's admin login, as the control plane signs in with it. */
+function poolerAdminBox(p) {
+  const c = p.connection || {};
+  if (typeof dbPasswordForm !== 'function') return '';
+  const d = arch.data || {};
+  const ro = !!((d.control_plane || {}).read_only) || !d.editable;
+  const refused = /password|authentication failed/i.test(p.error || '');
+  const open = arch.pwOpen === '@pgdog' || ((!c.admin_saved || refused) && arch.pwOpen !== false);
+  const chip = c.admin_saved
+    ? (refused ? '<span class="chip chip--bad chip--sm">saved, but refused</span>' : '<span class="chip chip--ok chip--sm">saved</span>')
+    : '<span class="chip chip--warn chip--sm">not saved</span>';
+  return `
+    <div class="subpanel dbpw__panel">
+      <div class="dbpw__head">
+        <span class="micro" style="margin:0">Admin sign-in</span>${chip}
+        ${!ro && !open ? '<button type="button" class="btn btn--ghost btn--xs" data-arch-pw="@pgdog">Change</button>' : ''}
+      </div>
+      ${open && !ro ? `
+        <p class="hint">The admin username and password from PgDog's <code>pgdog.toml</code> (<code>[admin]</code>). We test them on PgDog before saving, and they are never shown again.</p>
+        ${dbPasswordForm({ key: 'pool:admin', login: c.admin_user || 'pgdog_admin', signin: true, userLabel: 'Admin username', endpoint: '/api/credentials/pooler-admin', onSaved: 'topology' })}` : ''}
+    </div>`;
+}
+
 function poolerConnection(p) {
   const c = p.connection || {};
   const logins = (c.logins || []).length
@@ -588,7 +611,7 @@ function poolerConnection(p) {
       <div class="dl__row"><span class="dl__k">Admin console</span><span class="dl__v"><code>${esc(c.admin_user)}@${esc(c.admin_db)}</code></span></div>
       ${p.shares_server_with ? `<div class="dl__row"><span class="dl__k">Runs beside</span><span class="dl__v">${esc(p.shares_server_with)}</span></div>` : ''}
       ${p.error ? `<div class="dl__row"><span class="dl__k">Last error</span><span class="dl__v is-bad">${esc(p.error)}</span></div>` : ''}
-    </div>`;
+    </div>${poolerAdminBox(p)}`;
 }
 
 function routingView(d) {

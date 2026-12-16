@@ -306,6 +306,10 @@ class Store:
             conn.execute("ALTER TABLE nodes ADD COLUMN network TEXT")
         if "runtime" not in cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN runtime TEXT")
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(pooler)")}
+        if pcols and "managed" not in pcols:
+            # NULL: an older store did not record it (pgdog.is_managed).
+            conn.execute("ALTER TABLE pooler ADD COLUMN managed INTEGER")
         Store._extra_schema(conn)
 
     def _cluster_from(self, conn: sqlite3.Connection) -> Cluster:
@@ -341,13 +345,14 @@ class Store:
             ))
         pooler = None
         row = conn.execute(
-            "SELECT name, host, port, admin_db, admin_user, enabled "
+            "SELECT name, host, port, admin_db, admin_user, enabled, managed "
             "FROM pooler WHERE id = 1"
         ).fetchone()
         if row:
             pooler = Pooler(
                 name=row[0], host=row[1], port=int(row[2]),
                 admin_db=row[3], admin_user=row[4], enabled=bool(row[5]),
+                managed=None if row[6] is None else bool(row[6]),
             )
         return Cluster(
             primary=meta.get("primary", ""),
@@ -412,11 +417,13 @@ class Store:
         if cluster.pooler:
             conn.execute(
                 "INSERT INTO pooler (id, name, host, port, admin_db, "
-                "admin_user, enabled) VALUES (1, ?, ?, ?, ?, ?, ?)",
+                "admin_user, enabled, managed) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
                 (cluster.pooler.name, cluster.pooler.host,
                  cluster.pooler.port, cluster.pooler.admin_db,
                  cluster.pooler.admin_user,
-                 1 if cluster.pooler.enabled else 0),
+                 1 if cluster.pooler.enabled else 0,
+                 None if cluster.pooler.managed is None
+                 else int(cluster.pooler.managed)),
             )
         conn.commit()
 

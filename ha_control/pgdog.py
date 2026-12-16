@@ -92,6 +92,10 @@ class Credentials:
             os.close(fd)
         os.replace(tmp, p)
 
+    def set_admin_password(self, password: str) -> None:
+        """The operator's own admin password: the next deploy uses it."""
+        self._write("admin.pass", password)
+
     def admin_password(self, create: bool = True) -> str | None:
         p = self.dir / "admin.pass"
         if p.is_file():
@@ -129,6 +133,27 @@ def _databases(cluster: Cluster) -> list[str]:
         raise PgDogError("no node lists any databases, so there is nothing to "
                          "pool; add them to the nodes' databases first")
     return dbs
+
+
+def is_managed(cluster: Cluster) -> bool:
+    """Did the control plane install this PgDog (so its files are ours)?
+
+    A PgDog that was connected as it was keeps the operator's own
+    pgdog.toml and users.toml: rewriting them would replace their
+    settings and logins. Older topologies did not record which kind it
+    is; only an install issues the pooler a certificate from the
+    control plane's CA, so that tells them apart.
+    """
+    p = cluster.pooler
+    if p is None:
+        return False
+    if p.managed is not None:
+        return bool(p.managed)
+    try:
+        crt, _key = pki.CA().node_paths(p.name)
+    except Exception:  # noqa: BLE001
+        return False
+    return crt.is_file()
 
 
 def _pooler(cluster: Cluster) -> Pooler:
@@ -379,6 +404,11 @@ def plan_apply(cluster: Cluster, creds: Credentials | None = None,
                metrics_port: int | None = None) -> pv.Plan:
     """Re-render the config and tell PgDog to reload it."""
     pooler = _pooler(cluster)
+    if not is_managed(cluster):
+        raise PgDogError(
+            f"{pooler.name} was connected as it was, not installed by the "
+            "control plane, so its pgdog.toml and users.toml are yours and "
+            "are never rewritten. Change them on that server, then reload PgDog")
     creds = creds or Credentials()
     p = pv.Plan(node=pooler.name, host=pooler.host, version=0, role="pooler")
     p.steps = [
@@ -451,13 +481,15 @@ GRANT CONNECT ON DATABASE {database} TO {name};
 
 
 def add_user(cluster: Cluster, name: str, database: str,
-             creds: Credentials | None = None) -> str:
+             creds: Credentials | None = None,
+             password: str | None = None) -> str:
     """Create (or re-key) an application login on the primary and record
-    it for PgDog. Returns the generated password, which is shown once."""
+    it for PgDog. Returns the password: the operator's own when given,
+    otherwise a generated one, which is shown once."""
     creds = creds or Credentials()
     if database not in _databases(cluster):
         raise PgDogError(f"{database} is not one of the topology's databases")
-    password = pv.new_password()
+    password = password or pv.new_password()
     sql = user_sql(name, database, pv.scram_verifier(password))
     primary = cluster.primary_node
     t.ssh_exec(primary.host,

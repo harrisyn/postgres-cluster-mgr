@@ -199,3 +199,84 @@ def test_a_new_username_replaces_the_old_one_everywhere(
                                 "replaces": "bad name;"})
     assert status == 400
     store_mod._STORE_CACHE.clear()
+
+
+# -- PgDog -------------------------------------------------------------------
+
+def _pooled(managed=True):
+    c = _cluster()
+    for n in c.nodes:
+        n.databases = ["appdb"]
+    c.pooler = cfg.Pooler(name="pgdog", host="10.0.0.9", port=6432,
+                          managed=managed)
+    return c
+
+
+def test_the_pgdog_admin_password_is_tested_then_kept_for_deploys(env, monkeypatch):
+    from ha_control import pgdog
+    pg = FakePG()
+    monkeypatch.setattr(t, "query", pg)
+    c = _pooled()
+    out = cr.save_pooler_admin(c, "pgdog_admin", "nope")
+    assert not out["saved"] and not (env / "pgpass").exists()
+    out = cr.save_pooler_admin(c, "pgdog_admin", PW)
+    assert out["saved"] and PW not in json.dumps(out)
+    assert "dbname=pgdog_admin" in pg.calls[-1]["dsn"] and "6432" in pg.calls[-1]["dsn"]
+    assert pgpass.read_entry("10.0.0.9", 6432, "pgdog_admin") == PW
+    # A deploy writes the same password, not a new random one.
+    assert pgdog.Credentials().admin_password(create=False) == PW
+    inv = cr.inventory(c)
+    assert inv["pooler_admin"]["stored"] and inv["pooler_admin"]["login"] == "pgdog_admin"
+    assert PW not in json.dumps(inv)
+
+
+def test_an_existing_app_login_is_tested_and_never_changed(env, monkeypatch):
+    from ha_control import pgdog
+    pg = FakePG()
+    monkeypatch.setattr(t, "query", pg)
+    monkeypatch.setattr(t, "ssh_exec", lambda *a, **k: pytest.fail("no change on the database"))
+    c = _pooled()
+    out = cr.adopt_app_login(c, "shop_api", "appdb", "nope")
+    assert not out["saved"] and pgdog.Credentials().users() == {}
+    out = cr.adopt_app_login(c, "shop_api", "appdb", PW)
+    assert out["saved"] and "dbname=appdb" in pg.calls[-1]["dsn"]
+    assert "user=shop_api" in pg.calls[-1]["dsn"]
+    assert pgdog.Credentials().users() == {"shop_api": {"database": "appdb", "password": PW}}
+    with pytest.raises(cr.CredentialError):
+        cr.adopt_app_login(c, "ha_admin", "appdb", PW)
+
+
+def test_an_app_login_can_get_the_operators_own_password(env, monkeypatch):
+    from ha_control import pgdog
+    sent = {}
+    monkeypatch.setattr(t, "ssh_exec", lambda host, script, **k: sent.update(sql=k["input"]))
+    monkeypatch.setattr(t, "_key_for", lambda node: None)
+    c = _pooled()
+    c.pooler = None
+    pw = cr.app_login(c, "shop_api", "appdb", password=PW)
+    assert pw == PW
+    assert PW not in sent["sql"] and "SCRAM-SHA-256$" in sent["sql"]
+    assert pgdog.Credentials().users()["shop_api"]["password"] == PW
+
+
+def test_a_connected_pgdog_keeps_its_own_files(env, monkeypatch):
+    """A PgDog the control plane did not install is never rewritten: not
+    by a password change, not by a new app login, not by a re-apply."""
+    from ha_control import pgdog
+    monkeypatch.setattr(t, "query", FakePG())
+    monkeypatch.setattr(t, "ssh_exec", lambda host, script, **k: None)
+    monkeypatch.setattr(t, "_key_for", lambda node: None)
+    called = []
+    monkeypatch.setattr(pgdog, "execute", lambda *a, **k: called.append(a))
+    c = _pooled(managed=False)
+    assert not pgdog.is_managed(c)
+    assert cr.save_pooler_admin(c, "pgdog_admin", PW)["saved"]
+    assert pgdog.Credentials().admin_password(create=False) is None
+    cr.app_login(c, "shop_api", "appdb", password=PW)
+    assert called == []
+    with pytest.raises(pgdog.PgDogError, match="connected as it was"):
+        pgdog.plan_apply(c)
+    # An older topology that did not record it: only an install has a
+    # certificate from the control plane's CA.
+    c.pooler.managed = None
+    assert not pgdog.is_managed(c)

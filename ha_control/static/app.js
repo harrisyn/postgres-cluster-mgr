@@ -1512,9 +1512,9 @@ function dbPasswordForm(o) {
       ${r.problem === 'unreachable' ? '<div class="actions actions--start"><button type="button" class="btn btn--secondary btn--sm" data-dbpw-anyway="1">Save it anyway, test later</button></div>' : ''}`;
   }
   return `
-    <form class="dbpw" data-dbpw="${esc(o.key)}" data-server="${esc(o.server || '')}" data-after="${esc(o.onSaved || '')}" autocomplete="off">
+    <form class="dbpw" data-dbpw="${esc(o.key)}" data-server="${esc(o.server || '')}" data-after="${esc(o.onSaved || '')}" data-endpoint="${esc(o.endpoint || '/api/credentials/login')}" autocomplete="off">
       <div class="dbpw__row">
-        ${o.editable || o.signin ? `<label class="field"><span class="field__label">${o.signin ? 'Username (database login)' : 'Login'}</span>
+        ${o.editable || o.signin ? `<label class="field"><span class="field__label">${esc(o.userLabel || (o.signin ? 'Username (database login)' : 'Login'))}</span>
           <input class="field__input" name="login" type="text" value="${esc(o.login || '')}" spellcheck="false" autocomplete="off" placeholder="postgres" required></label>`
           : `<input type="hidden" name="login" value="${esc(o.login)}">`}
         ${o.signin ? `<input type="hidden" name="replaces" value="${esc(o.login)}">` : ''}
@@ -1557,7 +1557,7 @@ async function dbpwSubmit(form, anyway) {
   busy(btn, true);
   let r;
   try {
-    r = await api('/api/credentials/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    r = await api(form.getAttribute('data-endpoint') || '/api/credentials/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   } catch (err) {
     r = { error: err.message };
   }
@@ -1671,14 +1671,21 @@ function renderDbRoles() {
       ${dbPasswordForm({ key: 'cred:+', login: '', editable: true, onSaved: 'creds' })}
       <div class="actions actions--start" style="margin:0"><button class="btn btn--ghost btn--sm" data-dbpw-open="+" aria-expanded="true">Cancel</button></div>
     </div>` : '<div class="actions actions--start"><button class="btn btn--ghost btn--sm" data-dbpw-open="+">Save a password for another login</button></div>') : '';
+  const pa = d.pooler_admin || {};
+  const paOpen = open === '@pgdog' || (open === undefined && d.pooler && !pa.stored && !connectMissing.length);
   const pooler = d.pooler ? `
     <div class="noderow">
-      <span class="noderow__name">PgDog admin</span>
-      <span class="noderow__addr">${d.pooler_admin.stored
-        ? `<span class="chip chip--ok"><i class="chip__dot"></i>stored</span> <code class="fp">${esc(d.pooler_admin.fingerprint)}</code>`
-        : '<span class="chip chip--warn"><i class="chip__dot"></i>not set</span>'}</span>
-      <span class="noderow__meta">the pooler's admin console; renewed on every PgDog deploy</span><span></span>
-    </div>` : '';
+      <span class="noderow__name">PgDog admin${pa.login ? ` <code>${esc(pa.login)}</code>` : ''}</span>
+      <span class="noderow__addr">${pa.stored
+        ? `<span class="chip chip--ok"><i class="chip__dot"></i>saved</span> <code class="fp">${esc(pa.fingerprint)}</code>`
+        : '<span class="chip chip--warn"><i class="chip__dot"></i>needs a password</span>'}</span>
+      <span class="noderow__meta">The control plane signs in to PgDog's admin console with this login to see and reload its pools${pa.set_at ? ` · set ${setAt(pa.set_at)}` : ''}</span>
+      ${ro ? '<span></span>' : `<span class="actions" style="margin:0"><button class="btn ${paOpen ? 'btn--ghost' : 'btn--secondary'} btn--sm" data-dbpw-open="@pgdog" aria-expanded="${paOpen}">${paOpen ? 'Close' : (pa.stored ? 'Change' : 'Set password')}</button></span>`}
+    </div>
+    ${paOpen && !ro ? `<div class="dbpw__inline">
+      <p class="hint">The admin username and password from PgDog's <code>pgdog.toml</code> (<code>[admin]</code> section). We test them on PgDog's admin console before saving.${d.pooler_managed ? ' The next PgDog deploy keeps this password.' : ' Nothing on PgDog changes: this only tells the control plane how to sign in.'}</p>
+      ${dbPasswordForm({ key: 'cred:@pgdog', login: pa.login || 'pgdog_admin', signin: true, userLabel: 'Admin username', endpoint: '/api/credentials/pooler-admin', onSaved: 'creds' })}
+    </div>` : ''}` : '';
   let planBox = '';
   if (plan) {
     const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
@@ -1720,7 +1727,9 @@ function renderAppLogins() {
   const d = state.creds.data;
   if (!body || !d) return;
   const shown = state.creds.shown;
-  const shownBox = shown ? `
+  const shownBox = shown && !shown.password ? `
+    <p class="saybox saybox--ok"><b>${esc(shown.name)}</b> ${shown.adopted ? 'is saved. Nothing on the database changed' : (shown.rekeyed ? 'now has your new password on the database' : 'is created on the database with your password')}.
+      ${d.pooler && !d.pooler_managed ? 'Your PgDog was connected as it was, so its files are left alone: add this login to its <code>users.toml</code> and reload PgDog.' : (d.pooler ? `PgDog is updated: connect through it as <code>${esc(shown.name)}</code> to <code>${esc(shown.database)}</code>.` : '')}</p>` : shown ? `
     <div class="subpanel subpanel--secret">
       <p class="micro">${shown.rekeyed ? 'New password for' : 'Password for'} ${esc(shown.name)} — shown once</p>
       <div class="secretrow">
@@ -1746,6 +1755,8 @@ function renderAppLogins() {
       <label class="confirm__label" for="app-confirm">${act.kind === 'rekey'
         ? 'A new password stops every app that still uses the old one. Type'
         : 'Remove drops the login from the database and from PgDog. Type'} <b>${esc(a.name)}</b> to confirm</label>
+      ${act.kind === 'rekey' ? `<label class="field" style="margin-bottom:10px"><span class="field__label">Your own password <span class="hint">(optional: leave it empty and we make a strong one)</span></span>
+        <input class="field__input" id="app-own-pw" type="password" autocomplete="new-password" spellcheck="false"></label>` : ''}
       <div class="confirm__row">
         <input class="field__input" id="app-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(a.name)}">
         <button class="btn btn--danger" id="btn-app-execute" disabled>${act.kind === 'rekey' ? 'Replace the password' : 'Remove'}</button>
@@ -1763,11 +1774,14 @@ function renderAppLogins() {
       <label class="field"><span class="field__label">Database</span>
         ${dbs ? `<select class="field__input" id="app-db">${dbs}</select>`
               : '<input class="field__input" id="app-db" type="text" autocomplete="off" spellcheck="false" placeholder="your database name">'}</label>
-      <div class="actions" style="align-self:end"><button class="btn btn--primary btn--sm" id="btn-app-create">Create login</button></div>
+      <label class="field"><span class="field__label">Password</span>
+        <input class="field__input" id="app-pw" type="password" autocomplete="new-password" spellcheck="false" placeholder="${state.creds.adopt ? 'its current password' : 'empty: we make a strong one'}"></label>
+      <div class="actions" style="align-self:end"><button class="btn btn--primary btn--sm" id="btn-app-create">${state.creds.adopt ? 'Test and save' : 'Create login'}</button></div>
     </div>
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="app-adopt" ${state.creds.adopt ? 'checked' : ''}> This login already exists on the database: just test its password and hand it to PgDog (nothing on the database changes)</label>
     ${dbs ? '' : '<p class="hint">Your databases are listed here once the control plane can sign in to the primary. Until then, type the name.</p>'}
-    <p class="hint">A new login gets CONNECT on one database and nothing else; grant table
-      privileges to it as you would for any role. ${d.pooler ? 'PgDog is updated in the same step.' : 'PgDog is not set up yet, so connect straight to the primary.'}</p>`}`;
+    <p class="hint">${state.creds.adopt ? 'We sign in to the database as this login to check the password before saving it.' : 'A new login gets CONNECT on one database and nothing else; grant table privileges to it as you would for any role.'}
+      ${!d.pooler ? 'PgDog is not set up yet, so connect straight to the primary.' : (d.pooler_managed ? 'PgDog is updated in the same step.' : 'Your PgDog was connected as it was, so the control plane never rewrites its files: add the login to its <code>users.toml</code> yourself.')}</p>`}`;
 }
 
 async function appLogin(payload, btn) {
@@ -1776,7 +1790,28 @@ async function appLogin(payload, btn) {
     const r = await api('/api/credentials/app', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     state.creds.shown = r;
     state.creds.remove = null;
+    if (payload.password) payload.password = '';
     toast(`${r.name}: ${r.rekeyed ? 'new password set' : 'login created'}`, 'ok');
+    await loadDbCreds();
+  } catch (err) {
+    toast(err.message, 'bad');
+  } finally {
+    if (btn) busy(btn, false);
+  }
+}
+
+async function adoptLogin(payload, btn) {
+  if (btn) busy(btn, true);
+  try {
+    const r = await api('/api/credentials/app/adopt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    payload.password = '';
+    if (!r.saved) {
+      toast(`not saved: ${r.message}`, 'bad');
+      return;
+    }
+    state.creds.shown = { name: payload.name, database: payload.database, adopted: true };
+    state.creds.adopt = false;
+    toast(`${payload.name} saved`, 'ok');
     await loadDbCreds();
   } catch (err) {
     toast(err.message, 'bad');
@@ -3359,11 +3394,25 @@ document.addEventListener('DOMContentLoaded', () => {
         .catch((err) => { toast(err.message, 'bad'); renderDbRoles(); });
       return;
     }
+    if (sb('#app-adopt')) {
+      state.creds.adopt = sb('#app-adopt').checked;
+      const keep = { name: ($('#app-name') || {}).value, db: ($('#app-db') || {}).value };
+      renderAppLogins();
+      if ($('#app-name')) $('#app-name').value = keep.name || '';
+      if ($('#app-db') && keep.db) $('#app-db').value = keep.db;
+      return;
+    }
     if (sb('#btn-app-create')) {
       const name = (($('#app-name') || {}).value || '').trim();
-      const database = ($('#app-db') || {}).value || '';
+      const database = (($('#app-db') || {}).value || '').trim();
+      const pwEl = $('#app-pw');
+      const password = pwEl ? pwEl.value : '';
       if (!name) { toast('a login name is needed', 'warn'); return; }
-      appLogin({ name, database }, sb('#btn-app-create'));
+      if (!database) { toast('a database is needed', 'warn'); return; }
+      if (state.creds.adopt && !password) { toast('type the login\'s current password', 'warn'); return; }
+      if (pwEl) pwEl.value = '';
+      if (state.creds.adopt) adoptLogin({ name, database, password }, sb('#btn-app-create'));
+      else appLogin(password ? { name, database, password } : { name, database }, sb('#btn-app-create'));
       return;
     }
     if (sb('[data-app-rekey]')) {
@@ -3376,7 +3425,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (sb('#btn-app-execute') && state.creds.remove) {
       const a = state.creds.remove;
       const confirm = (($('#app-confirm') || {}).value || '').trim();
-      if (a.kind === 'rekey') { appLogin({ name: a.name, database: a.database, confirm }, sb('#btn-app-execute')); return; }
+      if (a.kind === 'rekey') {
+        const own = (($('#app-own-pw') || {}).value || '');
+        if ($('#app-own-pw')) $('#app-own-pw').value = '';
+        appLogin(own ? { name: a.name, database: a.database, confirm, password: own } : { name: a.name, database: a.database, confirm }, sb('#btn-app-execute'));
+        return;
+      }
       busy(sb('#btn-app-execute'), true);
       api('/api/credentials/app/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: a.name, confirm }) })
         .then(() => { state.creds.remove = null; toast(`${a.name} removed`, 'ok'); loadDbCreds(); loadActivity(); })
