@@ -551,7 +551,7 @@ def build(cluster: Cluster, choices: Choices,
                     n.databases.append(pc.app_database)
             if cluster.pooler is None:
                 cluster.pooler = Pooler(name="pgdog", host=pc.host, port=pc.port,
-                                        sslmode=cluster.sslmode,
+                                        managed=True, sslmode=cluster.sslmode,
                                         sslrootcert=cluster.ssl_root_cert)
             else:
                 cluster.pooler.host, cluster.pooler.port = pc.host, pc.port

@@ -1129,6 +1129,12 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             if path == "/api/credentials/login":
                 self._api_cred_login()
                 return
+            if path == "/api/credentials/pooler-admin":
+                self._api_cred_pooler_admin()
+                return
+            if path == "/api/credentials/app/adopt":
+                self._api_cred_app_adopt()
+                return
             if path == "/api/credentials/app/remove":
                 self._api_cred_app_remove()
                 return
@@ -1854,7 +1860,7 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         password = ""
 
         def change(c):
-            c.pooler = cfg.Pooler(enabled=True, **f)
+            c.pooler = cfg.Pooler(enabled=True, managed=False, **f)
         cluster = store.mutate(change)
         self.server.cached_snapshot(force=True)
         try:
@@ -1939,7 +1945,7 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                 raise
 
             def change(c):
-                c.pooler = cfg.Pooler(enabled=True, **f)
+                c.pooler = cfg.Pooler(enabled=True, managed=True, **f)
             store_mod.get_store().mutate(change)
             self.server.cached_snapshot(force=True)
             self.server.activity.add(actor, f"pooler install -> {f['host']}", "ok",
@@ -2674,6 +2680,7 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         out["logins"] = creds_mod.logins(cluster)
         from . import vault
         out["encrypted_store"] = vault.available()
+        out["pooler_managed"] = pgdog_mod.is_managed(cluster)
         dbs = list(cluster.primary_node.databases)
         if not dbs:
             # Nothing chosen yet: offer what the database actually holds,
@@ -2776,6 +2783,106 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                 "failed", out.get("message") or "refused")
         self._json(200, out)
 
+    def _api_cred_pooler_admin(self) -> None:
+        """Test and save PgDog's admin login. A new username replaces the
+        old one in the topology, only once the test passes."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        login = str(data.get("login") or "").strip()
+        password = data.get("password") if isinstance(data.get("password"), str) else ""
+        cluster = cfg.load()
+        store = None
+        if cluster.pooler is not None and login and login != cluster.pooler.admin_user:
+            store = self._editable_store()
+            if store is None:
+                return
+        out = creds_mod.save_pooler_admin(cluster, login, password,
+                                          save_untested=bool(data.get("save_untested")))
+        password = ""
+        if out.get("saved") and store is not None:
+            def switch(c):
+                if c.pooler is not None:
+                    c.pooler.admin_user = login
+            store.mutate(switch)
+            out["signs_in_as"] = login
+        if out.get("saved"):
+            self.server.cached_snapshot(force=True)
+        self.server.activity.add(
+            sess.username or "operator", f"PgDog admin login -> {login}",
+            "ok" if out.get("saved") else "failed",
+            f"fingerprint {out['fingerprint']}" if out.get("saved")
+            else (out.get("message") or "refused"))
+        self._json(200, out)
+
+    def _api_cred_app_adopt(self) -> None:
+        """Keep an app login that already exists (tested, never changed)."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        name = str(data.get("name") or "").strip()
+        database = str(data.get("database") or "").strip()
+        password = data.get("password") if isinstance(data.get("password"), str) else ""
+        cluster = cfg.load()
+        if not self._ensure_routed(cluster, database):
+            return
+        cluster = cfg.load()
+        out = creds_mod.adopt_app_login(cluster, name, database, password)
+        password = ""
+        if out.get("saved"):
+            out["pooler_updated"] = self._reapply_pgdog(cluster)
+        self.server.activity.add(
+            sess.username or "operator", f"app login add existing -> {name}",
+            "ok" if out.get("saved") else "failed",
+            f"{database}; fingerprint {out['fingerprint']}" if out.get("saved")
+            else (out.get("message") or "refused"))
+        self._json(200, out)
+
+    def _reapply_pgdog(self, cluster) -> bool | None:
+        """Push the logins to a PgDog the control plane deployed."""
+        from . import pgdog
+        if cluster.pooler is None or not cluster.pooler.enabled:
+            return None
+        if not pgdog.is_managed(cluster):
+            return False
+        try:
+            pgdog.execute(cluster, pgdog.plan_apply(cluster), log=lambda m: None)
+        except Exception as exc:  # noqa: BLE001
+            raise creds_mod.CredentialError(
+                f"the login is saved, but PgDog was not updated: {redact(str(exc))}. "
+                "Run 'ha-control pgdog apply --yes'") from exc
+        return True
+
+    def _ensure_routed(self, cluster, database: str) -> bool:
+        """A database that is on the server but not chosen for routing
+        yet joins the topology - only if the primary really holds it."""
+        known = {d for n in cluster.nodes for d in n.databases}
+        if not database or database in known:
+            return True
+        database = _v.pg_ident(database, "database")
+        primary = cluster.primary_node
+        r = transport_mod.try_query(primary.admin_dsn(),
+                                    creds_mod.DB_LIST_SQL, timeout=10)
+        live = {row[0] for row in (r.rows if r else []) if row}
+        if database not in live:
+            self._error(409, f"there is no database called {database} on "
+                             f"{primary.name}" + ("" if r else
+                             " (or the control plane cannot sign in to it: "
+                             "save its password above first)"), code="blocked")
+            return False
+        store = self._editable_store()
+        if store is None:
+            return False
+
+        def add_db(c):
+            for n in c.nodes:
+                if database not in n.databases:
+                    n.databases.append(database)
+        store.mutate(add_db)
+        return True
+
     def _api_cred_app(self) -> None:
         """Create or re-key an application login. The password is in this
         one response (TLS, no-store) and nowhere else the browser sees:
@@ -2794,33 +2901,13 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                              "confirm")
             return
         cluster = cfg.load()
-        known = {d for n in cluster.nodes for d in n.databases}
-        if database and database not in known:
-            # A database that is on the server but not chosen for routing
-            # yet: a login for it means it is wanted, so it joins the
-            # topology - but only if the primary really holds it.
-            database = _v.pg_ident(database, "database")
-            primary = cluster.primary_node
-            r = transport_mod.try_query(primary.admin_dsn(),
-                                        creds_mod.DB_LIST_SQL, timeout=10)
-            live = {row[0] for row in (r.rows if r else []) if row}
-            if database not in live:
-                self._error(409, f"there is no database called {database} on "
-                                 f"{primary.name}" + ("" if r else
-                                 " (or the control plane cannot sign in to it: "
-                                 "save its password above first)"), code="blocked")
-                return
-            store = self._editable_store()
-            if store is None:
-                return
-
-            def add_db(c):
-                for n in c.nodes:
-                    if database not in n.databases:
-                        n.databases.append(database)
-            cluster = store.mutate(add_db)
+        if not self._ensure_routed(cluster, database):
+            return
+        cluster = cfg.load()
+        own = data.get("password") if isinstance(data.get("password"), str) else ""
         try:
-            password = creds_mod.app_login(cluster, name, database)
+            password = creds_mod.app_login(cluster, name, database,
+                                           password=own or None)
         except pgdog.PgDogError as exc:
             raise creds_mod.CredentialError(str(exc)) from exc
         self.server.activity.add(sess.username or "operator",
@@ -2828,8 +2915,11 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                                  f" -> {name}", "ok",
                                  f"CONNECT on {database}; fingerprint "
                                  f"{creds_mod.fingerprint(password)}")
+        # The operator's own password is never sent back; a generated
+        # one is shown this once.
         self._json(200, {"name": name, "database": database,
-                         "password": password,
+                         "password": None if own else password,
+                         "own_password": bool(own),
                          "fingerprint": creds_mod.fingerprint(password),
                          "rekeyed": exists})
 

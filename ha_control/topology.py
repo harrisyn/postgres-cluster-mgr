@@ -243,6 +243,8 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
                 "logins": logins,
                 "admin_db": p.admin_db,
                 "admin_user": p.admin_user,
+                # Whether the admin login's secret is saved (never the secret).
+                "admin_saved": pgpass.read_entry(p.host, p.port, p.admin_user) is not None,
                 "uri": _uri(sample_login, p.host, p.port, (dbs or ["appdb"])[0], client_mode),
                 "note": "PgDog refuses clients without TLS. Each app login's "
                         "password was shown once when it was made; re-key it "

@@ -99,11 +99,17 @@ def inventory(cluster: Cluster) -> dict:
              "fingerprint": fingerprint(u.get("password")),
              "set_at": rot.get(f"app:{name}")}
             for name, u in sorted(creds.users().items())]
-    admin = creds.admin_password(create=False)
+    admin = None
+    if cluster.pooler is not None:
+        admin = pgpass.read_entry(cluster.pooler.host, cluster.pooler.port,
+                                  cluster.pooler.admin_user)
+    admin = admin or creds.admin_password(create=False)
     return {
         "roles": roles,
         "apps": apps,
-        "pooler_admin": {"stored": bool(admin), "fingerprint": fingerprint(admin)},
+        "pooler_admin": {"stored": bool(admin), "fingerprint": fingerprint(admin),
+                         "login": cluster.pooler.admin_user if cluster.pooler else None,
+                         "set_at": rot.get("pooler:admin")},
         "copies": [{"name": lc.name, "host": lc.host, "port": lc.port,
                     "monitor": bool(pgpass.read_entry(lc.host, lc.port, "ha_monitor"))}
                    for lc in cluster.logical],
@@ -208,18 +214,24 @@ def rotate(cluster: Cluster, p: pv.Plan, log=print) -> dict:
         raise CredentialError(str(exc)) from exc
 
 
-def app_login(cluster: Cluster, name: str, database: str) -> str:
-    """Create or re-key an application login. Returns the password, once."""
+def app_login(cluster: Cluster, name: str, database: str,
+              password: str | None = None) -> str:
+    """Create or re-key an application login. Returns the password, once.
+
+    With `password`, the operator's own is set instead of a generated one."""
+    if password:
+        password = _check_password(password)
     from . import pgdog
     name = v.pg_ident(name, "login")
     if name in ROLES or name == "postgres":
         raise CredentialError(f"{name} is reserved for the control plane")
     try:
-        password = pgdog.add_user(cluster, name, database)
+        password = pgdog.add_user(cluster, name, database, password=password)
     except pgdog.PgDogError as exc:
         raise CredentialError(str(exc)) from exc
     record_rotation(f"app:{name}")
-    if cluster.pooler is not None and cluster.pooler.enabled:
+    if cluster.pooler is not None and cluster.pooler.enabled \
+            and pgdog.is_managed(cluster):
         try:
             pgdog.execute(cluster, pgdog.plan_apply(cluster), log=lambda m: None)
         except Exception as exc:  # noqa: BLE001
@@ -255,7 +267,8 @@ def remove_app_login(cluster: Cluster, name: str) -> str:
             f"could not drop {name} on {primary.name}: {exc}. If it owns tables, "
             "hand them to another role first (REASSIGN OWNED)") from exc
     creds.remove_user(name)
-    if cluster.pooler is not None and cluster.pooler.enabled:
+    if cluster.pooler is not None and cluster.pooler.enabled \
+            and pgdog.is_managed(cluster):
         try:
             pgdog.execute(cluster, pgdog.plan_apply(cluster), log=lambda m: None)
         except Exception:  # noqa: BLE001
@@ -333,23 +346,22 @@ PROBLEM_TEXT = {
 }
 
 
-def test_login(node, user: str, password: str) -> dict:
-    """Connect as `user` with `password` and say what happened.
+def _try_password(host: str, port: int, user: str, password: str,
+                  dsn: str, sql: str) -> dict:
+    """Run one query with a candidate password and say what happened.
 
     The password is written to a one-off 0600 passfile in a private
     memory directory (never an argument or an environment variable),
     used for one connection and wiped.
     """
     from . import vault
-    user = v.pg_ident(user, "login")
     password = _check_password(password)
     d = vault._private_dir()
     path = os.path.join(d, "pgpass")
     try:
-        pgpass.write_entry(node.host, node.port, user, password, path=Path(path))
+        pgpass.write_entry(host, port, user, password, path=Path(path))
         try:
-            r = t.query(_login_dsn(node, user), DB_LIST_SQL, timeout=15,
-                        passfile=path)
+            r = t.query(dsn, sql, timeout=15, passfile=path)
         except t.SQLError as exc:
             # psql read the password from the passfile, so its message
             # never holds it; it is still cut short for the console.
@@ -359,7 +371,7 @@ def test_login(node, user: str, password: str) -> dict:
             return {"ok": False, "problem": problem,
                     "message": PROBLEM_TEXT[problem], "detail": msg}
         return {"ok": True, "problem": None, "message": "It works.",
-                "databases": [row[0] for row in r.rows if row and row[0]]}
+                "rows": [row[0] for row in r.rows if row and row[0]]}
     finally:
         try:
             with open(path, "r+b") as fh:
@@ -368,6 +380,16 @@ def test_login(node, user: str, password: str) -> dict:
             pass
         import shutil
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_login(node, user: str, password: str, database: str = "postgres") -> dict:
+    """Sign in to a database server as `user` with `password`."""
+    user = v.pg_ident(user, "login")
+    out = _try_password(node.host, node.port, user, password,
+                        _login_dsn(node, user, database), DB_LIST_SQL)
+    if out["ok"]:
+        out["databases"] = out.pop("rows")
+    return out
 
 
 def save_login(cluster: Cluster, user: str, password: str,
@@ -481,3 +503,71 @@ def logins(cluster: Cluster) -> list[dict]:
         for name in vt.names(_VAULT_PREFIX):
             row(name[len(_VAULT_PREFIX):], "other", "A login you saved a password for")
     return out
+
+
+# ---------------------------------------------------------------------------
+# PgDog: its admin login, and app logins the operator already has
+# ---------------------------------------------------------------------------
+
+def save_pooler_admin(cluster: Cluster, user: str, password: str,
+                      save_untested: bool = False) -> dict:
+    """Test and keep the PgDog admin login's password.
+
+    It is tested against PgDog's admin database (SHOW POOLS), then saved
+    where the control plane reads it (the pgpass file) and as the admin
+    password a PgDog deploy writes, so a later deploy keeps it.
+    """
+    from . import pgdog
+    pooler = cluster.pooler
+    if pooler is None:
+        raise CredentialError("there is no PgDog in the topology yet")
+    user = v.pg_ident(user, "the admin login")
+    password = _check_password(password)
+    if not pgpass.writable():
+        raise CredentialError(f"the password file {pgpass.passfile_path()} is "
+                              "read-only, so nothing can be saved")
+    tls = f"sslmode={pooler.sslmode}" + (f" sslrootcert={pooler.sslrootcert}"
+                                          if pooler.sslrootcert else "")
+    dsn = (f"host={pooler.host} port={pooler.port} dbname={pooler.admin_db} "
+           f"user={user} {tls} connect_timeout=5 application_name=ha-control")
+    result = _try_password(pooler.host, pooler.port, user, password, dsn,
+                           "SHOW POOLS")
+    result.pop("rows", None)
+    if not result["ok"] and (result["problem"] != "unreachable" or not save_untested):
+        result.update(saved=False, tested_on=pooler.name)
+        return result
+    pgpass.write_entry(pooler.host, pooler.port, user, password)
+    pgpass.ensure_env()
+    if pgdog.is_managed(cluster):
+        # Our deploy writes the admin password into pgdog.toml: keep the
+        # operator's, so the next deploy does not replace it.
+        pgdog.Credentials().set_admin_password(password)
+    record_rotation("pooler:admin")
+    result.update(saved=True, tested=bool(result["ok"]), tested_on=pooler.name,
+                  fingerprint=fingerprint(password))
+    return result
+
+
+def adopt_app_login(cluster: Cluster, name: str, database: str,
+                    password: str) -> dict:
+    """Record an app login that already exists on the database.
+
+    Nothing changes on the database: the login and password are tested
+    on the primary (signing in to that database), and only then kept
+    for PgDog's users.toml.
+    """
+    from . import pgdog
+    name = v.pg_ident(name, "login")
+    database = v.pg_ident(database, "database")
+    if name in ROLES or name == "postgres":
+        raise CredentialError(f"{name} is reserved for the control plane")
+    password = _check_password(password)
+    result = test_login(cluster.primary_node, name, password, database)
+    result.pop("databases", None)
+    if not result["ok"]:
+        result.update(saved=False)
+        return result
+    pgdog.Credentials().set_user(name, database, password)
+    record_rotation(f"app:{name}")
+    result.update(saved=True, fingerprint=fingerprint(password))
+    return result

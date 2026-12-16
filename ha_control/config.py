@@ -215,6 +215,11 @@ class Pooler:
     admin_db: str = "pgdog_admin"
     admin_user: str = "pgdog_admin"
     enabled: bool = True
+    # True: the control plane installed this PgDog and owns its config
+    # files. False: it was connected as it was, and its files are the
+    # operator's - nothing may overwrite them. None: an older topology
+    # that did not say (see pgdog.is_managed).
+    managed: bool | None = None
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
     sslrootcert: str | None = field(default=None, repr=False, compare=False)
 
@@ -591,6 +596,7 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
             admin_db=pd.get("admin_db", "pgdog_admin"),
             admin_user=pd.get("admin_user", "pgdog_admin"),
             enabled=bool(pd.get("enabled", True)),
+            managed=pd.get("managed"),
         )
 
     cluster = Cluster(
@@ -714,6 +720,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "admin_db": cluster.pooler.admin_db,
             "admin_user": cluster.pooler.admin_user,
             "enabled": cluster.pooler.enabled,
+            **({"managed": cluster.pooler.managed}
+               if cluster.pooler.managed is not None else {}),
         }
     p.write_text(yaml.safe_dump(doc, sort_keys=False, default_flow_style=False))
     return p
