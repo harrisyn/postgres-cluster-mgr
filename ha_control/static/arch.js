@@ -527,15 +527,15 @@ function nodePassword(n) {
   return `
     <div class="subpanel dbpw__panel">
       <div class="dbpw__head">
-        <span class="micro" style="margin:0">Database password</span>${state}
+        <span class="micro" style="margin:0">Database sign-in</span>${state}
         ${!ro && !open ? `<button type="button" class="btn btn--ghost btn--xs" data-arch-pw="${esc(n.name)}">${c.login_saved ? 'Change' : 'Set'}</button>` : ''}
       </div>
       ${open && !ro ? `
         <p class="hint">${c.login_saved
-          ? `The saved password for <code>${esc(c.login)}</code> was refused. Type the current one.`
-          : `The control plane signs in as <code>${esc(c.login)}</code>. Type its password once: we test it on ${esc(n.name)}, then keep it for every server in this cluster.`}</p>
-        ${dbPasswordForm({ key, login: c.login, server: n.name, onSaved: 'topology' })}
-        <p class="hint">It is never shown again, here or anywhere else. A different login? Change it on the Edit tab.</p>` : ''}
+          ? (pwProblem ? `The saved password for <code>${esc(c.login)}</code> was refused. Type the current one, or another username.` : `Change the username or password the control plane signs in with.`)
+          : `The username and password the control plane signs in with. We test them on ${esc(n.name)}, then keep them for every server in this cluster.`}</p>
+        ${dbPasswordForm({ key, login: c.login, signin: true, server: n.name, onSaved: 'topology' })}
+        <p class="hint">Keep the username or type another; every server that used it switches. The password is never shown again.</p>` : ''}
     </div>`;
 }
 

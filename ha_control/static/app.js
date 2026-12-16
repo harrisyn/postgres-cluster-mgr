@@ -1500,7 +1500,7 @@ function dbPasswordForm(o) {
   const r = dbpw.result[o.key];
   let msg = '';
   if (r && r.saved) {
-    msg = `<p class="saybox saybox--ok">${r.tested ? `Saved. It works on ${esc(r.tested_on)}.` : `Saved without a test: ${esc(r.tested_on)} could not be reached.`}</p>`;
+    msg = `<p class="saybox saybox--ok">${r.tested ? `Saved. It works on ${esc(r.tested_on)}.` : `Saved without a test: ${esc(r.tested_on)} could not be reached.`}${r.signs_in_as ? ` The control plane now signs in as <code>${esc(r.signs_in_as)}</code>.` : ''}</p>`;
   } else if (r && r.error) {
     msg = `<p class="saybox saybox--bad">${esc(r.error)}</p>`;
   } else if (r) {
@@ -1514,10 +1514,11 @@ function dbPasswordForm(o) {
   return `
     <form class="dbpw" data-dbpw="${esc(o.key)}" data-server="${esc(o.server || '')}" data-after="${esc(o.onSaved || '')}" autocomplete="off">
       <div class="dbpw__row">
-        ${o.editable ? `<label class="field"><span class="field__label">Login</span>
+        ${o.editable || o.signin ? `<label class="field"><span class="field__label">${o.signin ? 'Username (database login)' : 'Login'}</span>
           <input class="field__input" name="login" type="text" value="${esc(o.login || '')}" spellcheck="false" autocomplete="off" placeholder="postgres" required></label>`
           : `<input type="hidden" name="login" value="${esc(o.login)}">`}
-        <label class="field"><span class="field__label">${o.editable ? 'Password' : `Password for <code>${esc(o.login)}</code>`}</span>
+        ${o.signin ? `<input type="hidden" name="replaces" value="${esc(o.login)}">` : ''}
+        <label class="field"><span class="field__label">${o.editable || o.signin ? 'Password' : `Password for <code>${esc(o.login)}</code>`}</span>
           <input class="field__input" name="password" type="password" autocomplete="new-password" spellcheck="false" required></label>
         <div class="dbpw__go"><button type="submit" class="btn btn--primary btn--sm">${esc(o.button || 'Test and save')}</button></div>
       </div>
@@ -1549,6 +1550,8 @@ async function dbpwSubmit(form, anyway) {
     server: form.getAttribute('data-server') || undefined,
     save_untested: !!anyway,
   };
+  const replaces = String(f.get('replaces') || '').trim();
+  if (replaces && replaces !== payload.login) payload.replaces = replaces;
   const btn = form.querySelector(anyway ? '[data-dbpw-anyway]' : '[type="submit"]');
   if (!payload.password) { toast('type the password', 'warn'); return; }
   busy(btn, true);
@@ -1563,14 +1566,16 @@ async function dbpwSubmit(form, anyway) {
   if (r && r.saved) {
     dbpwForget(key);
     form.querySelector('[name="password"]').value = '';
-    toast(`password for ${payload.login} saved`, 'ok');
+    toast(r.signs_in_as ? `the control plane now signs in as ${r.signs_in_as}` : `password for ${payload.login} saved`, 'ok');
   }
   busy(btn, false);
   const after = form.getAttribute('data-after');
   if (after === 'setup') {
     if (r && r.saved) {
       const nodes = (state.setup.info && state.setup.info.nodes) || [];
-      nodes.forEach((n) => { if (n.login === payload.login) n.password_saved = true; });
+      nodes.forEach((n) => {
+        if (n.login === payload.login || (payload.replaces && n.login === payload.replaces)) { n.login = payload.login; n.password_saved = true; }
+      });
       state.setup.detectError = null;
       await setupDetect(null);
     } else renderSetup();
@@ -1657,7 +1662,8 @@ function renderDbRoles() {
     ${isOpen && !ro ? `<div class="dbpw__inline">
       ${l.kind === 'managed' && !l.stored ? '<p class="hint">Setup creates this login with a strong random password, so usually there is nothing to type. Fill this in only if the login already exists on your database.</p>' : ''}
       ${l.stored ? '<p class="hint">This only changes the password the control plane uses. To change it on the database too, change it there first (or use Rotate), then save the new one here.</p>' : ''}
-      ${dbPasswordForm({ key: `cred:${l.login}`, login: l.login, onSaved: 'creds' })}
+      ${l.kind === 'connect' ? '<p class="hint">You can keep this username or type another login for the control plane to sign in with. Every server that used it switches to the new one.</p>' : ''}
+      ${dbPasswordForm({ key: `cred:${l.login}`, login: l.login, signin: l.kind === 'connect', onSaved: 'creds' })}
     </div>` : ''}`;
   }).join('');
   const other = !ro ? (open === '+' ? `<div class="dbpw__inline">
@@ -1696,7 +1702,7 @@ function renderDbRoles() {
   }
   const first = connectMissing.length && !ro ? `
     <p class="saybox" style="margin-bottom:15px"><b>The control plane cannot sign in to your database yet.</b>
-      Type the password for <code>${esc(connectMissing[0].login)}</code> below. We test it on the database first, and a wrong password is never saved.</p>` : '';
+      Type the username and password it should use below (we found <code>${esc(connectMissing[0].login)}</code>). We test it on the database first, and a wrong password is never saved.</p>` : '';
   body.innerHTML = `
     ${first}
     <div class="noderows noderows--creds">${rows}${pooler}</div>
@@ -2263,12 +2269,11 @@ function existingBody(st, primary) {
   const needPw = !d && primary.login && (primary.password_saved === false || pwError);
   if (needPw) {
     return `
-    <p>To read it, the control plane signs in to PostgreSQL as <code>${esc(primary.login)}</code>.
-      ${pwError && primary.password_saved ? 'The saved password was refused. Type the current one.' : 'Type that login\'s password.'}
+    <p>To read it, the control plane signs in to PostgreSQL. We found <code>${esc(primary.login)}</code>; keep it or type the username you want it to use, with its password.
+      ${pwError && primary.password_saved ? 'The saved password was refused.' : ''}
       We test it first, and keep it only on the control plane. It is never shown again.</p>
-    ${dbPasswordForm({ key: 'setup', login: primary.login, server: primary.name, onSaved: 'setup', button: 'Save and connect' })}
-    <p class="hint">Not sure of the password? It is the one you (or your hosting provider) set for <code>${esc(primary.login)}</code> when PostgreSQL was installed.
-      Signing in as a different login? Change it on the server's Edit tab in <a class="link" href="#/architecture">Architecture</a>.</p>`;
+    ${dbPasswordForm({ key: 'setup', login: primary.login, signin: true, server: primary.name, onSaved: 'setup', button: 'Save and connect' })}
+    <p class="hint">Not sure? It is the username and password you (or your hosting provider) set when PostgreSQL was installed. The login needs to be a superuser for setup to work.</p>`;
   }
   return `
     <div class="actions actions--start" style="margin-top:0">

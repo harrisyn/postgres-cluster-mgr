@@ -169,3 +169,33 @@ def test_the_api_saves_and_never_answers_with_the_password(
     assert status == 409
     _, acts = client.get("/api/activity")
     assert PW not in json.dumps(acts)
+
+
+def test_a_new_username_replaces_the_old_one_everywhere(
+        client, cluster_file, fake_cluster, monkeypatch, tmp_path):
+    monkeypatch.setenv("HA_CONTROL_PGPASSFILE", str(tmp_path / "pgpass"))
+    monkeypatch.setenv("HA_CONTROL_SSH_SECRET_DIR", str(tmp_path / "secrets"))
+    monkeypatch.setenv("HA_CONTROL_STORE", str(tmp_path / "store.enc"))
+    monkeypatch.setenv("HA_CONTROL_STORE_KEY", "test-store-key-0123456789")
+    store_mod._STORE_CACHE.clear()
+    store_mod.get_store().seed_if_missing()
+    monkeypatch.setattr(t, "query", FakePG())
+    client.login()
+    # A wrong password changes nothing, not even the username.
+    status, body = client.post("/api/credentials/login",
+                               {"login": "ops_admin", "password": "nope",
+                                "replaces": "ha_admin"})
+    assert status == 200 and not body["saved"], body
+    assert all(n.admin_user == "ha_admin" for n in cfg.load().nodes)
+    status, body = client.post("/api/credentials/login",
+                               {"login": "ops_admin", "password": PW,
+                                "replaces": "ha_admin"})
+    assert status == 200 and body["saved"] and body["signs_in_as"] == "ops_admin"
+    nodes = cfg.load().nodes
+    assert all(n.admin_user == "ops_admin" for n in nodes)
+    assert all(n.superuser == "ha_monitor" for n in nodes)  # untouched
+    status, body = client.post("/api/credentials/login",
+                               {"login": "x", "password": PW,
+                                "replaces": "bad name;"})
+    assert status == 400
+    store_mod._STORE_CACHE.clear()

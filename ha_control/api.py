@@ -2739,10 +2739,30 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         password = data.get("password")
         if not isinstance(password, str):
             password = ""
+        replaces = str(data.get("replaces") or "").strip()
+        store = None
+        if replaces and replaces != login:
+            # Checked before anything is saved, so a refused switch
+            # never leaves a password behind for a login nobody uses.
+            replaces = _v.pg_ident(replaces, "the old login")
+            store = self._editable_store()
+            if store is None:
+                return
         cluster = cfg.load()
         out = creds_mod.save_login(cluster, login, password, node_name=server,
                                    save_untested=bool(data.get("save_untested")))
         password = ""
+        if out.get("saved") and store is not None:
+            # The control plane signs in with a different login from now
+            # on: wherever a server used the old one, it uses this one.
+            def switch_login(c):
+                for n in c.nodes:
+                    if n.superuser == replaces:
+                        n.superuser = login
+                    if n.admin_user == replaces:
+                        n.admin_user = login
+            store.mutate(switch_login)
+            out["signs_in_as"] = login
         if out.get("saved"):
             self.server.cached_snapshot(force=True)
             self.server.activity.add(
