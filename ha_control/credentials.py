@@ -261,3 +261,223 @@ def remove_app_login(cluster: Cluster, name: str) -> str:
         except Exception:  # noqa: BLE001
             pass
     return f"{name} is gone from the database and from PgDog"
+
+
+# ---------------------------------------------------------------------------
+# Passwords the operator types in
+# ---------------------------------------------------------------------------
+#
+# A database the control plane did not create already has its logins
+# (often just `postgres`). The operator types that login's password
+# once; it is tested against the server before anything is kept, then
+# saved where libpq reads it (the 0600 pgpass file) and, when the
+# encrypted store is configured, a second copy goes to the vault so a
+# lost or replaced pgpass file is rebuilt from it at start-up. The
+# password is never sent back: the console only ever sees whether one
+# is saved, a fingerprint and when it was set.
+
+DB_LIST_SQL = ("SELECT datname FROM pg_database WHERE datallowconn "
+               "AND NOT datistemplate ORDER BY 1")
+
+_VAULT_PREFIX = "dblogin:"
+
+
+def _vault():
+    from . import vault
+    return vault if vault.available() else None
+
+
+def _check_password(password: str) -> str:
+    if not isinstance(password, str) or not password:
+        raise CredentialError("type the password")
+    if len(password) > 1024:
+        raise CredentialError("that password is longer than 1024 characters")
+    if any(ch in password for ch in "\r\n\0"):
+        raise CredentialError("a password cannot hold a line break")
+    return password
+
+
+def _login_dsn(node, user: str, database: str = "postgres") -> str:
+    return (f"host={node.host} port={node.port} dbname={database} "
+            f"user={user} {node._tls()} "
+            f"connect_timeout=5 application_name=ha-control")
+
+
+def _classify(message: str) -> str:
+    m = message.lower()
+    if "password authentication failed" in m or "no password supplied" in m \
+            or "authentication failed" in m:
+        return "wrong_password"
+    if "role" in m and "does not exist" in m:
+        return "no_such_login"
+    if "no pg_hba.conf entry" in m:
+        return "not_allowed"
+    if any(x in m for x in ("could not connect", "connection refused", "timed out",
+                            "timeout expired", "could not translate host",
+                            "no route to host", "network is unreachable")):
+        return "unreachable"
+    if "ssl" in m or "certificate" in m:
+        return "tls"
+    return "other"
+
+
+PROBLEM_TEXT = {
+    "wrong_password": ("The server refused this login and password: the password "
+                       "is wrong, or there is no such login on this database."),
+    "no_such_login": "There is no login with that name on this database.",
+    "not_allowed": ("The server does not accept connections from the control "
+                    "plane for this login (pg_hba.conf)."),
+    "unreachable": "The control plane could not reach the server right now.",
+    "tls": "The server's TLS setup refused the connection.",
+    "other": "The server refused the connection.",
+}
+
+
+def test_login(node, user: str, password: str) -> dict:
+    """Connect as `user` with `password` and say what happened.
+
+    The password is written to a one-off 0600 passfile in a private
+    memory directory (never an argument or an environment variable),
+    used for one connection and wiped.
+    """
+    from . import vault
+    user = v.pg_ident(user, "login")
+    password = _check_password(password)
+    d = vault._private_dir()
+    path = os.path.join(d, "pgpass")
+    try:
+        pgpass.write_entry(node.host, node.port, user, password, path=Path(path))
+        try:
+            r = t.query(_login_dsn(node, user), DB_LIST_SQL, timeout=15,
+                        passfile=path)
+        except t.SQLError as exc:
+            # psql read the password from the passfile, so its message
+            # never holds it; it is still cut short for the console.
+            msg = "\n".join(ln for ln in str(exc).strip().splitlines()
+                            if not ln.startswith("password retrieved from file"))[:500]
+            problem = _classify(msg)
+            return {"ok": False, "problem": problem,
+                    "message": PROBLEM_TEXT[problem], "detail": msg}
+        return {"ok": True, "problem": None, "message": "It works.",
+                "databases": [row[0] for row in r.rows if row and row[0]]}
+    finally:
+        try:
+            with open(path, "r+b") as fh:
+                fh.write(b"\0" * max(os.path.getsize(path), 1))
+        except OSError:
+            pass
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def save_login(cluster: Cluster, user: str, password: str,
+               node_name: str | None = None, save_untested: bool = False) -> dict:
+    """Test a password and keep it for every server in the cluster.
+
+    Physical replicas copy the primary's logins, so one login has one
+    password on every server: it is saved for each of them. A wrong
+    password is never saved. A server that cannot be reached right now
+    only blocks the save until the operator says to keep it untested.
+    """
+    user = v.pg_ident(user, "login")
+    password = _check_password(password)
+    if node_name:
+        node = next((n for n in cluster.nodes if n.name == node_name), None)
+        if node is None:
+            raise CredentialError(f"there is no server called {node_name}")
+    else:
+        node = cluster.primary_node
+    if not pgpass.writable():
+        raise CredentialError(f"the password file {pgpass.passfile_path()} is "
+                              "read-only, so nothing can be saved. Mount it "
+                              "writable (see docs/configuration.md)")
+    result = test_login(node, user, password)
+    if not result["ok"]:
+        if result["problem"] != "unreachable" or not save_untested:
+            result.update(saved=False, tested_on=node.name)
+            return result
+    targets = list(cluster.nodes)
+    for n in targets:
+        pgpass.write_entry(n.host, n.port, user, password)
+    pgpass.ensure_env()
+    vt = _vault()
+    if vt is not None:
+        vt.put(_VAULT_PREFIX + user, password,
+               meta={"fingerprint": fingerprint(password)})
+    record_rotation(f"role:{user}")
+    result.update(saved=True, tested_on=node.name,
+                  tested=bool(result["ok"]),
+                  servers=[n.name for n in targets],
+                  fingerprint=fingerprint(password),
+                  encrypted_copy=vt is not None)
+    return result
+
+
+def restore_saved_logins(cluster: Cluster) -> int:
+    """Put back pgpass entries that the vault holds and the file lost.
+
+    Runs at start-up. Returns how many entries were written. An entry
+    already in the file is left alone, so a rotation that wrote the
+    file is never undone by an older vault copy.
+    """
+    vt = _vault()
+    if vt is None or not pgpass.writable():
+        return 0
+    written = 0
+    for name in vt.names(_VAULT_PREFIX):
+        user = name[len(_VAULT_PREFIX):]
+        for n in cluster.nodes:
+            if pgpass.read_entry(n.host, n.port, user) is not None:
+                continue
+            pw = vt.get_text(name)
+            if not pw:
+                break
+            pgpass.write_entry(n.host, n.port, user, pw)
+            written += 1
+    if written:
+        pgpass.ensure_env()
+    return written
+
+
+def logins(cluster: Cluster) -> list[dict]:
+    """Every database login the control plane knows about, in plain words.
+
+    First the logins the control plane signs in with today (the ones on
+    each server's settings, often `postgres` on a database it did not
+    create), then the roles setup creates, then any other login a
+    password was saved for. Never a password.
+    """
+    rot = _rotations()
+    primary = cluster.primary_node
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def row(user: str, kind: str, used_for: str) -> None:
+        if user in seen:
+            return
+        seen.add(user)
+        pw = pgpass.read_entry(primary.host, primary.port, user)
+        on = [n.name for n in cluster.nodes if pgpass.read_entry(n.host, n.port, user)]
+        out.append({
+            "login": user, "kind": kind, "used_for": used_for,
+            "stored": bool(pw), "fingerprint": fingerprint(pw), "servers": on,
+            "missing_on": [n.name for n in cluster.nodes if n.name not in on] if pw else [],
+            "set_at": rot.get(f"role:{user}") if pw else None,
+            "rotatable": bool(pw) and user in ROLES,
+        })
+
+    for n in cluster.nodes:
+        if n.admin_user:
+            row(n.admin_user, "connect",
+                "The control plane signs in with this login to make changes")
+        row(n.superuser, "connect",
+            "The control plane signs in with this login to read health")
+    for role, used_for in ROLES.items():
+        if role == "ha_logical" and not cluster.logical:
+            continue
+        row(role, "managed", used_for[0].upper() + used_for[1:])
+    vt = _vault()
+    if vt is not None:
+        for name in vt.names(_VAULT_PREFIX):
+            row(name[len(_VAULT_PREFIX):], "other", "A login you saved a password for")
+    return out

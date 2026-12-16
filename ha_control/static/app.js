@@ -1486,6 +1486,131 @@ function renderMesh() {
 
 /* ------------------------------------------------- database credentials -- */
 
+/* A database login's password: typed once, tested against the server,
+   then saved on the control plane. It is never sent back to the browser,
+   so every place that asks for one uses this same small form.
+
+   key       a name for this form, so a re-render keeps its state
+   login     the database login (fixed unless `editable`)
+   server    the server to test it on (default: the primary)
+   onSaved   what to reload afterwards: 'creds' | 'topology' | 'setup' */
+const dbpw = { typed: {}, result: {} };
+
+function dbPasswordForm(o) {
+  const r = dbpw.result[o.key];
+  let msg = '';
+  if (r && r.saved) {
+    msg = `<p class="saybox saybox--ok">${r.tested ? `Saved. It works on ${esc(r.tested_on)}.` : `Saved without a test: ${esc(r.tested_on)} could not be reached.`}${r.signs_in_as ? ` The control plane now signs in as <code>${esc(r.signs_in_as)}</code>.` : ''}</p>`;
+  } else if (r && r.error) {
+    msg = `<p class="saybox saybox--bad">${esc(r.error)}</p>`;
+  } else if (r) {
+    msg = `<div class="saybox saybox--bad"><b>Not saved.</b> ${esc(r.message)}
+      ${r.problem === 'wrong_password' ? ' Check it and type it again.' : ''}
+      ${r.problem === 'no_such_login' ? ' Check the spelling of the login, or create it on the database first.' : ''}
+      ${r.problem === 'not_allowed' ? ' Allow the control plane\'s address for this login in the server\'s pg_hba.conf, reload PostgreSQL and try again.' : ''}
+      ${r.detail ? `<details class="dbpw__detail"><summary>What the server said</summary><code>${esc(r.detail)}</code></details>` : ''}</div>
+      ${r.problem === 'unreachable' ? '<div class="actions actions--start"><button type="button" class="btn btn--secondary btn--sm" data-dbpw-anyway="1">Save it anyway, test later</button></div>' : ''}`;
+  }
+  return `
+    <form class="dbpw" data-dbpw="${esc(o.key)}" data-server="${esc(o.server || '')}" data-after="${esc(o.onSaved || '')}" autocomplete="off">
+      <div class="dbpw__row">
+        ${o.editable || o.signin ? `<label class="field"><span class="field__label">${o.signin ? 'Username (database login)' : 'Login'}</span>
+          <input class="field__input" name="login" type="text" value="${esc(o.login || '')}" spellcheck="false" autocomplete="off" placeholder="postgres" required></label>`
+          : `<input type="hidden" name="login" value="${esc(o.login)}">`}
+        ${o.signin ? `<input type="hidden" name="replaces" value="${esc(o.login)}">` : ''}
+        <label class="field"><span class="field__label">${o.editable || o.signin ? 'Password' : `Password for <code>${esc(o.login)}</code>`}</span>
+          <input class="field__input" name="password" type="password" autocomplete="new-password" spellcheck="false" required></label>
+        <div class="dbpw__go"><button type="submit" class="btn btn--primary btn--sm">${esc(o.button || 'Test and save')}</button></div>
+      </div>
+      ${msg}
+    </form>`;
+}
+
+/* A periodic re-render must not empty a password the person is typing:
+   what they type is kept in memory only, and put back into the new form. */
+function dbpwRestore() {
+  document.querySelectorAll('form[data-dbpw]').forEach((f) => {
+    const key = f.getAttribute('data-dbpw');
+    const inp = f.querySelector('[name="password"]');
+    if (inp && !inp.value && dbpw.typed[key]) inp.value = dbpw.typed[key];
+  });
+}
+
+function dbpwForget(key) {
+  if (key) { delete dbpw.typed[key]; return; }
+  dbpw.typed = {};
+}
+
+async function dbpwSubmit(form, anyway) {
+  const key = form.getAttribute('data-dbpw');
+  const f = new FormData(form);
+  const payload = {
+    login: String(f.get('login') || '').trim(),
+    password: String(f.get('password') || ''),
+    server: form.getAttribute('data-server') || undefined,
+    save_untested: !!anyway,
+  };
+  const replaces = String(f.get('replaces') || '').trim();
+  if (replaces && replaces !== payload.login) payload.replaces = replaces;
+  const btn = form.querySelector(anyway ? '[data-dbpw-anyway]' : '[type="submit"]');
+  if (!payload.password) { toast('type the password', 'warn'); return; }
+  busy(btn, true);
+  let r;
+  try {
+    r = await api('/api/credentials/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  } catch (err) {
+    r = { error: err.message };
+  }
+  payload.password = '';
+  dbpw.result[key] = r;
+  if (r && r.saved) {
+    dbpwForget(key);
+    form.querySelector('[name="password"]').value = '';
+    toast(r.signs_in_as ? `the control plane now signs in as ${r.signs_in_as}` : `password for ${payload.login} saved`, 'ok');
+  }
+  busy(btn, false);
+  const after = form.getAttribute('data-after');
+  if (after === 'setup') {
+    if (r && r.saved) {
+      const nodes = (state.setup.info && state.setup.info.nodes) || [];
+      nodes.forEach((n) => {
+        if (n.login === payload.login || (payload.replaces && n.login === payload.replaces)) { n.login = payload.login; n.password_saved = true; }
+      });
+      state.setup.detectError = null;
+      await setupDetect(null);
+    } else renderSetup();
+  } else if (after === 'topology') {
+    if (typeof loadTopology === 'function') await loadTopology(!!(r && r.saved));
+    if (r && r.saved && typeof loadStatus === 'function') loadStatus();
+  } else {
+    if (r && r.saved && typeof loadStatus === 'function') loadStatus();
+    await loadDbCreds();
+  }
+  dbpwRestore();
+}
+
+document.addEventListener('submit', (ev) => {
+  const form = ev.target.closest && ev.target.closest('form[data-dbpw]');
+  if (!form) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  dbpwSubmit(form, false);
+}, true);
+document.addEventListener('click', (ev) => {
+  const b = ev.target.closest && ev.target.closest('[data-dbpw-anyway]');
+  if (!b) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  dbpwSubmit(b.closest('form[data-dbpw]'), true);
+}, true);
+document.addEventListener('input', (ev) => {
+  const form = ev.target.closest && ev.target.closest('form[data-dbpw]');
+  if (form && ev.target.name === 'password') dbpw.typed[form.getAttribute('data-dbpw')] = ev.target.value;
+});
+new MutationObserver(() => { if (Object.keys(dbpw.typed).length) dbpwRestore(); })
+  .observe(document.documentElement, { childList: true, subtree: true });
+
+
 async function loadDbCreds() {
   try {
     state.creds.data = await api('/api/credentials/inventory');
@@ -1510,15 +1635,42 @@ function renderDbRoles() {
   if (state.job && state.job.action === 'rotate') { body.innerHTML = renderJob('rotate', state.job); return; }
   if (!d) { body.innerHTML = '<div class="skeleton" style="height:120px"></div>'; return; }
   const plan = state.creds.rotate;
-  const rows = d.roles.map((r) => `
+  const ro = state.readOnly;
+  const logins = d.logins || [];
+  const open = state.creds.pwOpen;
+  const connectMissing = logins.filter((l) => l.kind === 'connect' && !l.stored);
+  const status = (l) => {
+    if (l.stored) return '<span class="chip chip--ok"><i class="chip__dot"></i>saved</span>';
+    if (l.kind === 'connect') return '<span class="chip chip--warn"><i class="chip__dot"></i>needs a password</span>';
+    return '<span class="chip"><i class="chip__dot"></i>not created yet</span>';
+  };
+  const rows = logins.map((l) => {
+    const isOpen = open === l.login || (open === undefined && l.kind === 'connect' && !l.stored);
+    const meta = [esc(l.used_for)];
+    if (l.stored) meta.push(`set ${setAt(l.set_at)}`);
+    if (l.stored && l.missing_on && l.missing_on.length) meta.push(`not saved for ${esc(l.missing_on.join(', '))} yet`);
+    const buttons = ro ? '<span></span>' : `<span class="actions" style="margin:0">
+        <button class="btn ${isOpen ? 'btn--ghost' : 'btn--secondary'} btn--sm" data-dbpw-open="${esc(l.login)}" aria-expanded="${isOpen}">${isOpen ? 'Close' : (l.stored ? 'Change password' : 'Set password')}</button>
+        ${l.rotatable ? `<button class="btn btn--ghost btn--sm" data-rotate="${esc(l.login)}" title="Make a new random password and put it everywhere it is used">Rotate</button>` : ''}</span>`;
+    return `
     <div class="noderow">
-      <span class="noderow__name">${esc(r.role)}</span>
-      <span class="noderow__addr">${r.stored
-        ? `<span class="chip chip--ok"><i class="chip__dot"></i>stored</span> <code class="fp" title="first 12 hex digits of the SHA-256 of the password">${esc(r.fingerprint)}</code>`
-        : '<span class="chip"><i class="chip__dot"></i>not managed here</span>'}</span>
-      <span class="noderow__meta">${esc(r.used_for)}${r.stored ? ` · set ${setAt(r.set_at)}` : ''}</span>
-      ${!state.readOnly && r.rotatable ? `<button class="btn btn--secondary btn--sm" data-rotate="${esc(r.role)}">Rotate</button>` : '<span></span>'}
-    </div>`).join('');
+      <span class="noderow__name"><code>${esc(l.login)}</code></span>
+      <span class="noderow__addr">${status(l)}${l.fingerprint ? ` <code class="fp" title="A short fingerprint of the password, so you can tell two apart. It cannot be turned back into the password.">${esc(l.fingerprint)}</code>` : ''}</span>
+      <span class="noderow__meta">${meta.join(' · ')}</span>
+      ${buttons}
+    </div>
+    ${isOpen && !ro ? `<div class="dbpw__inline">
+      ${l.kind === 'managed' && !l.stored ? '<p class="hint">Setup creates this login with a strong random password, so usually there is nothing to type. Fill this in only if the login already exists on your database.</p>' : ''}
+      ${l.stored ? '<p class="hint">This only changes the password the control plane uses. To change it on the database too, change it there first (or use Rotate), then save the new one here.</p>' : ''}
+      ${l.kind === 'connect' ? '<p class="hint">You can keep this username or type another login for the control plane to sign in with. Every server that used it switches to the new one.</p>' : ''}
+      ${dbPasswordForm({ key: `cred:${l.login}`, login: l.login, signin: l.kind === 'connect', onSaved: 'creds' })}
+    </div>` : ''}`;
+  }).join('');
+  const other = !ro ? (open === '+' ? `<div class="dbpw__inline">
+      <p class="hint">Any other login on your database. It is tested on the primary before it is saved.</p>
+      ${dbPasswordForm({ key: 'cred:+', login: '', editable: true, onSaved: 'creds' })}
+      <div class="actions actions--start" style="margin:0"><button class="btn btn--ghost btn--sm" data-dbpw-open="+" aria-expanded="true">Cancel</button></div>
+    </div>` : '<div class="actions actions--start"><button class="btn btn--ghost btn--sm" data-dbpw-open="+">Save a password for another login</button></div>') : '';
   const pooler = d.pooler ? `
     <div class="noderow">
       <span class="noderow__name">PgDog admin</span>
@@ -1548,13 +1700,19 @@ function renderDbRoles() {
         </div>
       </div>`;
   }
+  const first = connectMissing.length && !ro ? `
+    <p class="saybox" style="margin-bottom:15px"><b>The control plane cannot sign in to your database yet.</b>
+      Type the username and password it should use below (we found <code>${esc(connectMissing[0].login)}</code>). We test it on the database first, and a wrong password is never saved.</p>` : '';
   body.innerHTML = `
+    ${first}
     <div class="noderows noderows--creds">${rows}${pooler}</div>
+    ${other}
     ${planBox}
-    <p class="hint">Passwords are 256-bit random values stored on the app host in
-      <code>${esc(d.passfile)}</code> (mode 0600). PostgreSQL only ever receives a
-      SCRAM verifier, and the servers read their copies from passfiles, so no password
-      appears in a command line, a connection string or a log.</p>`;
+    <p class="hint">Passwords are kept on the control plane only: in its password file
+      <code>${esc(d.passfile)}</code>, which only the app can read${d.encrypted_store ? ', and encrypted in its store' : ''}.
+      This page never shows a password again; it can only be replaced. Passwords that
+      setup or Rotate makes are 256-bit random values, and no password ever appears in a
+      command line, a connection string or a log.</p>`;
 }
 
 function renderAppLogins() {
@@ -1603,9 +1761,11 @@ function renderAppLogins() {
       <label class="field"><span class="field__label">Login name</span>
         <input class="field__input" id="app-name" type="text" autocomplete="off" spellcheck="false" placeholder="shop_api"></label>
       <label class="field"><span class="field__label">Database</span>
-        <select class="field__input" id="app-db">${dbs}</select></label>
+        ${dbs ? `<select class="field__input" id="app-db">${dbs}</select>`
+              : '<input class="field__input" id="app-db" type="text" autocomplete="off" spellcheck="false" placeholder="your database name">'}</label>
       <div class="actions" style="align-self:end"><button class="btn btn--primary btn--sm" id="btn-app-create">Create login</button></div>
     </div>
+    ${dbs ? '' : '<p class="hint">Your databases are listed here once the control plane can sign in to the primary. Until then, type the name.</p>'}
     <p class="hint">A new login gets CONNECT on one database and nothing else; grant table
       privileges to it as you would for any role. ${d.pooler ? 'PgDog is updated in the same step.' : 'PgDog is not set up yet, so connect straight to the primary.'}</p>`}`;
 }
@@ -2105,12 +2265,21 @@ function existingBody(st, primary) {
   if (f.mode !== 'existing') f.mode = 'existing';
   const d = st.detected;
   const major = d ? d.major : null;
+  const pwError = /password|authentication failed/i.test(st.detectError || '');
+  const needPw = !d && primary.login && (primary.password_saved === false || pwError);
+  if (needPw) {
+    return `
+    <p>To read it, the control plane signs in to PostgreSQL. We found <code>${esc(primary.login)}</code>; keep it or type the username you want it to use, with its password.
+      ${pwError && primary.password_saved ? 'The saved password was refused.' : ''}
+      We test it first, and keep it only on the control plane. It is never shown again.</p>
+    ${dbPasswordForm({ key: 'setup', login: primary.login, signin: true, server: primary.name, onSaved: 'setup', button: 'Save and connect' })}
+    <p class="hint">Not sure? It is the username and password you (or your hosting provider) set when PostgreSQL was installed. The login needs to be a superuser for setup to work.</p>`;
+  }
   return `
     <div class="actions actions--start" style="margin-top:0">
       <button class="btn ${d ? 'btn--ghost' : 'btn--primary'} btn--sm" type="button" id="btn-setup-detect">${d ? 'Read it again' : `Connect to ${esc(primary.name || 'the primary')}`}</button>
     </div>
     ${errBox('Could not connect', st.detectError)}
-    ${st.detectError ? '<p class="hint">The control plane signs in to PostgreSQL with its admin login. If the database has a password, add it on the Credentials page (or the pgpass file), then try again.</p>' : ''}
     ${renderDetected(d)}
     ${d && d.in_recovery ? '<p class="saybox saybox--bad">This one is a standby copy, not the primary. Pick the server that accepts writes.</p>' : ''}
     ${d && !d.in_recovery ? `
@@ -3155,6 +3324,20 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     if (sb('[data-rotate-cancel]')) { state.creds.rotate = null; renderDbRoles(); return; }
+    if (sb('[data-dbpw-open]')) {
+      const btn = sb('[data-dbpw-open]');
+      const who = btn.getAttribute('data-dbpw-open');
+      // A second click closes it again, and forgets anything typed.
+      const wasOpen = btn.getAttribute('aria-expanded') === 'true';
+      if (state.creds.pwOpen) dbpwForget(`cred:${state.creds.pwOpen}`);
+      if (wasOpen) dbpwForget(`cred:${who}`);
+      state.creds.pwOpen = wasOpen ? null : who;
+      delete dbpw.result[`cred:${who}`];
+      renderDbRoles();
+      const inp = document.querySelector(`form[data-dbpw="cred:${CSS.escape(who)}"] [name="${who === '+' ? 'login' : 'password'}"]`);
+      if (inp) inp.focus();
+      return;
+    }
     if (sb('#btn-rotate-execute') && state.creds.rotate) {
       const role = state.creds.rotate.role;
       const confirm = (($('#rotate-confirm') || {}).value || '').trim();

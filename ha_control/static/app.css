@@ -1150,3 +1150,21 @@ a.btn { text-decoration: none; }
   .savebar .field__input { width: 100%; }
 }
 .jstep__body .actions { margin-top: 0; }
+
+/* A database login's password form (Credentials, server drawer, Get started) */
+.dbpw { display: grid; gap: 10px; margin: 0; }
+.dbpw__row { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.dbpw__row:has(> label + label) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.dbpw__go { display: flex; }
+.dbpw__detail { margin-top: 6px; font-size: 12px; }
+.dbpw__detail code { display: block; margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dbpw__inline { padding: 12px 15px 15px; border-bottom: 1px solid var(--border); background: var(--grey-30); display: grid; gap: 10px; }
+.dbpw__inline .hint { margin: 0; }
+.noderows .dbpw__inline:last-child { border-bottom: 0; }
+.dbpw__panel { margin: 15px 0; display: grid; gap: 10px; }
+.dbpw__panel .hint { margin: 0; }
+.dbpw__head { display: flex; align-items: center; gap: 8px; }
+.dbpw__head .btn { margin-left: auto; }
+@media (max-width: 640px) {
+  .dbpw__row, .dbpw__row:has(> label + label) { grid-template-columns: 1fr; }
+}
