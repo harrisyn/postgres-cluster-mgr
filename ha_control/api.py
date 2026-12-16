@@ -1126,6 +1126,9 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             if path == "/api/credentials/app":
                 self._api_cred_app()
                 return
+            if path == "/api/credentials/login":
+                self._api_cred_login()
+                return
             if path == "/api/credentials/app/remove":
                 self._api_cred_app_remove()
                 return
@@ -1968,7 +1971,11 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         if cluster is not None:
             nodes = [{"name": n.name, "host": n.host, "port": n.port,
                       "primary": n.name == cluster.primary,
-                      "service": n.service or None} for n in cluster.nodes]
+                      "service": n.service or None,
+                      "login": n.admin_user or n.superuser,
+                      "password_saved": pgpass_mod().read_entry(
+                          n.host, n.port, n.admin_user or n.superuser) is not None}
+                     for n in cluster.nodes]
         self._json(200, {
             "checks": [c.view() for c in checks],
             "ready": all(c.ok for c in checks if c.blocking),
@@ -2664,7 +2671,19 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             return
         cluster = cfg.load()
         out = creds_mod.inventory(cluster)
-        out["databases"] = list(cluster.primary_node.databases)
+        out["logins"] = creds_mod.logins(cluster)
+        from . import vault
+        out["encrypted_store"] = vault.available()
+        dbs = list(cluster.primary_node.databases)
+        if not dbs:
+            # Nothing chosen yet: offer what the database actually holds,
+            # when the control plane can sign in to it.
+            primary = cluster.primary_node
+            r = transport_mod.try_query(primary.admin_dsn(), creds_mod.DB_LIST_SQL,
+                                timeout=5)
+            dbs = [row[0] for row in (r.rows if r else []) if row and row[0]
+                   and row[0] != "postgres"]
+        out["databases"] = dbs
         out["pooler"] = bool(cluster.pooler is not None and cluster.pooler.enabled)
         self._json(200, out)
 
@@ -2707,6 +2726,36 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         job = self.server.jobs.submit("rotate", role, run)
         self._json(202, job.view())
 
+    def _api_cred_login(self) -> None:
+        """Test and save the password of a database login. The password
+        is in this request only: never in the answer, a log or the
+        activity feed (which gets a fingerprint)."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        login = str(data.get("login") or "").strip()
+        server = str(data.get("server") or "").strip() or None
+        password = data.get("password")
+        if not isinstance(password, str):
+            password = ""
+        cluster = cfg.load()
+        out = creds_mod.save_login(cluster, login, password, node_name=server,
+                                   save_untested=bool(data.get("save_untested")))
+        password = ""
+        if out.get("saved"):
+            self.server.cached_snapshot(force=True)
+            self.server.activity.add(
+                sess.username or "operator", f"password saved -> {login}", "ok",
+                f"fingerprint {out['fingerprint']}; "
+                + ("tested on " + out["tested_on"] if out.get("tested")
+                   else "saved untested, " + out["tested_on"] + " was unreachable"))
+        else:
+            self.server.activity.add(
+                sess.username or "operator", f"password check -> {login}",
+                "failed", out.get("message") or "refused")
+        self._json(200, out)
+
     def _api_cred_app(self) -> None:
         """Create or re-key an application login. The password is in this
         one response (TLS, no-store) and nowhere else the browser sees:
@@ -2725,6 +2774,31 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                              "confirm")
             return
         cluster = cfg.load()
+        known = {d for n in cluster.nodes for d in n.databases}
+        if database and database not in known:
+            # A database that is on the server but not chosen for routing
+            # yet: a login for it means it is wanted, so it joins the
+            # topology - but only if the primary really holds it.
+            database = _v.pg_ident(database, "database")
+            primary = cluster.primary_node
+            r = transport_mod.try_query(primary.admin_dsn(),
+                                        creds_mod.DB_LIST_SQL, timeout=10)
+            live = {row[0] for row in (r.rows if r else []) if row}
+            if database not in live:
+                self._error(409, f"there is no database called {database} on "
+                                 f"{primary.name}" + ("" if r else
+                                 " (or the control plane cannot sign in to it: "
+                                 "save its password above first)"), code="blocked")
+                return
+            store = self._editable_store()
+            if store is None:
+                return
+
+            def add_db(c):
+                for n in c.nodes:
+                    if database not in n.databases:
+                        n.databases.append(database)
+            cluster = store.mutate(add_db)
         try:
             password = creds_mod.app_login(cluster, name, database)
         except pgdog.PgDogError as exc:
@@ -2915,6 +2989,16 @@ def serve() -> None:
               f"{redact(str(exc))}", flush=True)
     from . import vault as vault_mod
     vault_mod.cleanup_stale()
+    # Passwords typed into the console keep an encrypted copy in the
+    # store; put back any that a replaced pgpass file lost.
+    try:
+        n = creds_mod.restore_saved_logins(cfg.load())
+        if n:
+            print(f"ha-control: restored {n} saved database password(s) "
+                  "to the pgpass file", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ha-control: saved database passwords were not restored: "
+              f"{redact(str(exc))}", flush=True)
     authenticator = auth_mod.Authenticator()
     for warning in authenticator.config.warnings:
         print(f"ha-control: {warning}", flush=True)

@@ -55,7 +55,8 @@ class SQLResult:
         return self.rows[0][0]
 
 
-def _psql(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
+def _psql(dsn: str, sql: str, timeout: int = 30,
+          passfile: str | None = None) -> SQLResult:
     """Run a query with psql in a machine-readable format.
 
     Uses `-A -t -F` with a field separator that cannot appear in a
@@ -69,10 +70,15 @@ def _psql(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
         "--csv",
         "-c", sql,
     ]
+    env = None
+    if passfile is not None:
+        # A one-off passfile (a password being tested before it is
+        # saved). Still a file, never an argument or PGPASSWORD.
+        env = dict(os.environ, PGPASSFILE=passfile)
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, env=env,
         )
     except FileNotFoundError as exc:
         raise SQLError("psql is not installed on this host") from exc
@@ -94,8 +100,9 @@ def _psql(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
     return SQLResult(header, body)
 
 
-def query(dsn: str, sql: str, timeout: int = 30) -> SQLResult:
-    return _psql(dsn, sql, timeout)
+def query(dsn: str, sql: str, timeout: int = 30,
+          passfile: str | None = None) -> SQLResult:
+    return _psql(dsn, sql, timeout, passfile=passfile)
 
 
 def scalar(dsn: str, sql: str, timeout: int = 30):

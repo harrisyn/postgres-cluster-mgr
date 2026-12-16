@@ -402,6 +402,8 @@ function closeDrawer() {
   dr.classList.remove('is-open');
   $('#arch-scrim').hidden = true;
   arch.drawer = null;
+  arch.pwOpen = undefined;
+  if (typeof dbpwForget === 'function') dbpwForget();
   if (arch.add) arch.add.password = null;
   arch.add = null;
   arch.pool = null;
@@ -505,8 +507,36 @@ function connectionView(c) {
     </div>
     <p class="micro">Connection string</p>
     <div class="uri"><code>${esc(c.uri)}</code>${copyBtn(c.uri, 'connection string')}</div>
-    <p class="hint">No password is ever shown here. Use the login's own password from your secret store${c.ca_file ? ', and keep the CA file next to the app for verify-full' : ''}.</p>
+    <p class="hint">Passwords are never shown here${c.ca_file ? '. Keep the CA file next to your app for verify-full' : ''}.</p>
     ${c.note ? `<p class="hint">${esc(c.note)}</p>` : ''}`;
+}
+
+/* The password the control plane signs in with. Open by default when
+   none is saved, or when the last error says the password is the problem. */
+function nodePassword(n) {
+  const c = n.connection || {};
+  if (!c.login || typeof dbPasswordForm !== 'function') return '';
+  const d = arch.data || {};
+  const ro = !!((d.control_plane || {}).read_only) || !d.editable;
+  const pwProblem = /password|authentication failed/i.test(n.error || '');
+  const key = `node:${n.name}`;
+  const open = arch.pwOpen === n.name || ((!c.login_saved || pwProblem) && arch.pwOpen !== false);
+  const state = c.login_saved
+    ? (pwProblem ? '<span class="chip chip--bad chip--sm">saved, but refused</span>' : '<span class="chip chip--ok chip--sm">saved</span>')
+    : '<span class="chip chip--warn chip--sm">not saved</span>';
+  return `
+    <div class="subpanel dbpw__panel">
+      <div class="dbpw__head">
+        <span class="micro" style="margin:0">Database password</span>${state}
+        ${!ro && !open ? `<button type="button" class="btn btn--ghost btn--xs" data-arch-pw="${esc(n.name)}">${c.login_saved ? 'Change' : 'Set'}</button>` : ''}
+      </div>
+      ${open && !ro ? `
+        <p class="hint">${c.login_saved
+          ? `The saved password for <code>${esc(c.login)}</code> was refused. Type the current one.`
+          : `The control plane signs in as <code>${esc(c.login)}</code>. Type its password once: we test it on ${esc(n.name)}, then keep it for every server in this cluster.`}</p>
+        ${dbPasswordForm({ key, login: c.login, server: n.name, onSaved: 'topology' })}
+        <p class="hint">It is never shown again, here or anywhere else. A different login? Change it on the Edit tab.</p>` : ''}
+    </div>`;
 }
 
 function nodeConnection(n) {
@@ -526,7 +556,7 @@ function nodeConnection(n) {
     actions.push('<a class="btn btn--secondary btn--sm" href="#/replication" data-arch-close>Rejoin…</a>');
   }
   actions.push('<a class="btn btn--ghost btn--sm" href="#/servers" data-arch-close>Server health</a>');
-  return `${connectionView(n.connection)}${extra}<div class="actions">${actions.join('')}</div>`;
+  return `${connectionView(n.connection)}${nodePassword(n)}${extra}<div class="actions">${actions.join('')}</div>`;
 }
 
 function tailnetView(t, nodeName) {
@@ -1308,6 +1338,7 @@ function archClick(ev) {
     navigator.clipboard.writeText(text).then(() => toast('copied', 'ok'), () => toast('select the text and copy it', 'warn'));
     return true;
   }
+  if ((b = hit('[data-arch-pw]'))) { arch.pwOpen = b.getAttribute('data-arch-pw'); renderDrawer(); const i = $('#arch-drawer form[data-dbpw] [name="password"]'); if (i) i.focus(); return true; }
   if ((b = hit('[data-arch-discover-node]'))) { discoverNode(b.getAttribute('data-arch-discover-node'), b); return true; }
   if ((b = hit('[data-arch-switch]'))) {
     const name = b.getAttribute('data-arch-switch');

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from . import mesh as mesh_mod
 from . import pgdog
+from . import secrets as pgpass
 from . import validate as v
 from .config import Cluster
 
@@ -182,6 +183,8 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
                 "sslmode": client_mode,
                 "ca_file": CA_FILE if ca_available else None,
                 "login": login,
+                # Whether its secret is saved (never the secret itself).
+                "login_saved": pgpass.read_entry(n.host, n.port, login) is not None,
                 "uri": _uri(login, n.host, n.port,
                             (app_dbs or ["postgres"])[0], client_mode),
                 "note": ("Direct connections are for operators. "
