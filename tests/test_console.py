@@ -141,12 +141,12 @@ def test_a_resize_only_touches_a_pseudo_terminal():
             console.resize_command(bad, 80, 24)
 
 
-def test_the_relay_runs_a_real_pty_and_follows_resizes():
+def test_the_relay_runs_a_real_pty_and_follows_resizes(tmp_path):
     """The relay that runs on the server, here on this machine."""
     import subprocess
     proc = subprocess.Popen([sys.executable, "-c", console.RELAY, "90", "30"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            env=dict(os.environ, SHELL="/bin/sh", HOME=os.getcwd()))
+                            env=dict(os.environ, SHELL="/bin/sh", HOME=str(tmp_path)))
     import select as _select
     out = b""
 
