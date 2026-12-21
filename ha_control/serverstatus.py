@@ -210,8 +210,13 @@ def log_file(node: Node, deadline: float | None = None) -> str | None:
     try:
         from . import transport as transport_mod
 
-        path = transport_mod.scalar(node.dsn(),
-                                    "SELECT pg_current_logfile()", timeout=timeout)
+        # Asked only when the login may call it: the monitoring role
+        # usually may not, and a refused call is an ERROR line in the
+        # server's own log on every refresh.
+        path = transport_mod.scalar(
+            node.dsn(),
+            "SELECT CASE WHEN has_function_privilege('pg_current_logfile()', "
+            "'EXECUTE') THEN pg_current_logfile() END", timeout=timeout)
     except Exception:  # noqa: BLE001
         return None
     path = (path or "").strip()

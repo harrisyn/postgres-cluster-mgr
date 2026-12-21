@@ -43,7 +43,12 @@ def test_the_tree_has_the_pooler_on_top_and_the_primary_first(client, env, fake_
     assert code == 200, tree
     assert tree["control_plane"]["name"] == "HA Control"
     assert tree["pooler"]["host"] == "10.1.0.4"
-    assert tree["pooler"]["connection"]["tls_required"] is True
+    # A PgDog connected as it was: its TLS is its own business.
+    assert tree["pooler"]["managed"] is False
+    assert tree["pooler"]["connection"]["tls_required"] is False
+    store_mod.get_store().mutate(lambda c: setattr(c.pooler, "managed", True))
+    _, managed = client.get("/api/topology")
+    assert managed["pooler"]["connection"]["tls_required"] is True
     names = [n["name"] for n in tree["nodes"]]
     assert names[0] == "primary-1"
     assert tree["nodes"][0]["is_primary"] is True
@@ -275,11 +280,25 @@ def test_the_network_survives_the_store_and_the_yaml(env, tmp_path):
 # PgDog from the console
 # ---------------------------------------------------------------------------
 
-def test_an_existing_pgdog_is_connected_and_its_password_stays_hidden(client, env, fake_cluster, server):
+def test_an_existing_pgdog_is_connected_and_its_password_stays_hidden(
+        client, env, fake_cluster, server, monkeypatch):
+    from ha_control import poolerfind
+    seen = {}
+
+    def negotiate(cluster, password=None):
+        seen["admin"] = (cluster.pooler.admin_db, cluster.pooler.admin_user)
+        return {"ok": True, "tls": "require", "verified": False,
+                "problem": None, "message": "ok", "detail": ""}
+    monkeypatch.setattr(poolerfind, "negotiate", negotiate)
     client.login()
     code, body = client.post("/api/pooler", {"host": "10.1.0.7", "port": 6432,
                                              "admin_password": SECRET})
     assert code == 200, body
+    assert body["connected"] and body["tls"] == "require"
+    # A stock PgDog's admin database and user are "admin".
+    assert seen["admin"] == ("admin", "admin")
+    p = cfg.load().pooler
+    assert p.tls == "require" and p.sslmode == "require" and p.sslrootcert is None
     assert SECRET not in json.dumps(body)
     assert cfg.load().pooler.host == "10.1.0.7"
     # Kept in the pgpass file (0600), nowhere else.
@@ -291,6 +310,27 @@ def test_an_existing_pgdog_is_connected_and_its_password_stays_hidden(client, en
     assert SECRET not in json.dumps(tree)
     blob = (env / "nodes.db.enc").read_bytes()
     assert SECRET.encode() not in blob
+
+
+def test_a_pgdog_that_refuses_the_login_is_not_saved(client, env, fake_cluster,
+                                                     server, monkeypatch):
+    from ha_control import poolerfind
+    monkeypatch.setattr(poolerfind, "negotiate", lambda c, password=None: {
+        "ok": False, "tls": None, "problem": "wrong_password",
+        "message": "PgDog refused the admin login", "detail": "x"})
+    client.login()
+    code, body = client.post("/api/pooler", {"host": "10.1.0.7",
+                                             "admin_password": SECRET})
+    assert code == 200 and body["connected"] is False
+    assert body["problem"] == "wrong_password"
+    assert cfg.load().pooler is None or cfg.load().pooler.host != "10.1.0.7"
+    pf = env / "pgpass"
+    assert not pf.exists() or SECRET not in pf.read_text()
+    # Saved anyway when asked (PgDog may be down for now), password not kept.
+    code, body = client.post("/api/pooler", {"host": "10.1.0.7", "save_anyway": True,
+                                             "admin_password": SECRET})
+    assert cfg.load().pooler.host == "10.1.0.7"
+    assert not pf.exists() or SECRET not in pf.read_text()
 
 
 def test_a_pooler_cannot_take_a_database_port(client, env):
@@ -344,8 +384,11 @@ CONTAINERS = SAMPLE.replace("pg=16 main 5432 online postgres /var/lib/postgresql
 
 def test_postgres_containers_are_found_and_suggested():
     f = discover.parse(CONTAINERS, target="10.1.0.9")
-    assert f["containers"] == [{"name": "pg-main", "image": "postgres:17-bookworm",
-                                "port": 5433, "swarm_service": None}]
+    c = f["containers"]
+    assert [(x["name"], x["image"], x["port"], x["swarm_service"], x["running"])
+            for x in c] == [("pg-main", "postgres:17-bookworm", 5433, None, True)]
+    # Every container is listed for picking, PostgreSQL or not.
+    assert [x["name"] for x in f["docker_containers"]] == ["pg-main", "redis"]
     s = discover.suggest(f, None)
     assert (s["runtime"], s["service"], s["port"]) == ("container", "pg-main", 5433)
 
@@ -355,6 +398,41 @@ def test_a_swarm_task_suggests_its_service():
                              "container=pg.1.abc|postgres:17|5432/tcp|pg")
     s = discover.suggest(discover.parse(out, target="10.1.0.9"), None)
     assert (s["runtime"], s["service"]) == ("swarm", "pg")
+
+
+DOCKER_HOST = SAMPLE.replace("pg=16 main 5432 online postgres /var/lib/postgresql/16/main /var/log/postgresql/postgresql-16-main.log\n", "") + (
+    "docker=yes\n"
+    "container=legacy-pg|postgres:17|  |  |exited|Exited (0) 2 days ago|\n"
+    "container=analytics-db.1.gl88zvx3p|postgres:17@sha256:abc|5432/tcp|analytics-db|running|Up 10 minutes|\n"
+    "container=pgdog|ghcr.io/pgdogdev/pgdog:main|0.0.0.0:6432->6432/tcp||running|Up 1 hour|shop\n"
+    "container=web|nginx:1|80/tcp||running|Up 1 hour|shop\n"
+    "swarm=manager\n"
+    "service=analytics-db|postgres:17@sha256:abc|1/1|*:5544->5432/tcp|replicated\n"
+    "service=pooler|ghcr.io/pgdogdev/pgdog:main|0/1||replicated\n")
+
+
+def test_stopped_containers_and_swarm_services_are_listed():
+    f = discover.parse(DOCKER_HOST, target="10.1.0.9")
+    byname = {c["name"]: c for c in f["docker_containers"]}
+    assert byname["legacy-pg"]["running"] is False
+    assert byname["legacy-pg"]["state"] == "exited"
+    # The task's port comes from its service (published on the ingress).
+    assert byname["analytics-db.1.gl88zvx3p"]["port"] == 5544
+    assert byname["pgdog"]["kind"] == "pgdog" and byname["pgdog"]["compose_project"] == "shop"
+    assert byname["web"]["kind"] == "other"
+    assert f["swarm"] == "manager"
+    svcs = {x["name"]: x for x in f["swarm_services"]}
+    assert svcs["analytics-db"]["port"] == 5544 and svcs["analytics-db"]["running"]
+    assert svcs["pooler"]["kind"] == "pgdog" and not svcs["pooler"]["running"]
+    assert f["pgdog"]["container"] == "pgdog"
+    # Only the running PostgreSQL counts for the suggestion: the Swarm one.
+    s = discover.suggest(f, None)
+    assert (s["runtime"], s["service"], s["port"]) == ("swarm", "analytics-db", 5544)
+
+
+def test_docker_that_this_account_cannot_use_is_reported():
+    f = discover.parse(SAMPLE + "docker=denied\n", target="10.1.0.9")
+    assert f["docker"] == "denied" and f["docker_containers"] == []
 
 
 def test_a_host_cluster_wins_over_containers():

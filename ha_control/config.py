@@ -220,6 +220,12 @@ class Pooler:
     # operator's - nothing may overwrite them. None: an older topology
     # that did not say (see pgdog.is_managed).
     managed: bool | None = None
+    # How the control plane talks TLS to PgDog's admin port. None: the
+    # cluster's policy (a PgDog we installed has our certificate). A
+    # PgDog that was connected as it was usually has no certificate from
+    # our CA, so connecting records what it actually supports instead
+    # of failing once the cluster moves to verify-full.
+    tls: str | None = None
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
     sslrootcert: str | None = field(default=None, repr=False, compare=False)
 
@@ -560,14 +566,25 @@ def _apply_env(cluster: Cluster) -> Cluster:
     return cluster
 
 
+POOLER_TLS = ("verify-full", "verify-ca", "require", "prefer")
+
+
+def apply_pooler_tls(cluster: Cluster) -> None:
+    """The pooler's admin connection: its own TLS mode, or the cluster's."""
+    p = cluster.pooler
+    if p is None:
+        return
+    mode = p.tls if p.tls in POOLER_TLS else cluster.sslmode
+    p.sslmode = mode
+    p.sslrootcert = cluster.ssl_root_cert if mode in VERIFYING_SSLMODES else None
+
+
 def _apply_tls(cluster: Cluster) -> None:
     """Copy the cluster's TLS policy onto every connection it builds."""
     for n in cluster.nodes:
         n.sslmode = cluster.sslmode
         n.sslrootcert = cluster.ssl_root_cert
-    if cluster.pooler is not None:
-        cluster.pooler.sslmode = cluster.sslmode
-        cluster.pooler.sslrootcert = cluster.ssl_root_cert
+    apply_pooler_tls(cluster)
     for lc in cluster.logical:
         lc.sslmode = cluster.sslmode
         lc.sslrootcert = cluster.ssl_root_cert
@@ -597,6 +614,7 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
             admin_user=pd.get("admin_user", "pgdog_admin"),
             enabled=bool(pd.get("enabled", True)),
             managed=pd.get("managed"),
+            tls=pd.get("tls") if pd.get("tls") in POOLER_TLS else None,
         )
 
     cluster = Cluster(
@@ -722,6 +740,7 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "enabled": cluster.pooler.enabled,
             **({"managed": cluster.pooler.managed}
                if cluster.pooler.managed is not None else {}),
+            **({"tls": cluster.pooler.tls} if cluster.pooler.tls else {}),
         }
     p.write_text(yaml.safe_dump(doc, sort_keys=False, default_flow_style=False))
     return p

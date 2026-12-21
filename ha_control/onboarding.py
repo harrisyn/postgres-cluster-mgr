@@ -42,7 +42,7 @@ from . import transport as t
 from . import upgrade
 from . import validate as v
 from . import versions
-from .config import Cluster, Pooler
+from .config import Cluster, Pooler, apply_pooler_tls
 
 DEFAULT_POOLER_PORT = 6432
 
@@ -340,9 +340,27 @@ def _least_privilege(cluster: Cluster) -> None:
     cluster.ssl_root_cert = str(pki.CA().cert_path)
     for n in cluster.nodes:
         n.sslmode, n.sslrootcert = cluster.sslmode, cluster.ssl_root_cert
-    if cluster.pooler is not None:
-        cluster.pooler.sslmode = cluster.sslmode
-        cluster.pooler.sslrootcert = cluster.ssl_root_cert
+    apply_pooler_tls(cluster)
+
+
+def _keep_pooler_reachable(cluster: Cluster) -> str | None:
+    """A PgDog we did not install has no certificate from our CA: keep
+    its admin connection on the strongest mode it accepts instead of
+    losing it when the cluster moves to verify-full."""
+    p = cluster.pooler
+    if p is None or pgdog.is_managed(cluster) or p.tls:
+        return None
+    from . import poolerfind
+    try:
+        r = poolerfind.negotiate(cluster)
+    except Exception:  # noqa: BLE001
+        return None
+    if r["ok"]:
+        p.tls = r["tls"]
+        apply_pooler_tls(cluster)
+        return f"PgDog {p.host}:{p.port}: {r['message']}"
+    return (f"PgDog {p.host}:{p.port} did not answer the admin login "
+            f"({r['message']}); reconnect it from the Architecture page")
 
 
 def build(cluster: Cluster, choices: Choices,
@@ -519,8 +537,11 @@ def build(cluster: Cluster, choices: Choices,
 
         def do_least(log):
             _least_privilege(cluster)
+            note = _keep_pooler_reachable(cluster)
             persist(cluster)
             t.query(cluster.primary_node.dsn(), "SELECT 1")
+            if note:
+                log(note)
             return ("the control plane now connects as ha_monitor / ha_admin "
                     "with sslmode=verify-full")
         s.ops.append(Op(

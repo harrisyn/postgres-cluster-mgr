@@ -434,7 +434,7 @@ function renderDrawer() {
     const list = [['connection', 'Connection']];
     if (n.tailnet) list.push(['tailnet', 'Tailnet']);
     if (!ro) list.push(['edit', 'Edit']);
-    if (!ro && typeof commandView === 'function' && commandsAllowed()) list.push(['command', 'Command']);
+    if (!ro && typeof commandView === 'function') list.push(['command', 'Terminal']);
     const tab = list.some(([k]) => k === st.tab) ? st.tab : 'connection';
     st.tab = tab;
     crumbs = n.is_primary ? 'Primary database' : (n.role === 'fenced' ? 'Fenced database' : 'Replica database');
@@ -633,6 +633,11 @@ function routingView(d) {
 
 function poolerSettings(p) {
   return `
+    <div class="subpanel">
+      <p class="micro">Reconnect</p>
+      <p class="hint">Sign in to PgDog's admin database again: after its address, its admin login or its TLS changed, or when it shows as not answering. Nothing changes on PgDog.</p>
+      <div class="actions actions--start"><button type="button" class="btn btn--secondary btn--sm" data-pool-reconnect>Reconnect PgDog</button></div>
+    </div>
     <div class="subpanel subpanel--danger">
       <p class="micro">Disconnect</p>
       <p class="hint">Takes PgDog out of the topology. Nothing changes on its server, and apps that use it keep working; the control plane just stops watching it.</p>
@@ -1072,10 +1077,59 @@ function foundView() {
       <div class="dl">
         ${rows || '<p class="hint">No addresses were reported.</p>'}
         <div class="dl__row"><span class="dl__k">Tailscale</span><span class="dl__v">${ts ? `${esc(ts.state || 'installed')}${ts.dns_name ? ` · <code>${esc(ts.dns_name)}</code>` : ''}${ts.tailnet ? ` · ${esc(ts.tailnet)}` : ''}` : '<span class="hint">not installed</span>'}</span></div>
-        ${(f.containers || []).length ? `<div class="dl__row"><span class="dl__k">Containers</span><span class="dl__v">${f.containers.map((c) => `<code>${esc(c.name)}</code> <span class="hint">${esc(c.image)}${c.port ? ` :${esc(c.port)}` : ''}${c.swarm_service ? ` · swarm ${esc(c.swarm_service)}` : ''}</span>`).join('<br>')}</span></div>` : ''}
+        ${dockerRow(f)}
         <div class="dl__row"><span class="dl__k">PostgreSQL</span><span class="dl__v">${pg || ((f.pg_installed || []).length ? `installed: ${f.pg_installed.map(esc).join(', ')}` : '<span class="hint">not installed</span>')}</span></div>
       </div>
     </div>`;
+}
+
+function dockerRow(f) {
+  if (!f.docker) return '';
+  if (f.docker === 'denied') {
+    return `<div class="dl__row"><span class="dl__k">Docker</span><span class="dl__v">installed, but this account may not use it. <span class="hint">Sign in with the dedicated account (it has sudo), or add the account to the docker group, then test the connection again.</span></span></div>`;
+  }
+  const all = f.docker_containers || [];
+  const up = all.filter((c) => c.running).length;
+  const pg = all.filter((c) => c.kind === 'postgres').length;
+  const svcs = f.swarm_services || [];
+  return `<div class="dl__row"><span class="dl__k">Docker</span><span class="dl__v">${all.length} container${all.length === 1 ? '' : 's'} (${up} running${pg ? `, ${pg} PostgreSQL` : ''})${f.swarm === 'manager' ? ` · Swarm manager, ${svcs.length} service${svcs.length === 1 ? '' : 's'}` : (f.swarm === 'worker' ? ' · Swarm worker' : '')}</span></div>`;
+}
+
+/* The containers or Swarm services found on the server, to pick from
+   instead of typing a name. PostgreSQL first; the rest behind a toggle. */
+function dockerPicks(a) {
+  const f = a.facts || {};
+  if (f.docker === 'denied') return '<p class="hint field--wide">Docker is installed there, but this account may not use it, so nothing could be listed. Type the name, or sign in with the dedicated account.</p>';
+  let list;
+  if (a.runtime === 'swarm') {
+    list = (f.swarm_services || []).map((x) => ({ ...x, pickName: x.name }));
+    if (!list.length) {
+      // A worker only sees its own tasks: offer their services.
+      const seen = new Set();
+      list = (f.docker_containers || []).filter((c) => c.swarm_service && !seen.has(c.swarm_service) && seen.add(c.swarm_service))
+        .map((c) => ({ ...c, pickName: c.swarm_service, replicas: c.state }));
+    }
+  } else {
+    list = (f.docker_containers || []).filter((c) => !c.swarm_service).map((c) => ({ ...c, pickName: c.name }));
+  }
+  const pg = list.filter((x) => x.kind === 'postgres');
+  const rest = list.filter((x) => x.kind !== 'postgres');
+  const shown = a.showAll ? pg.concat(rest) : pg;
+  const what = a.runtime === 'swarm' ? 'Swarm service' : 'container';
+  if (!list.length) {
+    return `<p class="hint field--wide">${f.docker ? `No ${what}s were found on this server.` : 'Docker was not found on this server.'}${a.runtime === 'swarm' && f.swarm === 'worker' ? ' It is a Swarm worker: services are listed on a manager.' : ''} Type the name below.</p>`;
+  }
+  const cards = shown.map((x) => {
+    const on = a.service === x.pickName;
+    const state = x.replicas ? `${x.replicas}` : (x.running ? 'running' : (x.state || 'stopped'));
+    return `<button type="button" class="pick${on ? ' is-on' : ''}${x.running ? '' : ' is-stopped'}" data-docker-pick="${esc(x.pickName)}" data-docker-port="${esc(x.port || '')}">
+      <span class="pick__title">${esc(x.pickName)}</span>
+      <span class="pick__desc">${esc(x.image)}</span>
+      <span class="pick__desc"><span class="chip chip--sm ${x.running ? 'chip--ok' : ''}"><i class="chip__dot"></i>${esc(state)}</span>${x.port ? ` published on <code>:${esc(x.port)}</code>` : ''}${x.compose_project ? ` · ${esc(x.compose_project)}` : ''}</span></button>`;
+  }).join('');
+  return `<div class="field field--wide"><span class="field__label">Pick the ${what} that runs PostgreSQL</span>
+    ${shown.length ? `<div class="pickgrid">${cards}</div>` : `<p class="hint">No ${what} looks like PostgreSQL by its image.</p>`}
+    ${rest.length ? `<button type="button" class="btn btn--ghost btn--sm" data-docker-all>${a.showAll ? 'Show only PostgreSQL' : `Show all ${list.length} ${what}s`}</button>` : ''}</div>`;
 }
 
 function addDetails() {
@@ -1112,9 +1166,10 @@ function addDetails() {
         </div></div>
       <div class="formgrid formgrid--two">
         ${a.runtime !== 'host' ? `
+        ${dockerPicks(a)}
         <label class="field field--wide"><span class="field__label">Container or service name</span>
           <input class="field__input" name="service" value="${esc(a.service || '')}" list="arch-containers" spellcheck="false" placeholder="postgres" required></label>
-        ${containerList(a.facts)}` : ''}
+        ${containerList(a.facts)}` : (((a.facts || {}).containers || []).length ? `<p class="hint field--wide">This server also has ${a.facts.containers.length} PostgreSQL container${a.facts.containers.length === 1 ? '' : 's'}. Choose Docker container or Swarm service above to pick one.</p>` : '')}
         <label class="field"><span class="field__label">Node name</span>
           <input class="field__input" name="name" value="${esc(a.name || s.name || '')}" placeholder="db-3" spellcheck="false" required></label>
         <label class="field"><span class="field__label">Port</span>
@@ -1247,18 +1302,34 @@ function poolSetupView() {
       <span class="netcard__title">${esc(title)}</span><span class="netcard__desc">${esc(desc)}</span></label>`;
   let form;
   if (p.mode === 'connect') {
+    if (p.find === undefined) { p.find = null; setTimeout(findPgdog, 0); }
+    const hits = (p.find && p.find.found) || [];
+    const found = p.find === null ? '<p class="hint">Looking for PgDog from where the control plane runs…</p>'
+      : (hits.length ? `<div class="pickgrid">${hits.map((h, i) => `
+          <button type="button" class="pick${p.host === h.host && Number(p.port) === Number(h.port) ? ' is-on' : ''}" data-pool-pick="${i}">
+            <span class="pick__title mono">${esc(h.host)}:${esc(h.port)}</span>
+            <span class="pick__desc">${esc(h.why)}${h.tls ? ' · offers TLS' : ' · no TLS'}</span></button>`).join('')}</div>`
+        : '<p class="hint">Nothing answered on the usual addresses. Type the name of PgDog\'s container or service (on the same Docker network as this control plane), or the address of the server it runs on.</p>');
+    const res = p.result;
     form = `
+      <div class="findbar"><span class="field__label">Found from here</span>
+        <button type="button" class="btn btn--ghost btn--sm" data-pool-find>Look again</button></div>
+      ${found}
       <form class="formgrid" id="arch-pool-connect" autocomplete="off">
         <div class="formgrid formgrid--two">
-          <label class="field"><span class="field__label">Address</span><input class="field__input" name="host" list="arch-hosts" value="${esc(p.host || '')}" spellcheck="false" required></label>
+          <label class="field"><span class="field__label">Address</span><input class="field__input" name="host" list="arch-hosts" value="${esc(p.host || '')}" placeholder="pgdog, 10.0.0.5 or pgdog.internal" spellcheck="false" required></label>
           <label class="field"><span class="field__label">Port</span><input class="field__input" name="port" value="${esc(p.port || 6432)}" inputmode="numeric"></label>
-          <label class="field"><span class="field__label">Admin database</span><input class="field__input" name="admin_db" value="pgdog_admin" spellcheck="false"></label>
-          <label class="field"><span class="field__label">Admin user</span><input class="field__input" name="admin_user" value="pgdog_admin" spellcheck="false"></label>
-          <label class="field field--wide"><span class="field__label">Admin password <span class="hint">(optional, stored in the pgpass file only)</span></span>
-            <input class="field__input" name="admin_password" type="password" autocomplete="new-password"></label>
+          <label class="field"><span class="field__label">Admin database</span><input class="field__input" name="admin_db" value="${esc(p.admin_db || 'admin')}" spellcheck="false"></label>
+          <label class="field"><span class="field__label">Admin user</span><input class="field__input" name="admin_user" value="${esc(p.admin_user || 'admin')}" spellcheck="false"></label>
+          <label class="field field--wide"><span class="field__label">Admin password</span>
+            <input class="field__input" name="admin_password" type="password" autocomplete="new-password" placeholder="the password in pgdog.toml, [admin] section"></label>
         </div>
-        <p class="hint">The control plane reads PgDog's admin database (SHOW POOLS) to see where it sends traffic. The password goes into the 0600 pgpass file and is never shown again.</p>
-        <div class="actions"><button type="submit" class="btn btn--primary btn--sm">Connect</button></div>
+        <p class="hint">These are in the <code>[admin]</code> section of your <code>pgdog.toml</code>; a stock PgDog calls both the database and the user <code>admin</code>. We sign in before saving anything, with the strongest TLS your PgDog accepts. The password is kept only in the control plane's 0600 pgpass file and is never shown again.</p>
+        ${res && !res.connected ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">Not connected</h3></div>
+          <p class="blocked__msg">${esc(res.message || 'PgDog did not answer')}</p>
+          ${res.detail ? `<p class="hint mono">${esc(res.detail)}</p>` : ''}
+          <div class="actions actions--start"><button type="button" class="btn btn--ghost btn--sm" data-pool-anyway>Save it anyway (it is down for now)</button></div></div>` : ''}
+        <div class="actions"><button type="submit" class="btn btn--primary btn--sm">Sign in and connect</button></div>
       </form>`;
   } else if (p.plan) {
     const steps = (p.plan.steps || []).map((s) => `<li class="plan__step"><div><div class="plan__name">${esc(s.name)}</div><p class="plan__desc">${esc(s.description)}</p></div></li>`).join('');
@@ -1412,6 +1483,40 @@ function archClick(ev) {
     return true;
   }
   if (hit('[data-arch-pool-back]')) { arch.pool.plan = null; renderDrawer(); return true; }
+  if ((b = hit('[data-pool-pick]'))) {
+    const h = ((arch.pool.find || {}).found || [])[Number(b.getAttribute('data-pool-pick'))];
+    if (h) { arch.pool.host = h.host; arch.pool.port = h.port; arch.pool.result = null; renderDrawer(); }
+    return true;
+  }
+  if (hit('[data-pool-find]')) { findPgdog(); return true; }
+  if (hit('[data-pool-reconnect]')) {
+    const cur = (arch.data && arch.data.pooler) || {};
+    arch.pool = { mode: 'connect', host: cur.host, port: cur.port, admin_db: cur.admin_db, admin_user: cur.admin_user };
+    arch.drawer.kind = 'pool-setup';
+    renderDrawer();
+    return true;
+  }
+  if ((b = hit('[data-docker-pick]')) && arch.add) {
+    const form = $('#arch-add-form');
+    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster }); }
+    arch.add.service = b.getAttribute('data-docker-pick');
+    const port = Number(b.getAttribute('data-docker-port'));
+    if (port) arch.add.port = port;
+    renderDrawer();
+    return true;
+  }
+  if (hit('[data-docker-all]') && arch.add) {
+    const form = $('#arch-add-form');
+    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, service: p.service }); }
+    arch.add.showAll = !arch.add.showAll;
+    renderDrawer();
+    return true;
+  }
+  if (hit('[data-pool-anyway]')) {
+    const form = $('#arch-pool-connect');
+    if (form) connectPgdog(form, true);
+    return true;
+  }
   if (hit('#btn-arch-pool-go')) {
     const p = arch.pool;
     busy(hit('#btn-arch-pool-go'), true);
@@ -1426,6 +1531,55 @@ function archClick(ev) {
   return false;
 }
 
+async function findPgdog() {
+  const p = arch.pool;
+  if (!p) return;
+  p.find = null;
+  if (arch.drawer) renderDrawer();
+  try { p.find = await jpost('/api/pooler/find', p.host ? { host: p.host } : {}); }
+  catch (err) { p.find = { found: [], error: err.message }; }
+  const hits = p.find.found || [];
+  if (!p.host && hits.length) { p.host = hits[0].host; p.port = hits[0].port; }
+  if (arch.drawer) renderDrawer();
+}
+
+/* Sign in to PgDog's admin database before it is saved. The password
+   leaves the form as soon as it is read and is never kept in memory. */
+async function connectPgdog(form, anyway) {
+  const f = new FormData(form);
+  const p = arch.pool;
+  Object.assign(p, { host: String(f.get('host') || '').trim(), port: Number(f.get('port')) || 6432,
+    admin_db: String(f.get('admin_db') || '').trim(), admin_user: String(f.get('admin_user') || '').trim() });
+  const payload = { host: p.host, port: p.port, admin_db: p.admin_db, admin_user: p.admin_user,
+    admin_password: String(f.get('admin_password') || ''), save_anyway: !!anyway };
+  form.querySelector('[name="admin_password"]').value = '';
+  const btn = form.querySelector('[type="submit"]');
+  busy(btn, true);
+  try {
+    const r = await jpost('/api/pooler', payload);
+    payload.admin_password = '';
+    if (r.connected) {
+      toast(r.message || 'PgDog is connected', r.verified ? 'ok' : 'warn');
+      p.result = null;
+      closeDrawer();
+      await refreshAll();
+      return;
+    }
+    if (anyway && r.pooler) {
+      toast('PgDog is in the topology; it does not answer yet', 'warn');
+      closeDrawer();
+      await refreshAll();
+      return;
+    }
+    p.result = r;
+    renderDrawer();
+  } catch (err) {
+    payload.admin_password = '';
+    toast(err.message, 'bad');
+    busy(btn, false);
+  }
+}
+
 async function archSubmit(ev) {
   const form = ev.target;
   if (form.id === 'arch-edit') { ev.preventDefault(); saveNode(form); return; }
@@ -1437,24 +1591,7 @@ async function archSubmit(ev) {
   if (form.id === 'arch-add-form') { ev.preventDefault(); addSubmit(form); return; }
   if (form.id === 'arch-pool-connect') {
     ev.preventDefault();
-    const f = new FormData(form);
-    const payload = { host: String(f.get('host') || '').trim(), port: Number(f.get('port')) || 6432,
-      admin_db: String(f.get('admin_db') || '').trim(), admin_user: String(f.get('admin_user') || '').trim(),
-      admin_password: String(f.get('admin_password') || '') };
-    form.querySelector('[name="admin_password"]').value = '';
-    const btn = form.querySelector('[type="submit"]');
-    busy(btn, true);
-    try {
-      const r = await jpost('/api/pooler', payload);
-      payload.admin_password = '';
-      toast(r.reachable ? 'PgDog is connected and answering' : `PgDog is in the topology, but it does not answer yet${r.error ? `: ${r.error}` : ''}`, r.reachable ? 'ok' : 'warn');
-      closeDrawer();
-      await refreshAll();
-    } catch (err) {
-      payload.admin_password = '';
-      toast(err.message, 'bad');
-      busy(btn, false);
-    }
+    connectPgdog(form, false);
     return;
   }
   if (form.id === 'arch-pool-install') {

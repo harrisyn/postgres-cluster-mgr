@@ -469,7 +469,15 @@ servers.
   refused). PgDog runs as a systemd unit around `docker run --read-only
   --cap-drop ALL` as an unprivileged user, listening on the pooler's own
   address only.
-- **Connect an existing PgDog** instead, if you already run one.
+- **Connect an existing PgDog** instead, if you already run one, from
+  Setup's pooler step or the Architecture page. The control plane looks
+  for it first (a container called `pgdog` on its Docker network, the
+  Docker host, the servers you added) and lists what answers; pick one and
+  give the `[admin]` password from your `pgdog.toml`. It signs in before
+  saving, with the strongest TLS your PgDog accepts (verify-full, then
+  require, then prefer), and tells you plainly if the login, the database
+  or the address is wrong. A connected PgDog's own config files are never
+  rewritten.
 - **App logins** (Credentials → App logins, or `ha-control pgdog user add`)
   get `CONNECT` on one database and nothing else. The password is shown
   once.
@@ -621,6 +629,13 @@ sequence.
 
 ---
 
+## Terminal and logs
+
+**Terminal** opens a real shell on any server in the browser (it asks for
+your console password again, and closes after 15 minutes idle). **Logs**
+follows PostgreSQL, PgDog, the system journal or the control plane's own
+output live. See [docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md).
+
 ## Command line
 
 The CLI is in the image and uses the same store and secrets as the console:
@@ -654,7 +669,7 @@ Anything that changes the cluster is a dry run until you add `--yes`.
 | --- | --- |
 | [PREREQUISITES.md](PREREQUISITES.md) | what your servers and network need, with checks |
 | [docs/configuration.md](docs/configuration.md) | every environment variable and setting, and every `cluster.yaml` field |
-| [docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md) | adding servers (key upload, service account), the Command tab, settings vs environment, the vault |
+| [docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md) | adding servers (key upload, service account), the terminal and logs, the Command tab, settings vs environment, the vault |
 | [docs/operations.md](docs/operations.md) | each operation in depth: Setup, provisioning, replicas, failover, read copies, Tailscale, PgDog, credentials, monitoring |
 | [docs/security.md](docs/security.md) | the security model, TLS and the CA, the SSH bootstrap, design rules |
 | [docs/deploy-examples.md](docs/deploy-examples.md) | `docker run`, reverse proxies, an example Traefik/Dokploy deployment with CI |

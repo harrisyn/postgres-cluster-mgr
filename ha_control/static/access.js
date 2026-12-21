@@ -113,9 +113,17 @@ function commandView(n) {
       </form>
       ${res}`;
   }
-  return `
+  const open = `
+    <div class="termlinks">
+      <a class="btn btn--primary btn--sm" href="#/terminal?node=${encodeURIComponent(n.name)}" data-arch-close>Open a terminal on ${esc(n.name)}</a>
+      <a class="btn btn--secondary btn--sm" href="#/logs?node=${encodeURIComponent(n.name)}&source=postgres" data-arch-close>Follow its PostgreSQL log</a>
+    </div>
+    <p class="hint">The terminal is a real shell in the browser: type straight into it. Below is the older way, one command at a time.</p>`;
+  if (!commandsAllowed()) return open;
+  return `${open}
     <form class="formgrid" id="cmd-form" autocomplete="off">
-      <p class="hint">Run one shell command on this server and see what it prints. It is a real root shell on a database server, so the console asks for your password again for every command.</p>
+      <p class="micro">One command</p>
+      <p class="hint">Runs once and shows what it printed. The console asks for your password again for every command.</p>
       <label class="field"><span class="field__label">Command</span>
         <textarea class="field__input field__input--area cmd__input" name="command" rows="3" spellcheck="false" placeholder="systemctl status postgresql --no-pager">${esc(c.text)}</textarea></label>
       <div class="actions actions--start">

@@ -202,6 +202,64 @@ def _destination(user: str, host: str) -> str:
     return f"{user}@{h}"
 
 
+def ssh_argv(host: str, command: str, user: str = "root",
+             key: str | None = None, password: str | None = None,
+             elevate: bool | None = None) -> tuple[list[str], dict | None]:
+    """The ssh command line (and environment) that runs `command` on
+    `host`. Shared by `ssh_exec` and by the streaming console (the
+    terminal and the log viewer), so both reach a server the same way:
+    the same host key pinning, `--` before the destination, and the
+    same elevation rule. See `ssh_exec` for the details.
+    """
+    if elevate is None:
+        elevate = False
+        if user != "root" and not password:
+            try:
+                from . import sshkeys
+                elevate = sshkeys.get_store().elevates(user, host)
+            except Exception:  # noqa: BLE001
+                elevate = False
+    if elevate:
+        # sudo clears the environment; SSH_CONNECTION is carried over
+        # (expanded by the login shell, before sudo) so a script can
+        # still tell which address the control plane came from.
+        command = ('sudo -n -H -- env SSH_CONNECTION="$SSH_CONNECTION" '
+                   "/bin/bash -c " + shlex.quote(command))
+
+    cmd = ["ssh"]
+    if password:
+        # sshpass reads the password from the environment and feeds it
+        # to ssh's prompt. BatchMode has to go: it stops ssh asking
+        # for a password at all, which is the one thing sshpass is
+        # there to answer.
+        cmd = ["sshpass", "-e", "ssh"]
+        cmd += ["-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR",
+                "-o", "NumberOfPasswordPrompts=1",
+                "-o", "PreferredAuthentications=password,keyboard-interactive"]
+    else:
+        cmd += ["-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "LogLevel=ERROR"]
+    cmd += _host_key_options()
+    if key:
+        cmd += ["-i", key]
+    # `--` ends ssh's options: whatever the destination holds, it can
+    # never be read as one (`-oProxyCommand=...` runs a local command).
+    # One argument, so the remote shell sees exactly this. It must not
+    # be quoted - the remote shell would then treat it as a single word.
+    cmd += ["--", _destination(user, host), command]
+
+    env = None
+    if password:
+        env = dict(os.environ)
+        env["SSHPASS"] = password
+
+    return cmd, env
+
+
 def ssh_exec(
     host: str,
     command: str,
@@ -244,47 +302,8 @@ def ssh_exec(
     it cannot show up in `ps` or in a log line. It *is* visible in
     `/proc/<pid>/environ` to root while the connection is open.
     """
-    if elevate is None:
-        elevate = False
-        if user != "root" and not password:
-            try:
-                from . import sshkeys
-                elevate = sshkeys.get_store().elevates(user, host)
-            except Exception:  # noqa: BLE001
-                elevate = False
-    if elevate:
-        command = "sudo -n -H -- /bin/bash -c " + shlex.quote(command)
-
-    cmd = ["ssh"]
-    if password:
-        # sshpass reads the password from the environment and feeds it
-        # to ssh's prompt. BatchMode has to go: it stops ssh asking
-        # for a password at all, which is the one thing sshpass is
-        # there to answer.
-        cmd = ["sshpass", "-e", "ssh"]
-        cmd += ["-o", "StrictHostKeyChecking=accept-new",
-                "-o", "ConnectTimeout=10",
-                "-o", "LogLevel=ERROR",
-                "-o", "NumberOfPasswordPrompts=1",
-                "-o", "PreferredAuthentications=password,keyboard-interactive"]
-    else:
-        cmd += ["-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "ConnectTimeout=10",
-                "-o", "LogLevel=ERROR"]
-    cmd += _host_key_options()
-    if key:
-        cmd += ["-i", key]
-    # `--` ends ssh's options: whatever the destination holds, it can
-    # never be read as one (`-oProxyCommand=...` runs a local command).
-    # One argument, so the remote shell sees exactly this. It must not
-    # be quoted - the remote shell would then treat it as a single word.
-    cmd += ["--", _destination(user, host), command]
-
-    env = None
-    if password:
-        env = dict(os.environ)
-        env["SSHPASS"] = password
+    cmd, env = ssh_argv(host, command, user=user, key=key,
+                        password=password, elevate=elevate)
 
     try:
         extra = {"input": input} if input is not None else {}

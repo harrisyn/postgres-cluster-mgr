@@ -318,8 +318,14 @@ three clusters ended with identical data.
 Not every node has to be built by HA Control. **Add a node** (on the
 Architecture or Servers page) first reads the server over SSH, read-only:
 its network interfaces and default route, whether Tailscale is up,
-`pg_lsclusters`, PostgreSQL containers with their published ports, and
-listening ports. It then suggests:
+`pg_lsclusters`, every PostgreSQL container (running **and stopped**,
+with its state and published ports, and its Compose project), the Swarm
+services when the server is a Swarm manager (replicas running, published
+ports), PgDog containers or services, and listening ports. The containers
+and services it found are shown as cards to pick from ("Show all" lists
+the non-PostgreSQL ones too); picking one fills in the runtime, name and
+port. If the account may not use Docker, it says so instead of showing an
+empty list. It then suggests:
 
 - **runtime**: `host` (bare metal or VM), `container` (plain Docker, by
   container name) or `swarm` (a Docker Swarm service, by service name);
@@ -554,7 +560,13 @@ PgDog listens on the pooler's own address, never `0.0.0.0`.
 
 Besides the CLI, PgDog can be installed from Setup or from the
 Architecture page, which can also **connect an existing PgDog** (its admin
-password goes only into the 0600 pgpass file) or disconnect it. The
+password goes only into the 0600 pgpass file) or disconnect it. When
+connecting, the control plane lists the PgDogs it can reach (by name on
+its Docker network, the Docker host, the servers) and negotiates the
+strongest TLS mode the admin port accepts, which is kept per pooler
+(`pooler.tls`). A PgDog that only answers without TLS is connected with a
+warning on the Overview. A connected PgDog is not managed: its
+`pgdog.toml` and `users.toml` are never overwritten. The
 pooler host needs Docker and systemd. If it isn't one of the database
 servers, the control plane reaches it as root with `HA_CONTROL_SSH_KEY`.
 

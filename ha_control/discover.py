@@ -58,8 +58,24 @@ done
 # server sees it), so the setup can suggest who may connect.
 echo "client=${SSH_CONNECTION%% *}"
 if command -v docker >/dev/null 2>&1; then
-  echo "docker=yes"
-  docker ps --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.swarm.service.name"}}' 2>/dev/null | head -n 50 | sed 's/^/container=/'
+  if docker info >/dev/null 2>&1; then
+    echo "docker=yes"
+    # Every container, stopped ones too: a stopped database is still the
+    # one the operator may mean.
+    docker ps -a --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.swarm.service.name"}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}' 2>/dev/null | head -n 100 | sed 's/^/container=/'
+    swarm=$(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null || true)
+    case "$swarm" in
+      "active true")
+        echo "swarm=manager"
+        docker service ls --format '{{.Name}}|{{.Image}}|{{.Replicas}}|{{.Ports}}|{{.Mode}}' 2>/dev/null | head -n 100 | sed 's/^/service=/'
+        ;;
+      active*) echo "swarm=worker" ;;
+    esac
+  else
+    # Installed, but this account may not use it (not root, not in the
+    # docker group): say so rather than report no containers.
+    echo "docker=denied"
+  fi
 fi
 exit 0
 """
@@ -70,39 +86,78 @@ _PG_IMAGES = ("postgres", "postgis", "timescale", "pgvector", "supabase/postgres
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
-def _container(val: str) -> dict | None:
-    """One `docker ps` line, if it looks like PostgreSQL."""
+def _published(ports: str, inner: int) -> int | None:
+    """The host port that `inner` is published on, from docker's Ports."""
+    for m in re.finditer(r"(?:[\d.]+|\[[0-9a-f:]*\]|::|\*)?:(\d+)->%d/tcp" % inner, ports):
+        return int(m.group(1))
+    return None
+
+
+def _kind_of(image: str, ports: str) -> str:
+    low = image.lower()
+    if "pgdog" in low:
+        return "pgdog"
+    if any(k in low for k in _PG_IMAGES) or "5432/tcp" in ports:
+        return "postgres"
+    return "other"
+
+
+def _any_container(val: str) -> dict | None:
+    """One `docker ps -a` line, whatever runs in it."""
     parts = val.split("|")
     if len(parts) < 3:
         return None
     name, image, ports = parts[0].strip(), parts[1].strip()[:200], parts[2]
-    service = parts[3].strip() if len(parts) > 3 else ""
     if not _NAME_RE.match(name):
         return None
-    published = None
-    for m in re.finditer(r"(?:[\d.]+|\[[0-9a-f:]*\]|::)?:(\d+)->5432/tcp", ports):
-        published = int(m.group(1))
-        break
-    looks_pg = any(k in image.lower() for k in _PG_IMAGES) or "5432/tcp" in ports
-    if not looks_pg:
+    service = parts[3].strip() if len(parts) > 3 else ""
+    state = (parts[4].strip().lower() if len(parts) > 4 else "") or "running"
+    status = parts[5].strip()[:80] if len(parts) > 5 else ""
+    project = parts[6].strip() if len(parts) > 6 else ""
+    kind = _kind_of(image, ports)
+    return {"name": name, "image": image,
+            "port": _published(ports, 6432 if kind == "pgdog" else 5432),
+            "swarm_service": service if _NAME_RE.match(service or "") else None,
+            "state": state if re.fullmatch(r"[a-z]{1,16}", state) else "unknown",
+            "running": state == "running",
+            "status": status,
+            "compose_project": project if _NAME_RE.match(project or "") else None,
+            "kind": kind}
+
+
+def _container(val: str) -> dict | None:
+    """One `docker ps` line, if it looks like PostgreSQL."""
+    c = _any_container(val)
+    if c is None or c["kind"] != "postgres":
         return None
-    return {"name": name, "image": image, "port": published,
-            "swarm_service": service if _NAME_RE.match(service or "") else None}
+    return c
+
+
+def _service(val: str) -> dict | None:
+    """One `docker service ls` line."""
+    parts = val.split("|")
+    if len(parts) < 2:
+        return None
+    name, image = parts[0].strip(), parts[1].strip()[:200]
+    if not _NAME_RE.match(name):
+        return None
+    replicas = parts[2].strip()[:16] if len(parts) > 2 else ""
+    ports = parts[3] if len(parts) > 3 else ""
+    kind = _kind_of(image, ports)
+    m = re.fullmatch(r"(\d+)/(\d+).*", replicas)
+    running = bool(m and int(m.group(1)) > 0)
+    return {"name": name, "image": image, "replicas": replicas,
+            "running": running, "kind": kind,
+            "port": _published(ports, 6432 if kind == "pgdog" else 5432),
+            "mode": (parts[4].strip()[:16] if len(parts) > 4 else "") or None}
 
 
 def _pgdog_container(val: str) -> dict | None:
-    """One `docker ps` line, if it is PgDog."""
-    parts = val.split("|")
-    if len(parts) < 3 or "pgdog" not in parts[1].lower():
+    """One `docker ps` line, if it is a running PgDog."""
+    c = _any_container(val)
+    if c is None or c["kind"] != "pgdog" or not c["running"]:
         return None
-    name = parts[0].strip()
-    if not _NAME_RE.match(name):
-        return None
-    published = None
-    for m in re.finditer(r"(?:[\d.]+|\[[0-9a-f:]*\]|::)?:(\d+)->6432/tcp", parts[2]):
-        published = int(m.group(1))
-        break
-    return {"name": name, "image": parts[1].strip()[:200], "port": published}
+    return {"name": c["name"], "image": c["image"], "port": c["port"]}
 
 
 _DATA_DIR_RE = re.compile(r"\s-D\s+(/[A-Za-z0-9._/@+-]{1,250})")
@@ -129,6 +184,7 @@ def parse(out: str, target: str | None = None) -> dict:
                    "addresses": [], "default_iface": None, "gateway": None,
                    "tailscale": None, "postgres": [], "pg_installed": [],
                    "listening": [], "docker": False, "containers": [],
+                   "docker_containers": [], "swarm": None, "swarm_services": [],
                    "pg_processes": [], "pgdog": None, "client_ip": None}
     pgdog: dict = {}
     lines = out.splitlines()
@@ -189,8 +245,17 @@ def parse(out: str, target: str | None = None) -> dict:
                 if p not in facts["listening"]:
                     facts["listening"].append(p)
         elif key == "docker":
-            facts["docker"] = True
+            facts["docker"] = "denied" if val.strip() == "denied" else True
+        elif key == "swarm":
+            facts["swarm"] = val.strip() if val.strip() in ("manager", "worker") else None
+        elif key == "service":
+            svc = _service(val)
+            if svc and len(facts["swarm_services"]) < 60:
+                facts["swarm_services"].append(svc)
         elif key == "container":
+            any_c = _any_container(val)
+            if any_c and len(facts["docker_containers"]) < 60:
+                facts["docker_containers"].append(any_c)
             c = _container(val)
             if c and len(facts["containers"]) < 20:
                 facts["containers"].append(c)
@@ -233,6 +298,17 @@ def parse(out: str, target: str | None = None) -> dict:
                 "magic_dns": bool(tail.get("MagicDNSEnabled")),
             }
     facts["listening"].sort()
+    # A Swarm task's port is published by its service (ingress), which
+    # `docker ps` does not show.
+    by_service = {svc["name"]: svc for svc in facts["swarm_services"]}
+    for c in facts["docker_containers"] + facts["containers"]:
+        svc = by_service.get(c.get("swarm_service") or "")
+        if svc and not c.get("port"):
+            c["port"] = svc.get("port")
+    for svc in facts["swarm_services"]:
+        if svc["kind"] == "pgdog" and svc["running"] and "container" not in pgdog:
+            pgdog["container"] = {"name": svc["name"], "image": svc["image"],
+                                  "port": svc.get("port")}
     if pgdog:
         c = pgdog.get("container")
         running = bool(pgdog.get("running") or c)
@@ -305,8 +381,9 @@ def suggest(facts: dict, cluster: Cluster | None) -> dict:
     # How PostgreSQL runs: a Debian cluster on the host wins; otherwise
     # a single PostgreSQL container (a Swarm task means its service).
     runtime, service, cport = "host", None, None
-    if not pg and len(containers) == 1:
-        c = containers[0]
+    running = [c for c in containers if c.get("running", True)]
+    if not pg and len(running) == 1:
+        c = running[0]
         if c.get("swarm_service"):
             runtime, service = "swarm", c["swarm_service"]
         else:

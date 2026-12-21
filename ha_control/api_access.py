@@ -12,6 +12,7 @@ set, and command output is capped and scrubbed of credentials.
 """
 from __future__ import annotations
 
+import json
 import time
 
 from . import config as cfg
@@ -21,6 +22,7 @@ from . import sshkeys
 from . import store as store_mod
 from . import validate as _v
 from . import vault
+from . import auth as auth_mod
 from .auth import NotAuthenticated
 
 
@@ -316,6 +318,205 @@ class AccessRoutes:
         out["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         out["node"] = name
         self._json(200, out)
+
+    # -- the terminal and the logs (WebSocket) ---------------------------
+
+    def _ws_upgrade(self):
+        """Check the request and switch it to a WebSocket. (sess, ws) or
+        None, having answered with an HTTP error."""
+        from . import console
+        h = self.headers
+        if "websocket" not in (h.get("Upgrade") or "").lower() or \
+                "upgrade" not in (h.get("Connection") or "").lower():
+            self._error(400, "this address only takes a WebSocket")
+            return None
+        key = h.get("Sec-WebSocket-Key") or ""
+        if h.get("Sec-WebSocket-Version") != "13" or len(key) > 64 or not key:
+            self._error(400, "unsupported WebSocket version")
+            return None
+        if not console.origin_ok(h.get("Origin"), h.get("Host"),
+                                 h.get("X-Forwarded-Host"),
+                                 h.get("X-Forwarded-Proto")):
+            print("audit: refused a console WebSocket from another origin",
+                  flush=True)
+            self._error(403, "this connection did not come from the console",
+                        code="bad_origin")
+            return None
+        sess = self._require_session()
+        # Written by hand: the handler speaks HTTP/1.0, and an upgrade
+        # is an HTTP/1.1 answer.
+        self.wfile.write((
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {console.accept_key(key)}\r\n"
+            "\r\n").encode())
+        self.wfile.flush()
+        self.close_connection = True
+        self._access(101)
+        return sess, console.WebSocket(self.rfile, self.wfile, self.connection)
+
+    def _ws_first(self, ws, sess) -> dict | None:
+        """The opening message: it carries the CSRF token (a WebSocket
+        cannot send headers from a browser)."""
+        from . import console
+        try:
+            op, data = ws.recv()
+            msg = json.loads(data.decode() or "{}") if op == console.OP_TEXT else {}
+        except (console.WSError, OSError, ValueError):
+            ws.close(1002, "bad opening message")
+            return None
+        try:
+            self.server.auth.check_csrf(sess, msg.get("csrf"))
+        except Exception:  # noqa: BLE001
+            ws.send_text({"type": "error", "text": "missing or invalid CSRF token"})
+            ws.close(1008, "csrf")
+            return None
+        return msg
+
+    def _ws_signed_in(self, sess):
+        token = self.server.auth.sessions.parse_cookie(
+            self._cookie(auth_mod.SESSION_COOKIE))
+
+        def check() -> bool:
+            try:
+                self.server.auth.require_session(token)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        return check
+
+    def _ws_reauth(self, ws, sess, password) -> bool:
+        auth = self.server.auth
+        address, user = self._address(), sess.username or ""
+        try:
+            auth.limiter.check(address, user)
+        except Exception as exc:  # RateLimited
+            ws.send_text({"type": "error", "text": str(exc)})
+            return False
+        if not isinstance(password, str) or not password or \
+                not auth.check_password(password):
+            auth.limiter.fail(address, user)
+            ws.send_text({"type": "error", "code": "bad_password",
+                          "text": "the console password is wrong"})
+            return False
+        auth.limiter.success(address, user)
+        return True
+
+    def _ws_terminal(self) -> None:
+        from . import console
+        up = self._ws_upgrade()
+        if up is None:
+            return
+        sess, ws = up
+        msg = self._ws_first(ws, sess)
+        if msg is None:
+            return
+        actor = sess.username or "operator"
+
+        def refuse(text, code="refused"):
+            ws.send_text({"type": "error", "code": code, "text": text})
+            ws.close(1008, code)
+
+        if self.server.read_only:
+            return refuse("the control plane is in read-only mode")
+        if not settings_mod.flag("HA_CONTROL_CONSOLE_TERMINAL", True):
+            return refuse("the terminal is turned off in Settings", "disabled")
+        name = str(msg.get("node") or "").strip()
+        cluster = cfg.load()
+        if not cluster.has_node(name):
+            return refuse(f"there is no node named {name!r}")
+        node = cluster.node(name)
+        if not self._ws_reauth(ws, sess, msg.get("password")):
+            ws.close(1008, "password")
+            return
+        msg.pop("password", None)
+        terms = self.server.terminals
+        with self.server.terminal_lock:
+            if len(terms) >= 8:
+                return refuse("eight terminals are open already; close one first")
+            key = object()
+            terms[key] = (actor, name)
+        try:
+            argv, env = console.terminal_argv(node, msg.get("cols") or 80,
+                                              msg.get("rows") or 24)
+            relay = console.Relay(
+                ws, argv, env, framed=True,
+                limits=console.Limits(
+                    idle=int(settings_mod.number("HA_CONTROL_TERMINAL_IDLE", 900)),
+                    total=int(settings_mod.number("HA_CONTROL_TERMINAL_MAX", 7200))),
+                still_signed_in=self._ws_signed_in(sess),
+                resizer=console.resizer_for(node))
+            self.server.activity.add(actor, f"terminal -> {name}", "opened",
+                                     f"as {node.ssh_user}@{node.host}")
+            print(f"audit: {actor} opened a terminal on {name} as "
+                  f"{node.ssh_user}@{node.host}", flush=True)
+            ws.send_text({"type": "ready", "node": name,
+                          "user": node.ssh_user, "host": node.host})
+            relay.run()
+            self.server.activity.add(
+                actor, f"terminal -> {name}", "closed",
+                f"after {relay.seconds}s: {relay.reason}")
+            print(f"audit: {actor} closed the terminal on {name} after "
+                  f"{relay.seconds}s ({relay.reason})", flush=True)
+        finally:
+            with self.server.terminal_lock:
+                terms.pop(key, None)
+
+    def _ws_logs(self) -> None:
+        from . import console
+        up = self._ws_upgrade()
+        if up is None:
+            return
+        sess, ws = up
+        msg = self._ws_first(ws, sess)
+        if msg is None:
+            return
+        actor = sess.username or "operator"
+        name = str(msg.get("node") or "").strip()
+        source = str(msg.get("source") or "").strip()
+        signed_in = self._ws_signed_in(sess)
+        if name == "control-plane":
+            console.stream_buffer(ws, still_signed_in=signed_in)
+            return
+        cluster = cfg.load()
+        if not cluster.has_node(name):
+            ws.send_text({"type": "error", "text": f"there is no node named {name!r}"})
+            ws.close(1008, "node")
+            return
+        node = cluster.node(name)
+        if source not in [s["id"] for s in console.log_sources(cluster, node)]:
+            ws.send_text({"type": "error", "text": f"{name} has no log {source!r}"})
+            ws.close(1008, "source")
+            return
+        argv, env = console.log_argv(cluster, node, source)
+        relay = console.Relay(ws, argv, env, framed=False, read_only=True,
+                              limits=console.Limits(idle=0, total=4 * 3600),
+                              still_signed_in=signed_in)
+        self.server.activity.add(actor, f"logs -> {name}", "opened", source)
+        relay.run()
+
+    def _api_log_sources(self, query: str) -> None:
+        from urllib.parse import parse_qs
+        from . import console
+        self._require_session()
+        name = (parse_qs(query).get("node") or [""])[0]
+        out = [{"node": "control-plane", "id": "control-plane",
+                "label": "This control plane"}]
+        try:
+            cluster = cfg.load()
+            nodes = cluster.nodes
+        except Exception:  # noqa: BLE001
+            cluster, nodes = None, []
+        for n in nodes:
+            if name and n.name != name:
+                continue
+            for s in console.log_sources(cluster, n):
+                out.append({"node": n.name} | s)
+        self._json(200, {"sources": out,
+                         "terminal": settings_mod.flag("HA_CONTROL_CONSOLE_TERMINAL", True)
+                         and not self.server.read_only,
+                         "idle": int(settings_mod.number("HA_CONTROL_TERMINAL_IDLE", 900))})
 
     # -- settings --------------------------------------------------------
 
