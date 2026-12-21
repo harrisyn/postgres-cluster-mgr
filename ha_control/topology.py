@@ -222,7 +222,11 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
             dbs = []
         logins = sorted(app_logins or [])
         sample_login = logins[0] if logins else "<app login>"
+        managed = pgdog.is_managed(cluster)
+        pool_mode = client_mode if managed else "prefer"
         pooler = {
+            "managed": managed,
+            "admin_tls": p.sslmode,
             "name": p.name,
             "host": p.host,
             "port": p.port,
@@ -236,19 +240,21 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
                 + ([{"label": "tailnet", "kind": "tailnet", "host": host_node.mesh_ip}]
                    if host_node is not None and host_node.mesh_ip else []),
                 "port": p.port,
-                "sslmode": client_mode,
-                "tls_required": True,
-                "ca_file": CA_FILE if ca_available else None,
+                "sslmode": pool_mode,
+                "tls_required": bool(managed),
+                "ca_file": CA_FILE if ca_available and managed else None,
                 "databases": dbs,
                 "logins": logins,
                 "admin_db": p.admin_db,
                 "admin_user": p.admin_user,
                 # Whether the admin login's secret is saved (never the secret).
                 "admin_saved": pgpass.read_entry(p.host, p.port, p.admin_user) is not None,
-                "uri": _uri(sample_login, p.host, p.port, (dbs or ["appdb"])[0], client_mode),
-                "note": "PgDog refuses clients without TLS. Each app login's "
-                        "password was shown once when it was made; re-key it "
-                        "on the Credentials page if it is lost.",
+                "uri": _uri(sample_login, p.host, p.port, (dbs or ["appdb"])[0], pool_mode),
+                "note": ("PgDog refuses clients without TLS. Each app login's "
+                         "password was shown once when it was made; re-key it "
+                         "on the Credentials page if it is lost.") if managed else (
+                         "This PgDog was connected as it was: its TLS and its "
+                         "logins are set in its own pgdog.toml and users.toml."),
             },
             "tailnet": _tailnet(host_node, cluster, mesh_rows) if host_node is not None and host_node.mesh_ip else None,
         }

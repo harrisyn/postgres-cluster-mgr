@@ -51,10 +51,51 @@ Which `user@host` is a service account is recorded in
 run through `sudo -n -H -- /bin/bash -c '<script>'` (stdin still reaches
 the script, so secrets keep travelling on stdin, not on a command line).
 
+## The terminal
+
+The **Terminal** page (and a node's **Terminal** tab) opens a real
+interactive shell on a server in the browser: keys go straight to the
+server as you type, so `psql`, `top`, `less`, `vim`, tab completion and
+Ctrl-C all work, and the window size follows the browser. Several can be
+open at once, one tab each.
+
+- It is a WebSocket on `/api/ws/terminal`. The upgrade needs a signed-in
+  session and a same-site `Origin` (checked against `Host`, or
+  `X-Forwarded-Host`/`X-Forwarded-Proto` behind a proxy); the first message
+  carries the CSRF token. Refused in read-only mode.
+- **Your console password is asked again for each terminal**, through the
+  same lockout as sign-in.
+- It signs in with the shared key as the server's account (the service
+  account if you chose it), which can use `sudo`. The key itself stays
+  `restrict`ed: the PTY is made on the server by a small Python relay sent
+  over the SSH command (or by `script` where there is no `python3`), not by
+  sshd.
+- It closes after `HA_CONTROL_TERMINAL_IDLE` seconds without a keystroke
+  (900 by default), after `HA_CONTROL_TERMINAL_MAX` seconds in total (7200),
+  and when you sign out. At most 8 are open at once.
+- Who opened it, on which server, for how long and why it closed go to
+  Activity and the container log. **What you type and what it prints are
+  not recorded.**
+- **Settings → Terminal in the console** (`HA_CONTROL_CONSOLE_TERMINAL=0`)
+  turns it off.
+
+## Logs
+
+The **Logs** page follows a log live, like `tail -f`: the PostgreSQL
+server log, PgDog's log (container or systemd unit) on the server it runs
+on, the system journal and the authentication log, and the control plane's
+own output. Pause, clear and follow again are on the page.
+
+The server picks the command for each source from a fixed list (a source
+name from the browser is only looked up, never run), the stream is
+read-only (input is ignored) and it has the same sign-in, origin, CSRF and
+time limits as the terminal, without the password re-check.
+
 ## Running a command on a server
 
-A node's drawer has a **Command** tab. It is a root shell on a database
-server, so:
+The terminal is the usual way in. The older one-off command (a node's
+**Command** tab, under the terminal links) is still there for a single
+reviewed command run as root, so:
 
 - it needs a signed-in session and the CSRF token, and is refused in read-only mode;
 - the console asks for **your password again for every command** (the sign-in lockout counts misses);

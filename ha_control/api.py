@@ -49,6 +49,7 @@ from . import autofail as autofail_mod
 from . import discover as discover_mod
 from . import journey as journey_mod
 from . import pgdog as pgdog_mod
+from . import poolerfind
 from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
@@ -475,7 +476,7 @@ def assessments(cluster, snap: dict) -> list[dict]:
                     "wal_log_hints is off and data checksums are off, so "
                     "pg_rewind cannot find the common divergence point. "
                     "Demoting the old primary means a full base backup "
-                    "(about 48 GB here) instead of a rewind. Enable "
+                    "instead of a rewind. Enable "
                     "wal_log_hints on the primary - it needs a restart - "
                     "before relying on a role reversal."
                 ),
@@ -514,8 +515,23 @@ def assessments(cluster, snap: dict) -> list[dict]:
             "id": "pooler-unreachable",
             "severity": "warning",
             "title": f"Pooler {pooler.get('name')} is unreachable",
-            "detail": pooler.get("error") or
-                      "The pooler did not answer on its admin database.",
+            "detail": (pooler.get("error") or
+                       "The pooler did not answer on its admin database.")
+                      + " Reconnect it from the Architecture page (click PgDog).",
+            "node": None,
+        })
+    elif cluster is not None and cluster.pooler is not None \
+            and cluster.pooler.tls == "prefer":
+        out.append({
+            "id": "pooler-no-tls",
+            "severity": "warning",
+            "category": "security",
+            "title": f"The admin connection to {cluster.pooler.name} is not encrypted",
+            "detail": ("PgDog's admin port does not offer TLS, so the control "
+                       "plane reads it in the clear. Keep PgDog on a private "
+                       "network with the control plane, or give PgDog a "
+                       "certificate ([general] tls_certificate / tls_private_key "
+                       "in pgdog.toml) and reconnect it."),
             "node": None,
         })
 
@@ -615,7 +631,11 @@ class JobRegistry:
             except Exception as exc:  # noqa: BLE001
                 job.state = "failed"
                 job.error = redact(str(exc))
-                job.log.append(redact(traceback.format_exc(limit=3)))
+                # The operator sees the message; the traceback is for
+                # whoever reads the server log (Logs page, docker logs).
+                job.log.append("stopped: " + job.error)
+                print(f"job {job.id[:8]} ({action} {target}) failed:\n"
+                      + redact(traceback.format_exc(limit=6)), flush=True)
             finally:
                 job.finished = ops.now_iso()
 
@@ -673,6 +693,10 @@ class Server(ThreadingHTTPServer):
         self.read_only = os.environ.get(
             "HA_CONTROL_UI_READ_ONLY", ""
         ).strip().lower() in ("1", "true", "yes", "on")
+        self.last_scan_pgdog: list[dict] = []
+        # Open terminals: who, on which node (the count is capped).
+        self.terminals: dict = {}
+        self.terminal_lock = threading.Lock()
         self._snapshot_cache: tuple[float, dict] | None = None
         self._snapshot_lock = threading.Lock()
         self._server_cache: tuple[float, list] | None = None
@@ -980,6 +1004,15 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             if not self._serve_static(path[len("/static/"):]):
                 self._error(404, "not found")
             return
+        if path == "/api/ws/terminal":
+            self._ws_terminal()
+            return
+        if path == "/api/ws/logs":
+            self._ws_logs()
+            return
+        if path == "/api/logs/sources":
+            self._api_log_sources(query)
+            return
         if path == "/api/session":
             self._api_session()
             return
@@ -1152,6 +1185,9 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                 return
             if path == "/api/pooler/remove":
                 self._api_pooler_remove()
+                return
+            if path == "/api/pooler/find":
+                self._api_pooler_find()
                 return
             if path == "/api/pooler/plan":
                 self._api_pooler_plan()
@@ -1816,7 +1852,10 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                                  "read the server's addresses (read-only)")
         self._json(200, out)
 
-    def _pooler_fields(self, data: dict, cluster) -> dict:
+    def _pooler_fields(self, data: dict, cluster, existing: bool = False) -> dict:
+        # A stock PgDog's admin database and user are both "admin"; the
+        # PgDog we install uses pgdog_admin.
+        default_admin = "admin" if existing else "pgdog_admin"
         host = _v.host(str(data.get("host") or "").strip())
         try:
             port = int(data.get("port") or onboarding.DEFAULT_POOLER_PORT)
@@ -1829,9 +1868,9 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         return {
             "name": _v.node_name(str(data.get("name") or "pgdog").strip()),
             "host": host, "port": port,
-            "admin_db": _v.pg_ident(str(data.get("admin_db") or "pgdog_admin").strip(),
+            "admin_db": _v.pg_ident(str(data.get("admin_db") or default_admin).strip(),
                                     "the admin database"),
-            "admin_user": _v.pg_ident(str(data.get("admin_user") or "pgdog_admin").strip(),
+            "admin_user": _v.pg_ident(str(data.get("admin_user") or default_admin).strip(),
                                       "the admin user"),
         }
 
@@ -1847,33 +1886,65 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         if store is None:
             return
         cluster = cfg.load()
-        f = self._pooler_fields(data, cluster)
+        f = self._pooler_fields(data, cluster, existing=True)
         password = str(data.get("admin_password") or "")
-        if password:
-            if "\n" in password or "\r" in password or len(password) > 1024:
-                raise ValueError("the admin password cannot hold a line break")
-            if not pgpass_mod().writable():
-                raise ValueError("the pgpass file is not writable, so the "
-                                 "password cannot be kept")
+        if password and ("\n" in password or "\r" in password or len(password) > 1024):
+            raise ValueError("the admin password cannot hold a line break")
+        if password and not pgpass_mod().writable():
+            raise ValueError("the pgpass file is not writable, so the "
+                             "password cannot be kept")
+        # Sign in first, with the strongest TLS mode PgDog accepts. The
+        # password is tried from a one-off passfile and kept only if it
+        # works, so a typo never lands in the pgpass file.
+        import copy
+        trial = copy.deepcopy(cluster)
+        trial.pooler = cfg.Pooler(enabled=True, managed=False, **f)
+        cfg.apply_pooler_tls(trial)
+        result = poolerfind.negotiate(trial, password or None)
+        if not result["ok"] and not data.get("save_anyway"):
+            password = ""
+            self._json(200, {"connected": False, "pooler": None,
+                             "problem": result["problem"],
+                             "message": result["message"],
+                             "detail": redact(result.get("detail") or "")})
+            return
+        if password and result["ok"]:
             pgpass_mod().write_entry(f["host"], f["port"], f["admin_user"], password)
             pgpass_mod().ensure_env()
         password = ""
+        tls = result.get("tls")
 
         def change(c):
-            c.pooler = cfg.Pooler(enabled=True, managed=False, **f)
-        cluster = store.mutate(change)
+            c.pooler = cfg.Pooler(enabled=True, managed=False, tls=tls, **f)
+        store.mutate(change)
         self.server.cached_snapshot(force=True)
-        try:
-            reach = ops.inspect_pooler(cluster)
-        except Exception as exc:  # noqa: BLE001
-            reach = {"reachable": False, "error": redact(str(exc))}
         self.server.activity.add(sess.username or "operator",
                                  f"pooler -> {f['host']}:{f['port']}", "ok",
                                  "an existing PgDog was connected"
-                                 + (" (admin password stored)" if data.get("admin_password") else ""))
-        self._json(200, {"pooler": {k: f[k] for k in ("name", "host", "port")},
-                         "reachable": bool(reach.get("reachable")),
-                         "error": reach.get("error")})
+                                 + (f" (TLS {tls})" if tls else " (not answering yet)")
+                                 + (" (admin password stored)" if data.get("admin_password")
+                                    and result["ok"] else ""))
+        self._json(200, {"connected": bool(result["ok"]),
+                         "pooler": {k: f[k] for k in ("name", "host", "port")},
+                         "tls": tls, "verified": bool(result.get("verified")),
+                         "reachable": bool(result["ok"]),
+                         "message": result["message"],
+                         "problem": result.get("problem"),
+                         "error": None if result["ok"] else result["message"]})
+
+    def _api_pooler_find(self) -> None:
+        """Look for a running PgDog from where the control plane runs."""
+        self._require_session_and_csrf()
+        data = self._read_json()
+        typed = str(data.get("host") or "").strip() or None
+        if typed:
+            typed = _v.host(typed)
+        try:
+            cluster = cfg.load()
+        except Exception:  # noqa: BLE001
+            cluster = None
+        hits = poolerfind.find(cluster, self.server.last_scan_pgdog, typed)
+        self._json(200, {"found": hits})
 
     def _api_pooler_remove(self) -> None:
         """Take PgDog out of the topology. Nothing on its server changes."""
@@ -2010,6 +2081,8 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         sess = self._require_session_and_csrf()
         cluster = cfg.load()
         out = journey_mod.scan(cluster)
+        # Kept for "Find PgDog": the PgDogs the servers reported.
+        self.server.last_scan_pgdog = list(out.get("pgdog") or [])
         self.server.activity.add(
             sess.username or "operator", "setup scan", "ok",
             f"read {len(out['servers'])} server(s): {out['state']}")
@@ -3083,6 +3156,10 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         self._json(200, result)
 
 def serve() -> None:
+    # Keep the last lines of this process's own log for the Logs page
+    # (they still go to stdout, so `docker logs` is unchanged).
+    from . import console
+    console.install_log_buffer()
     # The node store is seeded from the configuration file the first
     # time the app starts with one configured. The seed file stays
     # read-only; the store is what the console edits.

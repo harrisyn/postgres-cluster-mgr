@@ -31,6 +31,9 @@ ha_control = [
     "static/*.js",
     "static/fonts/*.woff2",
     "static/fonts/*.txt",
+    "static/vendor/*.js",
+    "static/vendor/*.css",
+    "static/vendor/*.txt",
 ]
 
 [tool.pytest.ini_options]

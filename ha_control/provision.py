@@ -232,9 +232,24 @@ def _preflight_script() -> str:
     )
 
 
-def _repo_script(fingerprint: str) -> str:
+def _installed_guard(version: int, what: str) -> str:
+    """Leave the step when the PostgreSQL major is already on the server.
+
+    A server that already runs the database (adopted, or installed by
+    hand or by an image) must not need the internet: it may sit behind
+    a firewall with no route to apt.postgresql.org, and nothing has to
+    be downloaded anyway.
+    """
+    return (f"if [ -x /usr/lib/postgresql/{int(version)}/bin/postgres ]; then "
+            f"echo 'PostgreSQL {int(version)} is already installed: {what}'; "
+            "exit 0; fi")
+
+
+def _repo_script(fingerprint: str, version: int | None = None) -> str:
     q = shlex.quote
     return _script(
+        *([_installed_guard(version, "the PGDG repository is not needed")]
+          if version else []),
         "apt-get update -q",
         "apt-get install -y -q --no-install-recommends ca-certificates curl gnupg postgresql-common",
         f"install -d -m 0755 {q(os.path.dirname(PGDG_KEYRING))}",
@@ -272,7 +287,14 @@ def _packages_script(version: int, create_cluster: bool) -> str:
         "initdb_options = '--data-checksums --auth-local=peer "
         "--auth-host=scram-sha-256'",
         "EOF",
-        f"apt-get install -y -q postgresql-{version} postgresql-client-{version}",
+        f"if [ -x /usr/lib/postgresql/{version}/bin/postgres ]; then",
+        f"  echo 'PostgreSQL {version} is already installed; nothing to download'",
+        *([f"  if ! pg_lsclusters -h 2>/dev/null | awk '{{print $1}}' | grep -qx {version}; then",
+           f"    pg_createcluster --start {version} main",
+           "  fi"] if create_cluster else []),
+        "else",
+        f"  apt-get install -y -q postgresql-{version} postgresql-client-{version}",
+        "fi",
         f"test -x /usr/lib/postgresql/{version}/bin/postgres",
         f"echo installed=$(/usr/lib/postgresql/{version}/bin/postgres --version)",
     )
@@ -445,7 +467,7 @@ def plan(cluster: Cluster, node_name: str, version: int,
     p.steps.append(Step("repository",
                         "add the PGDG apt repository, after checking its "
                         f"signing key against {fingerprint[-16:]}",
-                        _repo_script(fingerprint), timeout=600))
+                        _repo_script(fingerprint, version), timeout=600))
     p.steps.append(Step("packages",
                         f"install postgresql-{version}"
                         + (" and create the main cluster with data checksums"

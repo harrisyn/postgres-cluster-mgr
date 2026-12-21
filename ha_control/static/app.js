@@ -164,6 +164,8 @@ const PAGES = {
   setup: ['Manage', 'Setup'],
   network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
+  terminal: ['Manage', 'Terminal'],
+  logs: ['Manage', 'Logs'],
   activity: ['Manage', 'Activity'],
   settings: ['Manage', 'Settings'],
 };
@@ -186,6 +188,7 @@ function showPage(name) {
   $('#page-crumbs').textContent = PAGES[name][0];
   $('#page-title').textContent = PAGES[name][1];
   document.title = `${PAGES[name][1]} · HA Control`;
+  document.dispatchEvent(new CustomEvent('ha:page', { detail: name }));
 }
 
 function setBadge(page, count, info) {
@@ -2373,11 +2376,13 @@ function poolerBody(info, st, scan) {
     <p>PgDog sits in front of the database. Your applications connect to it, and it sends writes to the primary and spreads reads over the standbys. After a switch it follows the new primary, so the applications keep the same address.</p>
     ${found.length ? `<p class="saybox saybox--ok">We found PgDog running on <b>${esc(found[0].node)}</b>${found[0].port ? `, port ${esc(found[0].port)}` : ''}.</p>` : ''}
     <div class="choices">
-      ${found.length ? choiceP('connect', 'Use the PgDog we found', 'We connect to its admin console and keep its list of databases up to date.') : ''}
+      ${found.length ? choiceP('connect', 'Use the PgDog we found', 'We connect to its admin console and keep its list of databases up to date.')
+        : choiceP('connect', 'Connect the PgDog you already run', 'Next to this control plane in Docker, or on another server. We look for it, then sign in to its admin console.')}
       ${choiceP('install', 'Install PgDog for me', 'On one of your servers, locked down, with TLS on both sides.')}
       ${choiceP('skip', 'Not now', 'Applications connect straight to the primary. You can add PgDog later.')}
     </div>
-    ${f.pooler_choice === 'connect' && found.length ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-pgdog-connect" data-host="${esc(found[0].host)}" data-port="${esc(found[0].port || 6432)}">Connect PgDog</button></div>` : ''}
+    ${f.pooler_choice === 'connect' ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-pgdog-connect"${found.length ? ` data-host="${esc(found[0].host)}" data-port="${esc(found[0].port || 6432)}"` : ''}>${found.length ? 'Connect PgDog' : 'Find and connect PgDog'}</button>
+      <span class="hint">Your own pgdog.toml is never changed; we only read its pools and send its admin commands.</span></div>` : ''}
     ${f.pooler_choice === 'install' ? `
     <div class="formgrid formgrid--two">
       <label class="field"><span class="field__label">Which server</span>
@@ -2422,7 +2427,24 @@ function reviewBody(info, st) {
     <div class="actions actions--start"><button class="btn btn--primary" type="button" id="btn-setup-review">Review the plan</button></div>`;
 }
 
-function renderSetup() {
+// Redraws replace the inputs; put the caret back where the person was.
+function keepFocus(draw) {
+  const a = document.activeElement;
+  const key = a && a.getAttribute ? (a.getAttribute('data-setup') || a.id) : null;
+  const isSetup = a && a.getAttribute && a.getAttribute('data-setup');
+  const start = a && 'selectionStart' in a ? a.selectionStart : null;
+  const end = a && 'selectionEnd' in a ? a.selectionEnd : null;
+  draw();
+  if (!key) return;
+  const b = isSetup ? document.querySelector(`[data-setup="${CSS.escape(key)}"]`) : document.getElementById(key);
+  if (!b || b === document.activeElement) return;
+  b.focus();
+  try { if (start !== null) b.setSelectionRange(start, end); } catch (e) { /* not a text field */ }
+}
+
+function renderSetup() { keepFocus(drawSetup); }
+
+function drawSetup() {
   const panel = $('#panel-setup');
   const body = $('#setup-body');
   const st = state.setup;
@@ -2564,7 +2586,7 @@ function setupClick(ev) {
     return true;
   }
   if ((b = t('#btn-setup-pgdog-connect'))) {
-    arch.pool = { mode: 'connect', host: b.dataset.host, port: b.dataset.port };
+    arch.pool = b.dataset.host ? { mode: 'connect', host: b.dataset.host, port: b.dataset.port } : { mode: 'connect' };
     openDrawer('pool-setup');
     return true;
   }
@@ -3219,7 +3241,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (onJourneyInput(ev)) return;
     onSetupInput(ev);
     // Leaving the address field settles that step.
-    if (ev.target.getAttribute && ev.target.getAttribute('data-setup') === 'control_cidrs') renderSetup();
+    // Deferred so focus has already moved; the field it moved to is
+    // found again after the redraw, so typing carries on there.
+    if (ev.target.getAttribute && ev.target.getAttribute('data-setup') === 'control_cidrs') {
+      setTimeout(renderSetup, 0);
+    }
   });
 
   document.addEventListener('input', (ev) => {

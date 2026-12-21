@@ -52,7 +52,8 @@ def _instances(facts: dict) -> list[dict]:
         out.append({"where": "swarm" if c.get("swarm_service") else "container",
                     "name": c.get("swarm_service") or c.get("name"),
                     "image": c.get("image"), "port": c.get("port"),
-                    "running": True, "role": "unknown"})
+                    "running": c.get("running", True),
+                    "role": "unknown" if c.get("running", True) else "stopped"})
     if not out:
         # A server started by hand, outside the Debian layout.
         for p in facts.get("pg_processes") or []:
@@ -84,6 +85,7 @@ def _server(node, facts: dict | None, error: str | None, primary: str) -> dict:
         "installed": installed,
         "pgdog": pgdog,
         "docker": bool(facts.get("docker")),
+        "docker_denied": facts.get("docker") == "denied",
         "blank": not inst and not installed and not pgdog,
         "client_ip": facts.get("client_ip"),
     }

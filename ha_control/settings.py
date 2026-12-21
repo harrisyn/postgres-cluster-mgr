@@ -137,6 +137,16 @@ SETTINGS: tuple[Setting, ...] = (
     _S("HA_CONTROL_COMMAND_TIMEOUT", "Command time limit", "Servers", "int",
        "30", "Seconds a console command may run before it is stopped.", 1,
        300),
+    _S("HA_CONTROL_CONSOLE_TERMINAL", "Terminal in the console", "Servers",
+       "bool", "1", "Lets an operator open an interactive shell on a server "
+       "in the browser, after re-entering the console password. Openings "
+       "and closings are in the activity log; keystrokes are not recorded.",
+       sensitive=True),
+    _S("HA_CONTROL_TERMINAL_IDLE", "Terminal idle limit", "Servers", "int",
+       "900", "Seconds without a keystroke before a terminal is closed.", 60,
+       86400),
+    _S("HA_CONTROL_TERMINAL_MAX", "Terminal session limit", "Servers", "int",
+       "7200", "Seconds a terminal may stay open in all.", 300, 86400),
     # -- supply chain ------------------------------------------------------
     _S("HA_CONTROL_PGDG_FINGERPRINT", "PGDG signing key", "Supply chain",
        "fingerprint", "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8",

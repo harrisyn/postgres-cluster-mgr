@@ -107,6 +107,14 @@ your password each time, a typed confirmation and a server-enforced time
 limit. Its output is capped and scrubbed of secrets, and only the command
 (never the output) is logged. It can be turned off in Settings.
 
+The **terminal** is an interactive shell over a WebSocket. It needs a
+session, a same-site Origin, the CSRF token and your password again; it
+closes on idle (15 min), on a total limit (2 h) and at sign-out; it is
+recorded in Activity by who, where and how long, never by content. The
+key stays `restrict`ed, because the PTY is made on the server by the
+relay rather than by sshd. **Logs** stream read-only from a fixed list of
+commands chosen by the server. Both can be limited in Settings.
+
 [SERVER-ACCESS.md](SERVER-ACCESS.md) has the full detail.
 
 ## The SSH credential bootstrap

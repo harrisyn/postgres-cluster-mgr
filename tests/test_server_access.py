@@ -236,7 +236,8 @@ def test_a_service_account_runs_through_sudo_and_others_do_not(env, monkeypatch)
     t.ssh_exec("10.0.0.6", "id -u", user="ha-control")
     t.ssh_exec("10.0.0.5", "id -u", user="root")
     remote = [c[-1] for c in run.calls]
-    assert remote[0] == "sudo -n -H -- /bin/bash -c 'id -u && echo '\"'\"'a b'\"'\"''"
+    assert remote[0] == ('sudo -n -H -- env SSH_CONNECTION="$SSH_CONNECTION" '
+                         "/bin/bash -c 'id -u && echo '\"'\"'a b'\"'\"''")
     assert remote[1] == "id -u"
     assert remote[2] == "id -u"
 

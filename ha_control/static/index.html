@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>HA Control — PostgreSQL HA control plane</title>
+<link rel="stylesheet" href="/static/vendor/xterm.css">
 <link rel="stylesheet" href="/static/app.css">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%235a57ff'/><path d='M9 22V10h6a4 4 0 0 1 0 8h-3l5 4' stroke='%23ffffff' stroke-width='2.4' fill='none' stroke-linecap='square'/></svg>">
 </head>
@@ -97,6 +98,8 @@
       <p class="nav__group">Manage</p>
       <a class="nav__item" href="#/network" data-nav="network"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3" r="1.75"/><circle cx="3" cy="12.5" r="1.75"/><circle cx="13" cy="12.5" r="1.75"/><path d="M7 4.5 4 11M9 4.5l3 6.5M4.75 12.5h6.5"/></svg><span>Network</span><span class="nav__badge" id="badge-network" hidden></span></a>
       <a class="nav__item" href="#/credentials" data-nav="credentials"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4 13.5 2.5M11 5l2 2"/></svg><span>Credentials</span><span class="nav__badge" id="badge-credentials" hidden></span></a>
+      <a class="nav__item" href="#/terminal" data-nav="terminal"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 6.5 6.5 8.25 4.5 10M8.5 10.5h3"/></svg><span>Terminal</span><span class="nav__badge" id="badge-terminal" hidden></span></a>
+      <a class="nav__item" href="#/logs" data-nav="logs"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3"/></svg><span>Logs</span><span class="nav__badge" id="badge-logs" hidden></span></a>
       <a class="nav__item" href="#/activity" data-nav="activity"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10M3 8h10M3 12.5h6"/></svg><span>Activity</span><span class="nav__badge" id="badge-activity" hidden></span></a>
       <a class="nav__item" href="#/settings" data-nav="settings"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h6M11.5 4h2M2.5 8h2M7.5 8h6M2.5 12h7M12.5 12h1"/><circle cx="10" cy="4" r="1.5"/><circle cx="6" cy="8" r="1.5"/><circle cx="11" cy="12" r="1.5"/></svg><span>Settings</span><span class="nav__badge" id="badge-settings" hidden></span></a>
     </nav>
@@ -326,6 +329,26 @@
       </section>
     </div>
 
+    <div class="page" data-page="terminal" hidden>
+      <section class="panel panel--term" id="panel-terminal">
+        <div class="panel__head">
+          <h2 class="panel__title">Terminal</h2>
+          <p class="panel__note">A real shell on your servers, in the browser. Type straight into it: arrow keys, tab completion, Ctrl+C, vim, psql and htop all work</p>
+        </div>
+        <div class="term" id="term-root"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="logs" hidden>
+      <section class="panel panel--term" id="panel-logs">
+        <div class="panel__head">
+          <h2 class="panel__title">Logs</h2>
+          <p class="panel__note">Follow PostgreSQL, PgDog, the system journal and this control plane as they write</p>
+        </div>
+        <div class="term" id="logs-root"></div>
+      </section>
+    </div>
+
     <div class="page" data-page="activity" hidden>
       <section class="panel" id="panel-activity">
         <div class="panel__head">
@@ -358,5 +381,8 @@
 <script src="/static/app.js"></script>
 <script src="/static/arch.js"></script>
 <script src="/static/access.js"></script>
+<script src="/static/vendor/xterm.js"></script>
+<script src="/static/vendor/xterm-addon-fit.js"></script>
+<script src="/static/terminal.js"></script>
 </body>
 </html>

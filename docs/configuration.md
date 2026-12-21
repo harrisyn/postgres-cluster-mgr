@@ -77,6 +77,9 @@ the app uses when the variable is unset.
 | `HA_CONTROL_SSH_INITIAL_EPHEMERAL` | `1` | "Forget initial passwords". `1`: an initial password typed in the console is never stored. `0`: the console may keep it in the secrets volume until that server is onboarded. **setting** |
 | `HA_CONTROL_SERVICE_ACCOUNT` | `ha-control` | The dedicated account the shared key is installed for when you choose the service-account option. **setting** |
 | `HA_CONTROL_CONSOLE_COMMANDS` | `1` | Allows one-off commands from a node's Command tab. `0` turns the feature off. **setting** |
+| `HA_CONTROL_CONSOLE_TERMINAL` | `1` | Allows the interactive terminal (Terminal page, node Terminal tab). `0` turns it off. **setting** |
+| `HA_CONTROL_TERMINAL_IDLE` | `900` | Seconds without a keystroke before a terminal or log stream closes (60 to 86400). **setting** |
+| `HA_CONTROL_TERMINAL_MAX` | `7200` | The longest a terminal or log stream stays open, in seconds (300 to 86400). **setting** |
 | `HA_CONTROL_COMMAND_TIMEOUT` | `30` | The time limit for a console command, in seconds (at most 300). **setting** |
 | `HA_CONTROL_SSH_PROBE_TTL` | `60` | Seconds the "can the primary be fenced over SSH" probe is cached. **setting** |
 
