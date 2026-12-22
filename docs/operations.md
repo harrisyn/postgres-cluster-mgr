@@ -602,6 +602,10 @@ it stops and leaves that alone.
   any second since the oldest full backup. If the storage is unreachable for
   long enough to fill 20 GiB, PostgreSQL gives up those changes to keep
   the disk from filling, and only a new backup closes the gap.
+  A server that has to stop, for a switch or a restart, waits at most about
+  15 seconds for the storage. What was not sent goes out when it starts
+  again. If you switch away from a server while the storage is unreachable,
+  press **Back up now** once it is back.
 - **The restore test:** once a week the newest backup is restored into a
   scratch directory on a standby, started without network access, and every
   table of every database is read. The scratch copy is then deleted. It

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import time
 
 import pytest
 
@@ -89,6 +91,25 @@ def test_an_existing_archive_is_never_taken_over(store, cluster, monkeypatch):
         {"name": "data_directory", "setting": "/d"}])
     with pytest.raises(backup.BackupError, match="already ships"):
         backup.plan_enable(cluster, backup.check_settings(S3))
+
+
+@pytest.mark.parametrize("state,push,code,at_most", [
+    ("ready", "exit 0", 0, 1), ("ready", "exit 7", 7, 1), ("ready", "sleep 3", 0, 5),
+    ("stopping", "exit 0", 0, 1), ("stopping", "exit 7", 7, 1),
+    ("stopping", "trap 'exit 63' TERM; sleep 60 >/dev/null 2>&1 & wait", 143, 6),
+])
+def test_unreachable_storage_does_not_keep_a_server_from_stopping(
+        cluster, tmp_path, monkeypatch, state, push, code, at_most):
+    monkeypatch.setattr(backup, "STOP_WAIT", 1)
+    (tmp_path / "pgbackrest").write_text(f"#!/bin/sh\n{push}\n")
+    (tmp_path / "pgbackrest").chmod(0o755)
+    (tmp_path / "postmaster.pid").write_text(f"1\n/d\n{state}  \n")
+    cmd = backup.archive_command(cluster.primary_node).replace("%p", "pg_wal/1")
+    began = time.monotonic()
+    r = subprocess.run(["sh", "-c", cmd], cwd=tmp_path, timeout=30, capture_output=True,
+                       env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
+    assert r.returncode == code, r.stderr
+    assert time.monotonic() - began < at_most
 
 
 # -- the schedule -----------------------------------------------------------

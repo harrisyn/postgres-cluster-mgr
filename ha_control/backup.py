@@ -51,6 +51,7 @@ S3_SECRET = "backup:s3-secret"
 # A server whose archive cannot be reached keeps its WAL. Past this it
 # lets go of it instead of filling its disk and stopping the database.
 QUEUE_MAX = "20GiB"
+STOP_WAIT = 15              # seconds a stopping server waits for the storage
 WARN_HOURS = 36
 CRIT_HOURS = 72
 
@@ -170,8 +171,23 @@ def _br(node: Node, *args: str) -> str:
 
 
 def archive_command(node: Node) -> str:
+    """Ship one WAL file, without holding up a server that has to stop.
+
+    PostgreSQL waits for this command before it finishes stopping, and
+    pgBackRest goes on trying for minutes when the storage is away. That
+    would hang a switch or a restart, so once postmaster.pid says
+    "stopping" it gets STOP_WAIT more seconds. The file stays marked as
+    not shipped and goes out at the next start. Exit 143, "ended by a
+    signal", makes the archiver give up rather than try twice more;
+    pgBackRest itself catches the signal and exits with a plain error.
+    """
     return (f"pgbackrest --config={conf_path(node)} --stanza={STANZA} "
-            "archive-push %p")
+            "archive-push %p & p=$!; "
+            "(n=0; while kill -0 $p; do "
+            "if tail -n 1 postmaster.pid | grep -q stopping; then n=$((n+1)); fi; "
+            f"if [ $n -gt {STOP_WAIT} ]; then kill $p; exit 9; fi; sleep 1; done) "
+            ">/dev/null 2>&1 & w=$!; wait $p; r=$?; kill $w 2>/dev/null; wait $w; "
+            "if [ $? -eq 9 ]; then r=143; fi; exit $r")
 
 
 # ---------------------------------------------------------------------------
