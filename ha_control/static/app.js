@@ -161,6 +161,7 @@ const PAGES = {
   replication: ['Cluster', 'Replication'],
   copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
+  performance: ['Cluster', 'Performance'],
   setup: ['Manage', 'Setup'],
   network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
@@ -1911,29 +1912,67 @@ async function loadServers(force) {
 /* ------------------------------------------------------------- activity -- */
 
 async function loadActivity() {
+  // Search results and older entries stay put while someone reads them.
+  if (state.activityPinned) return;
   try {
     const data = await api('/api/activity');
     state.activity = data.entries || [];
+    state.activityKept = !!data.durable;
+    state.activityNext = state.activity.length >= 100;
     renderActivity();
   } catch (_) { /* the console stays usable */ }
 }
 
+async function findActivity(more) {
+  const q = $('#activity-search').value.trim();
+  if (!q && !more) { state.activityPinned = false; loadActivity(); return; }
+  state.activityPinned = true;
+  // The first page of the live list has no ids, so the first "older" asks
+  // the kept log from the top.
+  const from = more && state.activityFrom ? state.activityFrom : '';
+  try {
+    const p = new URLSearchParams({ q, before: from || String(Number.MAX_SAFE_INTEGER) });
+    const data = await api(`/api/activity?${p}`);
+    state.activity = from ? state.activity.concat(data.entries) : data.entries;
+    state.activityFrom = data.next;
+    state.activityNext = !!data.next;
+    if (more && !from && data.next) { await findActivity(true); return; }
+    renderActivity();
+  } catch (err) { toast(err.message, 'bad'); }
+}
+
 function renderActivity() {
   const box = $('#log');
+  $('#activity-note').textContent = state.activityKept
+    ? 'Who did what, when. Kept encrypted, also after a restart'
+    : 'Operations performed since the console started';
+  $('#activity-more').hidden = !state.activityNext;
   if (!state.activity.length) {
-    box.innerHTML = '<div class="log__empty">No operations recorded in this session.</div>';
+    box.innerHTML = `<div class="log__empty">${state.activityPinned ? 'Nothing found.' : 'No operations recorded yet.'}</div>`;
     return;
   }
+  const today = new Date().toDateString();
+  const when = (iso) => {
+    const d = new Date(iso);
+    return d.toDateString() === today ? clock(iso)
+      : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock(iso)}`;
+  };
   const cls = (o) => (o === 'ok' ? 'is-ok' : (o === 'failed' ? 'is-failed' : 'is-blocked'));
   box.innerHTML = state.activity.map((e) => `
     <div class="log__row ${cls(e.outcome)}">
-      <span class="log__time">${esc(clock(e.at))}</span>
+      <span class="log__time">${esc(when(e.at))}</span>
       <span class="log__actor">${esc(e.actor)}</span>
       <span class="log__text">${esc(e.action)}${e.detail ? ' — ' + esc(e.detail) : ''}</span>
     </div>`).join('');
 }
 
 function startActivityPoll() {
+  let wait = null;
+  $('#activity-search').addEventListener('input', () => {
+    clearTimeout(wait);
+    wait = setTimeout(() => { state.activityFrom = null; findActivity(false); }, 300);
+  });
+  $('#btn-activity-more').addEventListener('click', () => findActivity(true));
   setInterval(loadActivity, 5000);
   // While automatic failover is on, keep its state live: a countdown is
   // only useful if it moves.

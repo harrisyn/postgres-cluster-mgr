@@ -262,8 +262,10 @@ On the database servers, a planned switch first dumps every database on the
 old primary into `/var/backups/ha-control/<time>-<node>/`. An upgrade keeps
 the old cluster, stopped, until you finalize it.
 
-Monitoring history (24 hours), alert state, console sessions and the
-Activity page live **in memory**, so a restart clears them. Commands run
+Monitoring history (24 hours), alert state and console sessions live
+**in memory**, so a restart clears them. The Activity log and the query
+history are kept, encrypted, next to the store (`audit.db.enc` and
+`history.db.enc`). Commands run
 from the console are also written to the container log.
 
 A simple backup, run on the control-plane host:
@@ -302,7 +304,7 @@ Step 1 (**Check the basics**) tells you what is still missing:
 
 The sidebar pages are Get started (Setup once the cluster is built),
 Overview, Architecture, Servers, Replication, Read copies, Monitoring,
-Network, Credentials, Activity and Settings.
+Performance, Network, Credentials, Activity and Settings.
 Anything in **Settings** asks for your password again before it saves.
 
 ---
@@ -536,6 +538,17 @@ in a row and resolves on the first good one.
 
 Thresholds are on the Settings page. The payload format and the metric names are in
 [docs/operations.md](docs/operations.md#monitoring-and-alerts).
+
+### Slow queries and what to do about them
+
+**Performance** shows, per database, which queries take the time, what would
+make them faster, what is running right now, and the largest tables. Turn on
+query tracking there first (it loads `pg_stat_statements`; one short restart
+per server). Each recommendation says why, shows the evidence and the exact
+command, and has a button that previews the steps before it does anything:
+missing indexes, indexes nobody uses, clean-up, memory settings, and a guide
+for splitting very large tables. Values inside queries are never shown. See
+[docs/operations.md](docs/operations.md#performance).
 
 ---
 

@@ -40,6 +40,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+HAVE_STATEMENTS = bool(BIN and glob.glob(
+    f"{Path(BIN).parent}/lib/pg_stat_statements.so"))
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -87,6 +91,8 @@ def server(tmp_path_factory):
             f"unix_socket_directories = '{root}'\n"
             "listen_addresses = '127.0.0.1'\n"
             "password_encryption = md5\n"
+            + ("shared_preload_libraries = 'pg_stat_statements'\n"
+               if HAVE_STATEMENTS else "")
         )
     with open(data / "pg_hba.conf", "a") as f:
         f.write("hostssl all all 10.0.0.0/8 trust\n"
@@ -196,3 +202,34 @@ def test_adopt_detects_the_real_server(server):
     assert "postgres" in d.databases
     assert d.assessment.major == d.version_num // 10000
     assert d.assessment.summary().startswith(f"PostgreSQL {d.assessment.major}.")
+
+
+@pytest.mark.skipif(not HAVE_STATEMENTS, reason="no pg_stat_statements")
+def test_a_slow_query_is_tracked_advised_on_and_fixed(server):
+    """The whole Performance page, on a real server."""
+    from ha_control import perf
+    node = _node(server)
+    cluster = cfg.Cluster(primary="local1", nodes=[node])
+
+    def sql(text, db="shop"):
+        perf.run_super(node, db, text)
+    sql("CREATE DATABASE shop;", "postgres")
+    perf.execute(perf.plan_enable(cluster), log=lambda m: None)
+    assert perf.tracking(cluster)["state"] == "on"
+    sql("SET search_path = public; CREATE TABLE visits (id bigserial PRIMARY KEY, patient int, note text);"
+        "INSERT INTO visits (patient, note) SELECT g % 20000, 'n' FROM "
+        "generate_series(1, 100000) g; ANALYZE visits;")
+    for i in range(30):
+        t.query(node.dsn("shop"),
+                f"SELECT count(*) FROM visits WHERE patient = {i} AND note <> 'Ann Smith'")
+    r = perf.report(cluster, "shop")
+    assert "Ann" not in str(r)
+    assert any("visits" in q["query"] and q["calls"] == 30 for q in r["queries"])
+    f = next(x for x in r["findings"] if x["kind"] == "missing-index")
+    assert '"visits" ("patient")' in f["sql"][0]
+    # The free-disk check needs SSH; the build itself does not.
+    plan = perf.plan_apply(cluster, perf.find(cluster, "shop", f["id"]))
+    plan.steps = [s for s in plan.steps if s.name != "disk space"]
+    perf.execute(plan, log=lambda m: None)
+    with pytest.raises(perf.PerfError):
+        perf.find(cluster, "shop", f["id"])

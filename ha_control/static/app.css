@@ -335,7 +335,7 @@ select.field__input { appearance: auto; }
 .stamp { font-size: 12px; color: var(--text-3); white-space: nowrap; }
 
 .canvas-main { width: 100%; max-width: 1200px; margin: 0 auto; padding: 20px 20px 60px; display: grid; gap: 20px; align-content: start; }
-.page { display: grid; gap: 20px; align-content: start; }
+.page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-content: start; }
 
 /* ------------------------------------------------------------- badges -- */
 
@@ -1215,3 +1215,44 @@ a.btn { text-decoration: none; }
   .logs__node { min-width: 0; width: 100%; }
 }
 .termlinks { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 10px; }
+
+/* ------------------------------------------------------- performance -- */
+
+.pf__bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
+.pf__db { width: 260px; max-width: 100%; margin: 0; }
+.pf__tilehint { margin: 0; font-size: 12px; }
+.pf__gap { margin-top: 15px; }
+.pf__turnon { margin-top: 15px; padding: 20px; background: var(--blue-50); border: 1px solid var(--blue-200); border-radius: var(--r-lg); }
+.pf__h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.pf__p { margin: 6px 0 0; font-size: 14px; line-height: 1.6; color: var(--text-2); max-width: 78ch; }
+.pf__card { padding: 15px; border: 1px solid var(--border); border-left: 3px solid var(--blue-200); border-radius: var(--r-md); margin-top: 12px; background: #fff; }
+.pf__card:first-child { margin-top: 0; }
+.pf__card--now { border-left-color: var(--red-400); }
+.pf__card--soon { border-left-color: var(--yellow-900); }
+.pf__cardhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.pf__cardhead .chip { flex: none; }
+.pf__evidence { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--text-2); }
+.pf__more { margin-top: 10px; font-size: 13px; }
+.pf__more > summary { cursor: pointer; color: var(--blue-600); font-weight: 500; }
+.pf__more .dl { margin-top: 10px; }
+.pf__sql { margin: 8px 0 0; padding: 10px 12px; background: var(--grey-50); border: 1px solid var(--border); border-radius: var(--r-md); font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.pf__steps { margin: 0; padding: 12px 15px 12px 36px; font-size: 13px; line-height: 1.6; color: var(--text-2); }
+.pf__steps li + li { margin-top: 8px; }
+.pf__steps b { display: block; color: var(--text); font-weight: 600; }
+.pf__scroll { overflow-x: auto; }
+.pf__table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+.pf__table th { text-align: left; font-weight: 500; color: var(--text-3); padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.pf__table td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; color: var(--text); }
+.pf__table tr:last-child td { border-bottom: 0; }
+.pf__table .is-num { text-align: right; white-space: nowrap; }
+.pf__table td:first-child { min-width: 240px; }
+.pf__table code, .pf__run code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.pf__table .meter { min-width: 110px; }
+.pf__q summary { cursor: pointer; }
+.pf__run { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.pf__runtext { display: grid; gap: 4px; justify-items: start; min-width: 0; }
+.pf__runtext .hint { margin: 0; }
+.pf__run .btn { flex: none; }
+.pf__steps b::first-letter, .tracker__name::first-letter { text-transform: uppercase; }
+.stats .stat { align-content: start; }
+.log__time { white-space: nowrap; }

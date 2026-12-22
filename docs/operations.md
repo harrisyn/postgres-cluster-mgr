@@ -14,6 +14,7 @@ and this guide explains what each step does and why.
 - [Credentials](#credentials)
 - [PgDog](#pgdog)
 - [Monitoring and alerts](#monitoring-and-alerts)
+- [Performance](#performance)
 - [Per-server status](#per-server-status)
 - [Trying it against a simulated cluster](#trying-it-against-a-simulated-cluster)
 
@@ -34,8 +35,9 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Network | the optional Tailscale network |
 | Setup | readiness checks and the guided build (also `ha-control init`) |
 | Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key, uploaded server keys |
+| Performance | slow queries, recommendations with a button, what is running now, the largest tables |
 | Settings | everything that isn't bootstrap configuration: caches, sessions, monitoring and alert thresholds, the webhook, the metrics token, the service account, console commands, signing-key pins. Values set in the environment show as locked. |
-| Activity | who signed in and what was attempted, with the outcome (in memory) |
+| Activity | who signed in and what was attempted, with the outcome; the last 10,000 entries are kept encrypted (`audit.db.enc`), and searchable |
 
 **Attention** puts the conditions the control plane can't work around on
 the front page rather than in a log. The two that matter most:
@@ -577,6 +579,44 @@ servers, the control plane reaches it as root with `HA_CONTROL_SSH_KEY`.
 | Application logins | created on the primary with only `CONNECT` on their database; PostgreSQL stores a SCRAM verifier, PgDog gets the password in `users.toml` (0600) |
 | Passwords | generated, never on a command line, kept in the credential store (`pgdog/`, 0600); `--show-password` prints one only to a terminal |
 | Admin database | password generated and written to the pgpass file, so the console can read PgDog's view |
+
+## Performance
+
+`ha-control perf report --db app`, or the Performance page.
+
+**Turning on query tracking** (`ha-control perf enable`) adds
+`pg_stat_statements` to `shared_preload_libraries` on every server,
+replicas first, and restarts each one; the primary's name is typed to
+confirm. The old configuration is backed up, and put back if PostgreSQL
+does not start with the new one. It then creates the extension in the
+`postgres` database and, in each application database, a small schema
+`ha_control` with functions that return column *statistics* (how many
+distinct values, how wide), never the sampled values. Only the monitoring
+and administration logins may call them. Statements that can hold a password
+(`ALTER ROLE` and the like) are left out of the tracking.
+
+**Where the numbers come from.** PgDog sends reads to the replicas, so
+queries and index use are added up over every server. If one does not
+answer, no index is called unused. Every five minutes
+(`HA_CONTROL_PERF_INTERVAL`) the app notes what changed, which is what fills
+"last hour" to "last 30 days"; it is kept encrypted for 30 days
+(`history.db.enc`).
+
+| Recommendation | When | Button |
+|---|---|---|
+| Add an index | a query reads a large table to find a few rows, judged from its filters and the column statistics | `CREATE INDEX CONCURRENTLY`, after a check of the free disk space |
+| Index a link between tables | rows are deleted from the parent and the child has no index on the link | the same |
+| Drop an index | an exact or leading duplicate, a failed build, or unused on every server for 14 days or more | `DROP INDEX CONCURRENTLY` |
+| Clean up, refresh statistics | dead rows pile up, or the statistics are stale | `VACUUM`, `ANALYZE` |
+| Clean up before writes stop | transaction id wraparound is getting near | `VACUUM` |
+| More memory | the memory settings are still the ones PostgreSQL ships with | `ALTER SYSTEM`, a restart each, rolled back on failure |
+| Widen a number column | a counter nears the end of its type | a guide |
+| Split into monthly parts | over 50 GB or 100 million rows, with a time column | a guide with the SQL |
+
+The index advice is an estimate. Compare the query's average time a day
+later; the command that undoes it is in the Activity log. The text of an
+application's query is never run or `EXPLAIN`ed by the app: planning a
+query can run functions the application's login defined, with our rights.
 
 ## Monitoring and alerts
 

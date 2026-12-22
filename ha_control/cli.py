@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import logical, onboarding, ops, pgdog, pki, provision, replicas, replication, security, upgrade
+from . import advisor, logical, onboarding, ops, perf, pgdog, pki, provision, replicas, replication, security, upgrade
+from . import transport as t
 from . import validate as v
 from .config import ConfigError
 
@@ -672,6 +673,59 @@ def cmd_provision(args) -> int:
     return 0
 
 
+def _perf_plan(cluster, p, confirm: str | None, yes: bool) -> int:
+    print()
+    for i, st in enumerate(p.steps, 1):
+        print(f"  {i}. {st.name} - {st.description}")
+    for w in p.warnings:
+        print(YELLOW(f"  ! {w}"))
+    if not yes:
+        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        return 0
+    if confirm:
+        typed = input(f"\n  Type '{confirm}' to confirm: ").strip()
+        if typed != confirm:
+            print(RED("  not confirmed; nothing changed\n"))
+            return 2
+    perf.execute(p, log=lambda m: print(DIM(f"  {m}")))
+    print(GREEN("\n  Done.\n"))
+    return 0
+
+
+def cmd_perf(args) -> int:
+    cluster = cfg.load(args.config)
+    if args.perf_command == "enable":
+        p = perf.plan_enable(cluster)
+        restart = any(s.name.startswith("load on") for s in p.steps)
+        return _perf_plan(cluster, p, cluster.primary if restart else None, args.yes)
+    if args.perf_command == "apply":
+        f = perf.find(cluster, args.db, args.id)
+        print(BOLD(f"\n  {f.title}"))
+        return _perf_plan(cluster, perf.plan_apply(cluster, f),
+                          perf.confirm_text(cluster, f), args.yes)
+    r = perf.report(cluster, args.db)
+    s = r["summary"]
+    print(BOLD(f"\n  {r['db']}: {advisor.size(s['bytes'])}, "
+               f"query tracking {r['tracking']['state']}"))
+    for x in r["findings"]:
+        paint = RED if x["level"] == "now" else (
+            YELLOW if x["level"] == "soon" else DIM)
+        print(paint(f"\n  {x['title']}") + DIM(
+            f"  [{x['id']}]" if x["action"] else "  [guide]"))
+        print(f"    {x['why']}")
+        for e in x["evidence"]:
+            print(DIM(f"    - {e}"))
+    if not r["findings"]:
+        print(GREEN("\n  Nothing to improve."))
+    if r["queries"]:
+        print(BOLD("\n  Where the time goes"))
+        for x in r["queries"][:args.top]:
+            print(f"    {x['share']:>5.0%}  {advisor.ms(x['mean_ms']):>8} x "
+                  f"{x['calls']:<8,} {x['query'][:90]}")
+    print()
+    return 0
+
+
 def _run_pooler_plan(cluster, p, yes: bool) -> int:
     print()
     for line in p.render().splitlines():
@@ -1115,6 +1169,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--confirm", help="the node name, typed out")
     s.set_defaults(func=cmd_upgrade_finalize)
 
+    s = sub.add_parser("perf", help="slow queries and what to do about them")
+    s.set_defaults(func=cmd_perf)
+    fsub = s.add_subparsers(dest="perf_command", required=True)
+    c = fsub.add_parser("report", help="recommendations and the slowest queries")
+    c.add_argument("--db", help="the database (default: the first)")
+    c.add_argument("--top", type=int, default=10, help="how many queries to show")
+    c = fsub.add_parser("enable", help="turn on pg_stat_statements on every server")
+    c.add_argument("--yes", action="store_true", help="do it, after a typed confirmation")
+    c = fsub.add_parser("apply", help="apply one recommendation")
+    c.add_argument("id", help="the id that `perf report` prints next to it")
+    c.add_argument("--db", required=True)
+    c.add_argument("--yes", action="store_true", help="do it")
+
     pg = sub.add_parser("pgdog", help="the PgDog pooler")
     pgsub = pg.add_subparsers(dest="pgdog_command", required=True)
     s = pgsub.add_parser("deploy", help="install PgDog on the pooler host")
@@ -1185,7 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
             provision.ProvisionError, pgdog.PgDogError,
-            upgrade.UpgradeError) as exc:
+            upgrade.UpgradeError, perf.PerfError, t.SQLError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

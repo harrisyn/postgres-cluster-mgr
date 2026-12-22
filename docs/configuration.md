@@ -104,6 +104,7 @@ the app uses when the variable is unset.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `HA_CONTROL_MONITOR_INTERVAL` | `30` | Seconds between samples. `0` turns off monitoring, the stray-primary guard and automatic failover. **setting** |
+| `HA_CONTROL_PERF_INTERVAL` | `300` | Seconds between looks at the query statistics, for the Performance page's history. `0` turns it off; otherwise at least 60. Applies after a restart. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK` | none | `https://` URL that receives signed alert events (`http` only for localhost). No credentials in the URL. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK_SECRET` | none | HMAC-SHA256 key for the `X-HA-Control-Signature` header. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK_SECRET_FILE` | none | The secret from a file instead. |

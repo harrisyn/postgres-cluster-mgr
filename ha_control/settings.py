@@ -89,6 +89,10 @@ SETTINGS: tuple[Setting, ...] = (
     _S("HA_CONTROL_MONITOR_INTERVAL", "Sample every", "Monitoring", "float",
        "30", "Seconds between background samples. 0 turns monitoring off.",
        0, 3600, applies="restart"),
+    _S("HA_CONTROL_PERF_INTERVAL", "Query history every", "Monitoring", "float",
+       "300", "Seconds between looks at the query statistics, for the "
+       "Performance page's last hour, day and week. 0 turns it off.",
+       0, 3600, applies="restart"),
     _S("HA_CONTROL_ALERT_WEBHOOK", "Alert webhook", "Monitoring", "url", "",
        "Signed alert events are POSTed here. https only.", sensitive=True),
     _S("HA_CONTROL_ALERT_WEBHOOK_SECRET", "Webhook signing secret",
