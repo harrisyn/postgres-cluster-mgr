@@ -738,11 +738,14 @@ function nodeEditor(n) {
     </form>
     ${n.is_primary ? '' : `
     <div class="subpanel subpanel--danger">
-      <p class="micro">Take it out of the topology</p>
-      <p class="hint">Only the control plane forgets it: PostgreSQL keeps running on the server.</p>
+      <p class="micro">Remove this server</p>
+      <p class="hint">It leaves the cluster and PgDog, and PostgreSQL on it is stopped. Its data stays on the server. You see every step first.</p>
+      <div class="actions actions--start"><button type="button" class="btn btn--danger btn--sm" id="btn-arch-remove-plan">Remove ${esc(n.name)}…</button></div>
+      <details class="pf__more"><summary>Only forget it here</summary>
+      <p class="hint">For a server that was added by mistake. Nothing else changes: PostgreSQL keeps running, and its place on the primary is not freed.</p>
       <label class="field"><span class="field__label">Type <b>${esc(n.name)}</b> to confirm</span>
         <input class="field__input" id="arch-remove-confirm" data-want="${esc(n.name)}" autocomplete="off" spellcheck="false"></label>
-      <div class="actions"><button type="button" class="btn btn--danger btn--sm" id="btn-arch-remove" disabled>Remove ${esc(n.name)}</button></div>
+      <div class="actions"><button type="button" class="btn btn--ghost btn--sm" id="btn-arch-remove" disabled>Forget ${esc(n.name)}</button></div></details>
     </div>`}`;
 }
 
@@ -1465,6 +1468,13 @@ function archClick(ev) {
     jpost('/api/replicas', { ...a.payload, confirm })
       .then((job) => { a.step = 'job'; renderDrawer(); watchJob(job); })
       .catch((err) => { toast(err.message, 'bad'); renderDrawer(); });
+    return true;
+  }
+  if (hit('#btn-arch-remove-plan')) {
+    const name = arch.drawer.name;
+    closeDrawer();
+    location.hash = '#/servers';
+    renderNodeRemove(name);
     return true;
   }
   if (hit('#btn-arch-remove')) {

@@ -545,15 +545,13 @@ class AccessRoutes:
             changed = settings_mod.save(changes, clear)
         except settings_mod.SettingsError as exc:
             raise ValueError(str(exc)) from None
-        # The webhook is the one live object built from settings.
+        # Who gets the alerts is the one live object built from settings.
         mon = getattr(self.server, "monitor", None)
-        if mon is not None and any(c.startswith("HA_CONTROL_ALERT_WEBHOOK")
-                                   for c in changed):
+        if mon is not None and any(
+                c.startswith(("HA_CONTROL_ALERT_WEBHOOK", "HA_CONTROL_ALERT_EMAIL",
+                              "HA_CONTROL_SMTP_")) for c in changed):
             from . import monitor as monitor_mod
-            try:
-                mon.notifier = monitor_mod.Webhook.from_env()
-            except ValueError:
-                mon.notifier = None
+            mon.notifier = monitor_mod.Fanout.from_env(lambda m: None)
         self.server.activity.add(sess.username or "operator", "settings",
                                  "ok", "changed: " + (", ".join(changed)
                                                       or "nothing"))

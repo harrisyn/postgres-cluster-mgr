@@ -104,9 +104,14 @@ the app uses when the variable is unset.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `HA_CONTROL_MONITOR_INTERVAL` | `30` | Seconds between samples. `0` turns off monitoring, the stray-primary guard and automatic failover. **setting** |
+| `HA_CONTROL_PERF_INTERVAL` | `300` | Seconds between looks at the query statistics, for the Performance page's history. `0` turns it off; otherwise at least 60. Applies after a restart. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK` | none | `https://` URL that receives signed alert events (`http` only for localhost). No credentials in the URL. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK_SECRET` | none | HMAC-SHA256 key for the `X-HA-Control-Signature` header. **setting** |
 | `HA_CONTROL_ALERT_WEBHOOK_SECRET_FILE` | none | The secret from a file instead. |
+| `HA_CONTROL_ALERT_EMAIL` | none | Who gets alerts by email; several with commas. **setting** |
+| `HA_CONTROL_SMTP_HOST` / `_PORT` | none / `587` | The mail server. 465 is TLS from the start, any other port must offer STARTTLS. **setting** |
+| `HA_CONTROL_SMTP_USER` / `_PASSWORD` | none | Its login. The password is kept in the vault. **setting** |
+| `HA_CONTROL_SMTP_FROM` | the login | The sender's address. **setting** |
 | `HA_CONTROL_METRICS_TOKEN` | none | Enables `GET /metrics` behind `Authorization: Bearer <token>`. Unset, the endpoint answers 404. **setting** |
 | `HA_CONTROL_ALERT_FOR` | `2` | Consecutive bad samples before an alert fires. **setting** |
 | `HA_CONTROL_ALERT_LAG_BYTES` | `max_lag_bytes` | Replica lag alert, in bytes. **setting** |
@@ -212,7 +217,7 @@ pooler:                          # an existing PgDog, if you have one
 | `pooler.admin_db` / `admin_user` | `pgdog_admin` | PgDog's admin database and user. |
 | `pooler.enabled` | `true` | Whether the app manages and checks it. |
 
-`logical`, `mesh`, `fenced` and `auto_failover` are written by the console.
+`logical`, `mesh`, `fenced`, `auto_failover`, `backup` and `sync` are written by the console.
 Don't set them by hand.
 
 ## How the pieces fit

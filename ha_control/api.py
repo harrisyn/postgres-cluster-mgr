@@ -27,6 +27,7 @@ import re
 import threading
 import time
 import traceback
+import urllib.parse
 import uuid
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,14 @@ from . import security as security_mod
 from . import serverstatus
 from . import serveraccess as serveraccess_mod
 from .api_access import AccessRoutes
+from .api_backup import BackupRoutes
+from .api_perf import PerfRoutes
+from . import backup as backup_mod
+from . import removal as removal_mod
+from . import syncrep
+from . import vault as vault_mod
+from . import history as history_mod
+from . import perf as perf_mod
 from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
@@ -649,12 +658,27 @@ class JobRegistry:
 
 
 class ActivityLog:
-    """Who did what, when - without a credential in sight."""
+    """Who did what, when - without a credential in sight.
 
-    def __init__(self, limit: int = 100) -> None:
+    With a database (`history.audit_db`) every entry is also kept there,
+    encrypted, so the record survives a restart and a redeploy.
+    """
+
+    def __init__(self, limit: int = 100, db=None) -> None:
         self._entries: list[dict] = []
         self._limit = limit
         self._lock = threading.Lock()
+        self.db = None
+        if db is not None:
+            self.attach(db)
+
+    def attach(self, db) -> None:
+        self.db = db
+        rows = db.read("SELECT at, actor, action, outcome, detail FROM audit "
+                       "ORDER BY id DESC LIMIT ?", (self._limit,))
+        with self._lock:
+            self._entries = [dict(zip(("at", "actor", "action", "outcome",
+                                       "detail"), r)) for r in reversed(rows)]
 
     def add(self, actor: str, action: str, outcome: str,
             detail: str = "") -> None:
@@ -669,6 +693,40 @@ class ActivityLog:
             self._entries.append(entry)
             if len(self._entries) > self._limit:
                 del self._entries[: len(self._entries) - self._limit]
+        if self.db is not None:
+            def write(c):
+                c.execute("INSERT INTO audit (at, actor, action, outcome, detail) "
+                          "VALUES (?, ?, ?, ?, ?)",
+                          tuple(entry[k] for k in ("at", "actor", "action",
+                                                   "outcome", "detail")))
+                c.execute("DELETE FROM audit WHERE id <= (SELECT max(id) FROM "
+                          "audit) - ?", (history_mod.AUDIT_KEEP,))
+            try:
+                self.db.write(write)
+            except Exception as exc:  # noqa: BLE001 - the action itself stands
+                print(f"ha-control: the audit log was not saved: "
+                      f"{redact(str(exc))}", flush=True)
+
+    def page(self, before: int | None = None, limit: int = 100,
+             text: str = "") -> dict:
+        """Older entries, newest first, from the kept log."""
+        if self.db is None:
+            return {"entries": self.entries(), "next": None}
+        sql, args = "SELECT id, at, actor, action, outcome, detail FROM audit", []
+        cond = []
+        if before:
+            cond.append("id < ?")
+            args.append(before)
+        if text:
+            cond.append("instr(lower(actor || ' ' || action || ' ' || outcome "
+                        "|| ' ' || detail), ?) > 0")
+            args.append(text.lower())
+        if cond:
+            sql += " WHERE " + " AND ".join(cond)
+        rows = self.db.read(sql + " ORDER BY id DESC LIMIT ?", (*args, limit + 1))
+        keys = ("id", "at", "actor", "action", "outcome", "detail")
+        return {"entries": [dict(zip(keys, r)) for r in rows[:limit]],
+                "next": rows[limit - 1][0] if len(rows) > limit else None}
 
     def entries(self) -> list[dict]:
         with self._lock:
@@ -690,6 +748,8 @@ class Server(ThreadingHTTPServer):
         self.jobs = JobRegistry()
         self.activity = ActivityLog()
         self.monitor: monitor_mod.Monitor | None = None
+        self.perf: perf_mod.Collector | None = None
+        self.backups: backup_mod.Scheduler | None = None
         self.read_only = os.environ.get(
             "HA_CONTROL_UI_READ_ONLY", ""
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -750,7 +810,7 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(AccessRoutes, BaseHTTPRequestHandler):
+class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
 
@@ -1046,6 +1106,18 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         if path == "/api/monitor":
             self._api_monitor(query)
             return
+        if path == "/api/perf":
+            self._api_perf(query)
+            return
+        if path == "/api/backup":
+            self._api_backup()
+            return
+        if path == "/api/replication/sync-mode":
+            self._api_sync_mode()
+            return
+        if path == "/api/perf/live":
+            self._api_perf_live()
+            return
         if path == "/api/replication/sync":
             self._api_sync()
             return
@@ -1195,6 +1267,39 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
             if path == "/api/pooler/deploy":
                 self._api_pooler_deploy()
                 return
+            if path == "/api/perf/enable/plan":
+                self._api_perf_enable_plan()
+                return
+            if path == "/api/perf/enable":
+                self._api_perf_enable()
+                return
+            if path == "/api/perf/plan":
+                self._api_perf_plan()
+                return
+            if path == "/api/perf/apply":
+                self._api_perf_apply()
+                return
+            if path == "/api/backup/plan":
+                self._api_backup_plan()
+                return
+            if path == "/api/backup":
+                self._api_backup_save()
+                return
+            if path == "/api/backup/run":
+                self._api_backup_run()
+                return
+            if path == "/api/replication/sync-mode":
+                self._api_sync_mode_save()
+                return
+            if path == "/api/removal/plan":
+                self._api_removal_plan()
+                return
+            if path == "/api/removal":
+                self._api_removal_run()
+                return
+            if path == "/api/perf/stop":
+                self._api_perf_stop()
+                return
             if path == "/api/monitor/test":
                 self._api_monitor_test()
                 return
@@ -1233,6 +1338,8 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                 creds_mod.CredentialError, mesh_mod.MeshError,
                 failover_mod.FailoverError, onboarding.SetupError, upgrade_mod.UpgradeError,
                 discover_mod.DiscoverError, pgdog_mod.PgDogError,
+                perf_mod.PerfError, transport_mod.SQLError,
+                backup_mod.BackupError, removal_mod.RemovalError,
                 serveraccess_mod.AccessError, sshkeys.CredentialError) as exc:
             self._error(409, str(exc), code="blocked")
             return
@@ -1571,7 +1678,19 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         except AuthError as exc:
             self._auth_error(exc)
             return
-        self._json(200, {"entries": self.server.activity.entries()})
+        query = urllib.parse.parse_qs(self.path.partition("?")[2])
+        text = (query.get("q") or [""])[0][:200]
+        try:
+            before = int((query.get("before") or ["0"])[0])
+        except ValueError:
+            before = 0
+        log = self.server.activity
+        if text or before:
+            self._json(200, log.page(before or None, text=text)
+                       | {"durable": bool(log.db and log.db.durable)})
+            return
+        self._json(200, {"entries": log.entries(),
+                         "durable": bool(log.db and log.db.durable)})
 
     # -- the node definitions --------------------------------------------
 
@@ -2221,8 +2340,8 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
         sess = self._require_session_and_csrf()
         mon = self.server.monitor
         if mon is None or mon.notifier is None:
-            self._error(409, "no alert webhook is configured (set "
-                             "HA_CONTROL_ALERT_WEBHOOK)", code="not_configured")
+            self._error(409, "nowhere to send alerts yet: set a webhook or an "
+                             "email server in Settings", code="not_configured")
             return
         ok = mon.notifier.send({
             "source": "ha-control", "event": "test", "at": ops.now_iso(),
@@ -2231,9 +2350,12 @@ class Handler(AccessRoutes, BaseHTTPRequestHandler):
                       "detail": f"sent from the console by "
                                 f"{sess.username or 'operator'}"}}, attempts=1)
         self.server.activity.add(sess.username or "operator",
-                                 "alert webhook test", "ok" if ok else "failed")
+                                 "alert test", "ok" if ok else "failed")
         if not ok:
-            self._error(502, "the webhook did not accept the test notification")
+            why = next((x.last_error for x in mon.notifier.targets
+                        if getattr(x, "last_error", None)), None)
+            self._error(502, f"the mail server refused it: {why}" if why else
+                        "the webhook did not accept the test notification")
             return
         self._json(200, {"sent": True})
 
@@ -3196,13 +3318,17 @@ def serve() -> None:
             flush=True,
         )
     srv = Server(("0.0.0.0", PORT), Handler, authenticator)
+    try:
+        srv.activity.attach(history_mod.audit_db())
+        if srv.activity.db.error:
+            print(f"ha-control: audit log: {srv.activity.db.error}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - never a reason not to start
+        print(f"ha-control: the audit log is kept in memory only: "
+              f"{redact(str(exc))}", flush=True)
     interval = settings_mod.number("HA_CONTROL_MONITOR_INTERVAL", 30.0)
     if interval > 0:
-        try:
-            notifier = monitor_mod.Webhook.from_env()
-        except ValueError as exc:
-            print(f"ha-control: alert webhook disabled: {exc}", flush=True)
-            notifier = None
+        notifier = monitor_mod.Fanout.from_env(lambda m: print(m, flush=True))
+
         def guard(cluster, writers):
             # An old primary that comes back writable is stopped again.
             if srv.read_only:
@@ -3226,11 +3352,13 @@ def serve() -> None:
             srv.cached_snapshot(force=True)
 
         def af_notify(ev):
-            if notifier is None:
+            # The Settings page can replace it while we run.
+            target = srv.monitor.notifier if srv.monitor else notifier
+            if target is None:
                 return
             payload = {"source": "ha-control", **ev,
                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-            threading.Thread(target=notifier.send, args=(payload,),
+            threading.Thread(target=target.send, args=(payload,),
                              daemon=True, name="failover-webhook").start()
 
         srv.autofail = autofail_mod.AutoFailover(af_save, activity=srv.activity.add,
@@ -3240,12 +3368,35 @@ def serve() -> None:
             if srv.read_only:
                 return
             srv.autofail.observe(cluster, sample)
+            syncrep.apply(cluster, sample, log=lambda name, value: srv.activity.add(
+                "monitor", f"zero-loss replication -> {name}", "ok",
+                value or "off: no standby to wait for"))
+
+        def enrich(cluster, sample):
+            b = cluster.backup or {}
+            if not b.get("enabled") or srv.backups is None:
+                return
+            sample.backup = srv.backups.health() | {
+                "enabled": True, "since": b.get("since"),
+                "archive_failing": backup_mod.archive_failing(cluster)}
         srv.monitor = monitor_mod.Monitor(
             cfg.load, interval=interval, notifier=notifier,
-            activity=srv.activity.add, guard=guard, on_sample=on_sample)
+            activity=srv.activity.add, guard=guard, on_sample=on_sample,
+            enrich=enrich)
         srv.monitor.start()
         print(f"ha-control: monitoring every {interval:g}s"
-              + (", alerts to the webhook" if notifier else ""), flush=True)
+              + (", alerts are sent on" if notifier else ""), flush=True)
+    if not srv.read_only and vault_mod.available():
+        srv.backups = backup_mod.Scheduler(cfg.load, activity=srv.activity.add)
+        srv.backups.start()
+    every = settings_mod.number("HA_CONTROL_PERF_INTERVAL", 300.0)
+    if every > 0:
+        try:
+            srv.perf = perf_mod.Collector(cfg.load, interval=max(60.0, every))
+            srv.perf.start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"ha-control: query history is off: {redact(str(exc))}",
+                  flush=True)
     print(f"ha-control: listening on 0.0.0.0:{PORT}", flush=True)
     srv.serve_forever()
 

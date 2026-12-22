@@ -73,7 +73,8 @@ primary without ever producing two of them.
    live job log. Its first question is whether a primary already
    exists (item 5). Ends on a green cluster or a precise "stopped at step
    N, here is the state".
-7. ✅ **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email and a persisted history are follow-ups) `/metrics` (Prometheus), a status
+7. ✅ **Monitoring and alerting.** (sampler, rules, signed webhook, `/metrics`; email over TLS, read-copy and backup alerts; alert changes are kept in the
+   activity log, the lag graph is still in memory) `/metrics` (Prometheus), a status
    history so lag and health have a trend, alert rules (primary down,
    lag over threshold, slot retaining too much WAL, disk, certificate
    expiry, no backup), and notifications to a webhook / email.
@@ -81,7 +82,8 @@ primary without ever producing two of them.
    same one, re-applied to PgDog; fencing that stops one cluster and
    sets manual start; the switch repoints over verify-full on slots and
    saves the new primary; `rejoin` with `pg_rewind` or a kept-aside
-   reclone; `sync-check`. Removing a node cleanly is still to do.) Add a
+   reclone; `sync-check`. Removing a node stops it, frees its slot
+   and takes it out of PgDog.) Add a
    node end to end (provision, clone, register in the store and in
    PgDog); remove a node cleanly (slot, pooler, store); `rejoin` the old
    primary with `pg_rewind` after a switchover instead of leaving it
@@ -91,8 +93,12 @@ primary without ever producing two of them.
    it has been fenced (or its lease has expired), picks the most
    advanced eligible replica, and records every decision. Off by
    default; the manual switch stays the primary path.
-10. **Durable audit and backups.** Audit log in the encrypted store so
-   it survives restarts; pgBackRest integration with a restore test.
+10. ✅ **Durable audit and backups.** The audit log is kept encrypted next
+   to the store, so it survives restarts. pgBackRest backups to S3 storage
+   or a shared folder, encrypted, on a schedule, each week restored and
+   read in full on a standby to prove they work. Not yet: servers whose
+   PostgreSQL runs in a container, and a restore button (the steps are in
+   docs/operations.md).
 
 ## Since the December 2026 audit
 
@@ -100,8 +106,8 @@ primary without ever producing two of them.
   the control-plane roles, app logins for PgDog. Done.
 - Private network: Tailscale between the servers, with server-to-server
   traffic moved onto it and pg_hba/certificates following. Done.
-- Still open: remove a node cleanly, synchronous replication as an
-  option, monitoring rules for read copies.
+- Remove a node cleanly, zero-loss (synchronous) replication as an
+  option, monitoring rules for read copies. Done.
 
 ## Onboarding for people who are not database specialists (December 2026)
 
@@ -126,34 +132,28 @@ before any server was known:
    7. who may connect (prefilled with the address the servers see us
    from), 8. review the plan and confirm.
 
-## Next: from high availability to performance
+## From high availability to performance (December 2026)
 
-Monitoring today covers availability: health, replication lag, slots,
-disk, certificates. The next phase makes the tool tell people how to
-make their databases faster, and offer to do it for them:
+The **Performance** page tells people how to make their databases faster
+in plain words, and does it for them:
 
-- **Query and performance monitoring.** Per-database throughput,
-  latency, cache hit ratio, connections, locks and waits, long-running
-  and idle-in-transaction sessions, bloat and vacuum progress, with
-  trends next to the existing lag history.
-- **Extension recommendations.** Say which extensions would give more
-  visibility and why, with an install that goes through the usual plan
-  and typed confirmation: `pg_stat_statements` first, then
-  `auto_explain`, `pg_stat_kcache`, `pg_wait_sampling`, `pg_qualstats`
-  and `hypopg` where the packages exist. Each one shows its
-  `shared_preload_libraries` change and the restart it needs.
-- **Query review.** The slowest and most frequent statements from
-  `pg_stat_statements`, with their plans (`EXPLAIN`, never `ANALYZE`
-  on a write), sequential scans on large tables, and unused or
-  duplicate indexes.
-- **Missing indexes, found and fixed.** Candidate indexes from
-  `pg_qualstats` predicates and sequential-scan statistics, checked
-  with `hypopg` hypothetical indexes before anything is built, then
-  created with `CREATE INDEX CONCURRENTLY` on the primary as a planned,
-  confirmed operation (and a rollback: drop it).
-- **Recommendations page.** One list of "do this to speed up", each
-  with the evidence, the expected effect, the exact change, and a
-  button that previews and then applies it.
+- **Query tracking.** ✅ `pg_stat_statements` on every server through the
+  usual plan and typed confirmation, rolled back if PostgreSQL does not
+  start. Queries are added up over all servers and kept per hour for 30
+  days.
+- **Query review.** ✅ Where the time goes, what is running now (with a
+  stop button), who waits for whom, idle open transactions.
+- **Recommendations.** ✅ Missing indexes (from the filters of the tracked
+  queries and the column statistics), unindexed links between tables,
+  duplicate, unused and broken indexes, clean-up, stale statistics,
+  wraparound, counters about to run out, memory settings, and a guide for
+  splitting very large tables. Each shows the evidence, the exact command
+  and how to undo it.
+- **Not done, on purpose:** showing query plans. Planning an application's
+  query with our rights can run functions that the application's login
+  defined, so it needs a login of its own first. `pg_qualstats` and
+  `hypopg` would sharpen the index advice, but need extra packages and
+  another restart; `auto_explain` writes values from queries to the log.
 
 ## Later: scale out with PgDog sharding
 

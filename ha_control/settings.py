@@ -89,11 +89,27 @@ SETTINGS: tuple[Setting, ...] = (
     _S("HA_CONTROL_MONITOR_INTERVAL", "Sample every", "Monitoring", "float",
        "30", "Seconds between background samples. 0 turns monitoring off.",
        0, 3600, applies="restart"),
+    _S("HA_CONTROL_PERF_INTERVAL", "Query history every", "Monitoring", "float",
+       "300", "Seconds between looks at the query statistics, for the "
+       "Performance page's last hour, day and week. 0 turns it off.",
+       0, 3600, applies="restart"),
     _S("HA_CONTROL_ALERT_WEBHOOK", "Alert webhook", "Monitoring", "url", "",
        "Signed alert events are POSTed here. https only.", sensitive=True),
     _S("HA_CONTROL_ALERT_WEBHOOK_SECRET", "Webhook signing secret",
        "Monitoring", "secret", "", "Signs each alert (HMAC-SHA256 over "
        "\"<timestamp>.<body>\"). Leave empty to keep the current one."),
+    _S("HA_CONTROL_ALERT_EMAIL", "Send alerts to", "Monitoring", "emails", "",
+       "Email addresses, separated by commas. Needs the mail server below."),
+    _S("HA_CONTROL_SMTP_HOST", "Mail server", "Monitoring", "host", "",
+       "For example smtp.example.com. It has to offer TLS."),
+    _S("HA_CONTROL_SMTP_PORT", "Mail server port", "Monitoring", "int", "587",
+       "587 (STARTTLS) or 465 (TLS).", 1, 65535),
+    _S("HA_CONTROL_SMTP_USER", "Mail login", "Monitoring", "str", "",
+       "The name to sign in to the mail server with."),
+    _S("HA_CONTROL_SMTP_PASSWORD", "Mail password", "Monitoring", "secret", "",
+       "Leave empty to keep the current one.", 1),
+    _S("HA_CONTROL_SMTP_FROM", "Sender", "Monitoring", "emails", "",
+       "The address alerts come from. Empty: the mail login."),
     _S("HA_CONTROL_METRICS_TOKEN", "Metrics token", "Monitoring", "secret",
        "", "Bearer token Prometheus sends to /metrics. Unset: no /metrics."),
     _S("HA_CONTROL_ALERT_LAG_BYTES", "Replica lag (bytes)", "Monitoring",
@@ -196,6 +212,7 @@ BOOTSTRAP_ENV: tuple[tuple[str, str], ...] = (
 
 _SECRET_PREFIX = "setting:"
 _FP_RE = re.compile(r"^[0-9A-F]{40}$")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?")
 
 
 # ---------------------------------------------------------------------------
@@ -387,9 +404,25 @@ def _check(s: Setting, value: str) -> str:
             raise SettingsError(f"{s.label}: has to be an account other "
                                 "than root")
         return user
+    if s.kind == "emails":
+        found = [x.strip() for x in value.split(",") if x.strip()]
+        for a in found:
+            if not _EMAIL_RE.fullmatch(a) or len(a) > 254:
+                raise SettingsError(f"{s.label}: {a[:80]!r} is not an email address")
+        if not found or len(found) > 20:
+            raise SettingsError(f"{s.label}: between 1 and 20 addresses")
+        return ", ".join(found)
+    if s.kind == "host":
+        try:
+            return v.host(value)
+        except v.ValidationError as exc:
+            raise SettingsError(f"{s.label}: {exc}") from None
     if s.kind == "secret":
-        if len(value) < 16:
-            raise SettingsError(f"{s.label}: at least 16 characters")
+        # A key we sign with has to be long. A mail account's password is
+        # whatever the mail provider made it.
+        least = int(s.minimum or 16)
+        if len(value) < least:
+            raise SettingsError(f"{s.label}: at least {least} characters")
         if len(value) > 4096 or any(c in value for c in "\r\n"):
             raise SettingsError(f"{s.label}: one line, at most 4096 "
                                 "characters")

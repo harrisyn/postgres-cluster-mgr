@@ -32,24 +32,33 @@ postgres_exporter's mixin, Patroni's health checks):
     connections:<n>     over 90% of max_connections             warning
     cert:<n>            a certificate expires within 21 / 7 days warning / critical
     eol                 the major version is near or past end of life
+    copy:<c>            a read copy stopped, or lags too far    warning
+    sync-off            zero-loss replication has no standby     critical
+    backup-*            too old, failing, or a failed restore test warning / critical
 """
 from __future__ import annotations
 
 import collections
 import datetime as dt
+import email.utils
 import hashlib
 import hmac
 import json
 import os
+import re
+import smtplib
+import ssl
 import threading
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from email.message import EmailMessage
 from typing import Callable
 
 from . import pki
 from . import serverstatus
+from . import settings as settings_mod
 from . import transport as t
 from . import versions
 from .config import Cluster, Node
@@ -113,7 +122,8 @@ NODE_SQL = (
     "current_setting('default_transaction_read_only') AS ro, "
     "current_setting('server_version_num')::int AS ver, "
     "current_setting('max_connections')::int AS maxc, "
-    "(SELECT count(*) FROM pg_stat_activity) AS conns"
+    "(SELECT count(*) FROM pg_stat_activity) AS conns, "
+    "current_setting('synchronous_standby_names') AS sync"
 )
 
 REPLICATION_SQL = (
@@ -162,6 +172,11 @@ class Sample:
     duration: float = 0.0
     primary: str = ""
     expected: list[str] = field(default_factory=list)
+    # Read copies: name -> {"problems": [...], "lag_bytes": n}.
+    copies: dict[str, dict] = field(default_factory=dict)
+    sync_wanted: bool = False
+    # backup.Scheduler.health(), and whether changes reach the storage.
+    backup: dict | None = None
 
     def writers(self) -> list[str]:
         return [n for n, s in self.nodes.items() if s.get("writable")]
@@ -186,7 +201,23 @@ def _sample_node(node: Node) -> dict:
     return {"reachable": True, "in_recovery": rec,
             "writable": (not rec) and row["ro"] != "on",
             "version_num": int(row["ver"]), "connections": conns,
-            "max_connections": maxc}
+            "max_connections": maxc, "sync": row.get("sync")}
+
+
+def _sample_copies(cluster: Cluster) -> dict[str, dict]:
+    from . import logical
+    try:
+        rows = logical.status(cluster)
+    except Exception:  # noqa: BLE001 - the primary is the bigger news
+        return {}
+    out = {}
+    for r in rows:
+        # The first copy of the tables takes as long as it takes.
+        bad = [p for p in r["problems"] if not p.endswith(": copying")]
+        lags = [d["lag_bytes"] for d in r["databases"] if d.get("lag_bytes") is not None]
+        out[r["name"]] = {"problems": bad, "lag_bytes": max(lags, default=None),
+                          "copying": len(bad) < len(r["problems"])}
+    return out
 
 
 def sample(cluster: Cluster, with_disk: bool = False,
@@ -225,6 +256,9 @@ def sample(cluster: Cluster, with_disk: bool = False,
         if ver:
             a = versions.assess(ver)
             s.eol = {"major": a.major, "eol": a.eol, "supported": a.supported}
+    s.sync_wanted = bool((cluster.sync or {}).get("enabled"))
+    if source is not None and cluster.logical:
+        s.copies = _sample_copies(cluster)
     if with_disk:
         for node in cluster.nodes:
             try:
@@ -261,6 +295,34 @@ class Alert:
 
 def _mb(n: int) -> str:
     return f"{n / 1024 ** 2:.0f} MB" if n < 1024 ** 3 else f"{n / 1024 ** 3:.1f} GB"
+
+
+def _backup_alerts(s: Sample) -> list[Alert]:
+    from .backup import CRIT_HOURS, WARN_HOURS
+    b = s.backup
+    if not b or not b.get("enabled"):
+        return []
+    out = []
+    if b.get("archive_failing"):
+        out.append(Alert(
+            "backup-archive", "critical", "Changes are not reaching the backup storage",
+            f"{s.primary} can not send its changes. A restore would stop at the last "
+            "one that arrived. Check the storage and its key on the Backups page."))
+    since = b.get("last") or b.get("since")
+    age = (s.at - since) / 3600 if since else None
+    if age is not None and age > WARN_HOURS and not b.get("running"):
+        out.append(Alert(
+            "backup-old", "critical" if age > CRIT_HOURS else "warning",
+            "There is no recent backup" if b.get("last") else "There is no backup yet",
+            (f"The last one finished {age:.0f} hours ago." if b.get("last") else
+             f"Backups were turned on {age:.0f} hours ago.")
+            + (f" {b['error']}" if b.get("error") else "")))
+    test = b.get("test")
+    if test and not test.get("ok"):
+        out.append(Alert(
+            "backup-test", "critical", "The last restore test failed",
+            f"The newest backup could not be restored: {test.get('error')}"))
+    return out
 
 
 def evaluate(s: Sample, th: Thresholds, today: dt.date | None = None) -> list[Alert]:
@@ -315,6 +377,24 @@ def evaluate(s: Sample, th: Thresholds, today: dt.date | None = None) -> list[Al
                     f"{_mb(rep['lag_bytes'])} and {rep['lag_seconds']:.0f}s "
                     f"behind {writers[0]} (limits {_mb(th.lag_bytes)}, "
                     f"{th.lag_seconds:.0f}s)"))
+    if len(writers) == 1 and s.sync_wanted and not s.nodes[writers[0]].get("sync"):
+        out.append(Alert(
+            "sync-off", "critical", "Writes are not protected by a second server",
+            "Zero-loss replication is on, but no standby is following "
+            f"{writers[0]}. Writes go on without the guarantee until one is back."))
+    for name, c in s.copies.items():
+        lag = c.get("lag_bytes") or 0
+        if c.get("problems"):
+            out.append(Alert(f"copy:{name}", "warning",
+                             f"The read copy {name} has stopped following",
+                             "; ".join(c["problems"])
+                             + ". Until it is back, the primary keeps the changes for "
+                               "it, which takes disk space."))
+        elif lag > max(th.lag_bytes, 0) and not c.get("copying"):
+            out.append(Alert(f"copy:{name}", "warning",
+                             f"The read copy {name} is behind",
+                             f"{_mb(lag)} behind {s.primary} (limit {_mb(th.lag_bytes)})"))
+    out += _backup_alerts(s)
     for slot, v in s.slots.items():
         if v.get("wal_status") == "lost":
             out.append(Alert(f"slot-lost:{slot}", "critical",
@@ -438,6 +518,127 @@ class Webhook:
         return False
 
 
+class Email:
+    """Alerts by email, over TLS only.
+
+    Port 465 is TLS from the first byte; any other port has to offer
+    STARTTLS, and the certificate is always checked. Without that, the
+    login and the alert would cross the network in the clear, so nothing
+    is sent.
+    """
+
+    def __init__(self, host: str, port: int, sender: str, to: list[str],
+                 user: str = "", password: str = "", connect=None) -> None:
+        if not host or not sender or not to:
+            raise ValueError("email alerts need a server, a sender and a recipient")
+        for a in [sender, *to]:
+            if not settings_mod._EMAIL_RE.fullmatch(a):  # noqa: SLF001
+                raise ValueError(f"{a!r} is not an email address")
+        self.host, self.port, self.sender, self.to = host, port, sender, to
+        self.user, self.password = user, password
+        self._connect = connect or self._smtp
+        self.last_error: str | None = None
+
+    @classmethod
+    def from_env(cls) -> "Email | None":
+        from . import settings
+
+        host = settings.raw("HA_CONTROL_SMTP_HOST", "").strip()
+        to = [x.strip() for x in settings.raw("HA_CONTROL_ALERT_EMAIL", "").split(",")
+              if x.strip()]
+        if not host or not to:
+            return None
+        user = settings.raw("HA_CONTROL_SMTP_USER", "").strip()
+        sender = settings.raw("HA_CONTROL_SMTP_FROM", "").strip() or user
+        return cls(host, int(settings.number("HA_CONTROL_SMTP_PORT", 587)), sender, to,
+                   user, settings.raw("HA_CONTROL_SMTP_PASSWORD", ""))
+
+    def _smtp(self):
+        ctx = ssl.create_default_context()
+        if self.port == 465:
+            return smtplib.SMTP_SSL(self.host, self.port, timeout=15, context=ctx)
+        s = smtplib.SMTP(self.host, self.port, timeout=15)
+        try:
+            s.starttls(context=ctx)     # raises when it is not offered
+        except Exception:
+            s.close()
+            raise
+        return s
+
+    def message(self, payload: dict) -> EmailMessage:
+        a = payload.get("alert") or {}
+        clean = lambda x: re.sub(r"[\x00-\x1f\x7f]+", " ", str(x or ""))  # noqa: E731
+        head = {"firing": "Problem", "resolved": "Solved",
+                "test": "Test"}.get(payload.get("event"), "Notice")
+        what = clean(a.get("title") or payload.get("message")
+                     or payload.get("event") or "HA Control")
+        m = EmailMessage()
+        m["Subject"] = f"[HA Control] {head}: {what}"[:200]
+        m["From"], m["To"] = self.sender, ", ".join(self.to)
+        m["Date"] = email.utils.formatdate()
+        m["Message-ID"] = email.utils.make_msgid(domain=self.sender.rsplit("@", 1)[1])
+        c = payload.get("cluster") or {}
+        m.set_content("\n".join(x for x in (
+            what, "", clean(a.get("detail")), "",
+            f"When: {payload.get('at')}",
+            f"Primary: {clean(c.get('primary'))}" if c.get("primary") else "",
+            "", "Open the console, Monitoring page, for the details.") if x is not None))
+        return m
+
+    def send(self, payload: dict, attempts: int = 3) -> bool:
+        msg = self.message(payload)
+        for i in range(attempts):
+            try:
+                with self._connect() as s:
+                    if self.user:
+                        s.login(self.user, self.password)
+                    s.send_message(msg)
+                self.last_error = None
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+            if i + 1 < attempts:
+                time.sleep(2 ** i)
+        return False
+
+
+class Fanout:
+    """Every configured way to tell somebody."""
+
+    def __init__(self, targets: list) -> None:
+        self.targets = targets
+
+    def has(self, kind) -> bool:
+        return any(isinstance(x, kind) for x in self.targets)
+
+    def send(self, payload: dict, attempts: int = 3) -> bool:
+        # Each on its own: a slow mail server never holds up the webhook.
+        res = [False] * len(self.targets)
+
+        def one(i, target):
+            res[i] = target.send(payload, attempts=attempts)
+        ts = [threading.Thread(target=one, args=(i, x), daemon=True)
+              for i, x in enumerate(self.targets)]
+        for th in ts:
+            th.start()
+        for th in ts:
+            th.join(90)
+        return bool(res) and all(res)
+
+    @classmethod
+    def from_env(cls, say=print) -> "Fanout | None":
+        out = []
+        for kind, what in ((Webhook, "webhook"), (Email, "email")):
+            try:
+                x = kind.from_env()
+            except ValueError as exc:
+                say(f"ha-control: alert {what} disabled: {exc}")
+                continue
+            if x is not None:
+                out.append(x)
+        return cls(out) if out else None
+
+
 # ---------------------------------------------------------------------------
 # The monitor
 # ---------------------------------------------------------------------------
@@ -452,7 +653,10 @@ class Monitor:
                  sampler: Callable = sample,
                  activity: Callable[[str, str, str], None] | None = None,
                  guard: Callable | None = None,
-                 on_sample: Callable | None = None) -> None:
+                 on_sample: Callable | None = None,
+                 enrich: Callable | None = None) -> None:
+        # enrich(cluster, sample): adds what the backups know.
+        self.enrich = enrich
         # on_sample(cluster, sample): automatic failover watches here.
         self.on_sample = on_sample
         # guard(cluster, writers): fences an old primary that came back.
@@ -502,6 +706,11 @@ class Monitor:
                 self.on_sample(cluster, s)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"automatic failover check failed: {exc}"
+        if self.enrich is not None:
+            try:
+                self.enrich(cluster, s)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"the backup check failed: {exc}"
         if with_disk:
             self._last_disk = dict(s.disk)
         else:
@@ -600,7 +809,9 @@ class Monitor:
             "events": list(reversed(events)),
             "lag_series": series,
             "thresholds": self.thresholds.view(),
-            "webhook": self.notifier is not None,
+            "webhook": bool(self.notifier is not None
+                            and self.notifier.has(Webhook)),
+            "email": bool(self.notifier is not None and self.notifier.has(Email)),
             "error": self.last_error,
         }
 

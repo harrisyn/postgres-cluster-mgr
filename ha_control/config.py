@@ -277,6 +277,13 @@ class Cluster:
     # Automatic failover, off unless turned on:
     # {"enabled": bool, "grace": seconds, "unfenced_ok": bool}
     auto_failover: dict = field(default_factory=dict)
+    # Backups with pgBackRest: where to and how often (see backup.py).
+    # {"enabled": bool, "type": "s3" | "folder", "path": ..., ...}
+    # The keys are in the vault, never here.
+    backup: dict = field(default_factory=dict)
+    # Zero-loss replication (see syncrep.py): {"enabled": bool}. Empty
+    # until it is first turned on; then the monitor keeps it in line.
+    sync: dict = field(default_factory=dict)
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -648,6 +655,14 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     if not isinstance(af, dict):
         raise ConfigError(f"{p}: 'auto_failover' has to be a mapping")
     cluster.auto_failover = dict(af)
+    bk = raw.get("backup") or {}
+    if not isinstance(bk, dict):
+        raise ConfigError(f"{p}: 'backup' has to be a mapping")
+    cluster.backup = dict(bk)
+    sy = raw.get("sync") or {}
+    if not isinstance(sy, dict):
+        raise ConfigError(f"{p}: 'sync' has to be a mapping")
+    cluster.sync = dict(sy)
     return _apply_env(cluster)
 
 
@@ -730,6 +745,10 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["fenced"] = list(cluster.fenced)
     if cluster.auto_failover:
         doc["auto_failover"] = dict(cluster.auto_failover)
+    if cluster.backup:
+        doc["backup"] = dict(cluster.backup)
+    if cluster.sync:
+        doc["sync"] = dict(cluster.sync)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

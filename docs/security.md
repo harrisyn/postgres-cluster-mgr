@@ -344,9 +344,33 @@ app still verifies the pooler afterwards and reports it.
 ### 5. Every mutation is visible in the console's activity log
 
 The console records every operation it runs: who asked, what was
-attempted, and how it ended. The log lives in the app process, so it
-covers the lifetime of the container rather than being a durable audit
-trail. A durable audit log is on the [roadmap](ROADMAP.md).
+attempted, and how it ended. The last 10,000 entries are kept in
+`audit.db.enc` next to the store, under the same encryption, so the
+trail survives a restart and a redeploy. Without a store it covers the
+lifetime of the process, and the page says so.
+
+### 6. The Performance page shows queries, never the values in them
+
+`pg_stat_statements` replaces most values itself, but not all of them,
+and `pg_stat_activity` replaces none. Every literal and comment is
+removed on the server side before the text is sent to the browser or
+written to the query history. Where a quote is ambiguous, the rest of
+the statement is hidden. The browser names a recommendation by id and
+never sends SQL: the server works the recommendation out again from the
+catalog before it applies it. An application's own query text is never
+run or planned with our rights. Statements that can hold a password are
+kept out of the tracking.
+
+### 7. Backups are encrypted before they leave the server
+
+pgBackRest encrypts with AES-256 on the database server, so the storage never
+sees patient or customer data in the clear, and storage must be reached over
+https. The passphrase and the storage keys live in the vault; on the servers
+they are in one file that only root and `postgres` can read. They travel
+over SSH on standard input, never on a command line, and no page or API
+answer returns them. Backup settings are checked against an allow-list,
+because they end up in that file and in shell commands. The restore test runs
+with no network listener and no archiving, and deletes its copy afterwards.
 
 ## Safety rails
 
