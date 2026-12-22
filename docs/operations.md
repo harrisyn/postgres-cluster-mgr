@@ -9,6 +9,7 @@ and this guide explains what each step does and why.
 - [Adopting and upgrading](#adopting-and-upgrading)
 - [Replication: adding, switching, rejoining, in sync](#replication-adding-switching-rejoining-in-sync)
 - [Emergency and automatic failover](#emergency-and-automatic-failover)
+- [Cloud servers](#cloud-servers)
 - [Read copies](#read-copies)
 - [Tailscale network](#tailscale-network)
 - [Credentials](#credentials)
@@ -29,6 +30,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Overview | headline numbers, Attention (ranked problems and security findings), a compact architecture tree |
 | Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with traffic animated. Click any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
 | Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
+| Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
 | Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |
 | Read copies | copies of chosen databases: state, lag, row counts, resync, remove |
 | Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
@@ -410,6 +412,51 @@ votes. On a real test (PostgreSQL 16, primary killed with
 `stop -m immediate`, grace 15s) the replica was primary 27 seconds after
 the crash, the promotion itself took 0.45s, and the old primary was left
 stopped and set to manual start.
+
+## Cloud servers
+
+**Cloud servers** launches a database server at DigitalOcean or Hetzner. The
+provider bills you directly, from the launch until the server is deleted.
+
+**1. Connect the account.** Create a key at the provider and paste it once.
+
+| Provider | How to make the key |
+| --- | --- |
+| DigitalOcean | API → Generate New Token → Custom Scopes, with the rights the page lists: create, read and delete droplets; create, read and update firewalls; create and read VPCs, SSH keys and tags; and read regions, sizes, images, snapshots and actions. |
+| Hetzner | Make a project only for this cluster, because a key can reach everything in its project. In it: Security → API tokens → Generate, with *Read & Write*. |
+
+**2. Choose.** The page lists what the provider offers now and its price a
+month. It recommends the cheapest size with room for your data: a disk of 2.5
+times its size plus 15 GB (at least 40), and memory of a quarter of it (at
+least 4 GB). Prices are before tax; Hetzner's include the public address.
+
+**3. Launch.** After the plan and the typed name, the console makes a private
+network and a firewall, creates an Ubuntu 24.04 server inside them, checks
+that it is really that server, and adds its own account. Then:
+
+- **You have a cluster:** PostgreSQL is installed in the same version, the
+  data is copied and the server follows the primary. Servers on the same
+  private network use it. Otherwise it is your Tailscale network, or the
+  public address with `verify-full` TLS.
+- **You have none:** the server is added as the first one. Go on in **Setup**.
+
+A primary with only a private address, such as `10.1.0.3` at the office,
+can't be reached from a cloud. Set up **Network** (Tailscale) first and save
+an auth key there; new servers then join it by themselves.
+
+The firewall follows the cluster: when you add a server, an application
+network or a pooler, the monitor updates it within a minute. If the console
+itself gets another address, press **The console has moved**. The firewall
+lets any address try our key for a moment, sees where the console comes from,
+and closes again.
+
+**If a launch stops half way**, the server is listed as *not in the cluster*,
+because you pay for it. Delete it there and launch again.
+
+**Delete** first removes the server from the cluster as described in
+[Removing a server](#removing-a-server), then deletes it and its disk. The
+primary can't be deleted; switch first. The empty private network and the
+firewall stay at the provider; they are free, and the next launch uses them.
 
 ## Read copies
 

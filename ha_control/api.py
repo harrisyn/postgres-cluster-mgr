@@ -57,8 +57,11 @@ from . import serverstatus
 from . import serveraccess as serveraccess_mod
 from .api_access import AccessRoutes
 from .api_backup import BackupRoutes
+from .api_cloud import CloudRoutes
 from .api_perf import PerfRoutes
 from . import backup as backup_mod
+from . import cloud as cloud_mod
+from . import cloudapi as cloudapi_mod
 from . import removal as removal_mod
 from . import syncrep
 from . import vault as vault_mod
@@ -149,7 +152,7 @@ def node_view(node) -> dict:
         "host": node.host,
         "port": node.port,
         "public_host": node.public_host,
-        "mesh_ip": node.mesh_ip,
+        "mesh_ip": node.mesh_ip, "private_ip": node.private_ip,
         "ssh_user": node.ssh_user,
         "ssh_key": node.ssh_key,
         "superuser": node.superuser,
@@ -297,7 +300,7 @@ def snapshot() -> dict:
             "host": node.host,
             "port": node.port,
             "public_host": node.public_host,
-            "mesh_ip": node.mesh_ip,
+            "mesh_ip": node.mesh_ip, "private_ip": node.private_ip,
             "reachable": ns.reachable,
             "in_recovery": ns.in_recovery,
             "role": "primary" if ns.writable else (
@@ -810,7 +813,8 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
+class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
+              BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
 
@@ -1109,6 +1113,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
         if path == "/api/perf":
             self._api_perf(query)
             return
+        if path == "/api/cloud":
+            self._api_cloud()
+            return
         if path == "/api/backup":
             self._api_backup()
             return
@@ -1279,6 +1286,20 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
             if path == "/api/perf/apply":
                 self._api_perf_apply()
                 return
+            if path.startswith("/api/cloud/"):
+                route = {
+                    "catalog": self._api_cloud_catalog,
+                    "account": self._api_cloud_account,
+                    "launch/plan": self._api_cloud_launch_plan,
+                    "launch": self._api_cloud_launch,
+                    "access/plan": self._api_cloud_access_plan,
+                    "access": self._api_cloud_access,
+                    "delete/plan": self._api_cloud_delete_plan,
+                    "delete": self._api_cloud_delete,
+                }.get(path[len("/api/cloud/"):])
+                if route is not None:
+                    route()
+                    return
             if path == "/api/backup/plan":
                 self._api_backup_plan()
                 return
@@ -1340,6 +1361,7 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
                 discover_mod.DiscoverError, pgdog_mod.PgDogError,
                 perf_mod.PerfError, transport_mod.SQLError,
                 backup_mod.BackupError, removal_mod.RemovalError,
+                cloudapi_mod.CloudError,
                 serveraccess_mod.AccessError, sshkeys.CredentialError) as exc:
             self._error(409, str(exc), code="blocked")
             return
@@ -2524,7 +2546,7 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, BaseHTTPRequestHandler):
             "name": node.name, "host": node.host, "port": node.port,
             "pg_cluster": node.pg_cluster, "version": trial.pg_version,
             "allowed_roles": node.allowed_roles,
-            "public_host": node.public_host, "mesh_ip": node.mesh_ip,
+            "public_host": node.public_host, "mesh_ip": node.mesh_ip, "private_ip": node.private_ip,
             "network": node.network or "auto",
             "same_server": any(n.host == node.host for n in cluster.nodes),
             "steps": [st.view() for st in plan.steps],
@@ -3364,9 +3386,18 @@ def serve() -> None:
         srv.autofail = autofail_mod.AutoFailover(af_save, activity=srv.activity.add,
                                                  notify=af_notify)
 
+        def cloud_save(fn):
+            store = store_mod.get_store()
+            if store is None:
+                raise RuntimeError("the topology is read-only (no node store)")
+            store.mutate(fn)
+            return cfg.load()
+        firewalls = cloud_mod.Follower(cloud_save, srv.activity.add)
+
         def on_sample(cluster, sample):
             if srv.read_only:
                 return
+            firewalls.observe(cluster)
             srv.autofail.observe(cluster, sample)
             syncrep.apply(cluster, sample, log=lambda name, value: srv.activity.add(
                 "monitor", f"zero-loss replication -> {name}", "ok",

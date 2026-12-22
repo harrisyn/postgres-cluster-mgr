@@ -158,6 +158,7 @@ const PAGES = {
   overview: ['Cluster', 'Overview'],
   architecture: ['Cluster', 'Architecture'],
   servers: ['Cluster', 'Servers'],
+  cloud: ['Cluster', 'Cloud servers'],
   replication: ['Cluster', 'Replication'],
   copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
@@ -2188,6 +2189,7 @@ function serversBody(info, scan) {
     </div>`}
     ${state.readOnly ? '' : `<div class="actions actions--start">
       <button class="btn ${n ? 'btn--secondary' : 'btn--primary'} btn--sm" type="button" id="btn-setup-add">${n ? 'Add another server' : 'Add your first server'}</button>
+      <a class="btn btn--ghost btn--sm" href="#/cloud">Launch one in the cloud</a>
       ${n === 1 ? '<span class="hint">One server works. A second one gives you a standby copy that can take over.</span>' : ''}
     </div>`}`;
 }

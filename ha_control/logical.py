@@ -85,7 +85,7 @@ def logical_conninfo(source: Node, db: str, client=None) -> str:
 def _passfile_body(cluster: Cluster, password: str) -> str:
     return "".join(f"{pgpass._escape(h)}:{n.port}:*:{LOGICAL_ROLE}:"
                    f"{pgpass._escape(password)}\n" for n in cluster.nodes
-                   for h in dict.fromkeys((n.peer, n.host)))
+                   for h in dict.fromkeys((n.peer, n.host, n.private_ip)) if h)
 
 
 # ---------------------------------------------------------------------------

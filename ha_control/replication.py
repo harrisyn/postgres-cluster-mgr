@@ -595,6 +595,8 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
         mesh_ip = (v.mesh_ip(str(data["mesh_ip"]).strip())
                    if str(data.get("mesh_ip") or "").strip() else None)
         network = v.network(data.get("network"))
+        private_ip = str(data.get("private_ip") or "") or None
+        private_net = str(data.get("private_net") or "") or None
     except v.ValidationError as exc:
         raise ReplicationError(str(exc)) from None
     if network == "public" and not public_host:
@@ -612,7 +614,8 @@ def new_replica_node(cluster: Cluster, data: dict) -> Node:
                 databases=list(primary.databases), allowed_roles=roles,
                 pg_cluster=pg_cluster, sslmode=cluster.sslmode,
                 sslrootcert=cluster.ssl_root_cert, public_host=public_host,
-                mesh_ip=mesh_ip, network=network)
+                mesh_ip=mesh_ip, network=network, private_ip=private_ip,
+                private_net=private_net)
 
 
 def plan_add(cluster: Cluster, data: dict) -> tuple[Cluster, Node, pv.Plan]:

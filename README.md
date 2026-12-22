@@ -453,6 +453,11 @@ For a copy of **only some databases** (for reporting, for example), use
 **Read copies** instead. It uses logical replication, can be read, and is
 never promoted. See [docs/operations.md](docs/operations.md#read-copies).
 
+**No server yet?** **Cloud servers** launches one for you at DigitalOcean or
+Hetzner. You see the price first; it gets its own private network and a closed
+firewall, and becomes a standby (or the first server of a new cluster). See
+[docs/operations.md](docs/operations.md#cloud-servers).
+
 Removing a node takes it out of the topology. PostgreSQL on that server keeps
 running. The primary can't be removed: switch first.
 

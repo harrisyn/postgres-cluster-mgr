@@ -489,6 +489,13 @@ class CredentialStore:
                 json.dump(data, fh, indent=1, sort_keys=True)
             os.replace(tmp, self.accounts_path)
 
+    def forget_host(self, host: str) -> None:
+        """An address that now is, or may become, somebody else's."""
+        for key in self.accounts():
+            user, _, h = key.partition("@")
+            if h == host:
+                self.forget_account(host, user)
+
     def account(self, user: str, host: str) -> dict | None:
         return self.accounts().get(f"{user}@{host}")
 
