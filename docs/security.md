@@ -361,6 +361,17 @@ catalog before it applies it. An application's own query text is never
 run or planned with our rights. Statements that can hold a password are
 kept out of the tracking.
 
+### 7. Backups are encrypted before they leave the server
+
+pgBackRest encrypts with AES-256 on the database server, so the storage never
+sees patient or customer data in the clear, and storage must be reached over
+https. The passphrase and the storage keys live in the vault; on the servers
+they are in one file that only root and `postgres` can read. They travel
+over SSH on standard input, never on a command line, and no page or API
+answer returns them. Backup settings are checked against an allow-list,
+because they end up in that file and in shell commands. The restore test runs
+with no network listener and no archiving, and deletes its copy afterwards.
+
 ## Safety rails
 
 - **Validated input.** A node name, host, port, SSH user, role,

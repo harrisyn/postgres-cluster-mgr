@@ -374,6 +374,8 @@ class Store:
             mesh=json.loads(meta.get("mesh") or "{}"),
             fenced=json.loads(meta.get("fenced") or "[]"),
             auto_failover=json.loads(meta.get("auto_failover") or "{}"),
+            backup=json.loads(meta.get("backup") or "{}"),
+            sync=json.loads(meta.get("sync") or "{}"),
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -397,6 +399,8 @@ class Store:
                 ("mesh", json.dumps(cluster.mesh or {})),
                 ("fenced", json.dumps(list(cluster.fenced or []))),
                 ("auto_failover", json.dumps(cluster.auto_failover or {})),
+                ("backup", json.dumps(cluster.backup or {})),
+                ("sync", json.dumps(cluster.sync or {})),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],

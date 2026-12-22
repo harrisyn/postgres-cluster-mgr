@@ -1,8 +1,8 @@
-"""Removing replicas, and checking a new database reached them.
+"""Checking that a new database reached every replica.
 
 Adding a replica lives in `replication.plan_add`: it installs
 PostgreSQL in the Debian layout and clones over verify-full TLS as the
-replicator (see `provision`).
+replicator (see `provision`). Removing one is `removal.plan`.
 """
 from __future__ import annotations
 
@@ -14,63 +14,6 @@ from .config import Cluster, Node
 
 class ReplicaError(RuntimeError):
     """The replica operation failed."""
-
-
-def _drop_slot(primary: Node, slot: str, check: bool = False) -> None:
-    """Drop a physical slot if it exists. `slot` comes from slot_name()."""
-    try:
-        t.execute(
-            primary.admin_dsn(),
-            f"SELECT pg_drop_replication_slot('{slot}') "
-            f"WHERE EXISTS (SELECT 1 FROM pg_replication_slots "
-            f"WHERE slot_name = '{slot}')",
-        )
-    except t.SQLError:
-        if check:
-            raise
-
-
-def remove_replica(cluster: Cluster, name: str, dry_run: bool = True) -> dict:
-    """Remove a replica from the cluster.
-
-    The node's data is left alone - this only stops managing it and
-    drops its replication slot, so it can be re-added later.
-    """
-    try:
-        name = v.node_name(name)
-    except v.ValidationError as exc:
-        raise ReplicaError(str(exc)) from None
-    if not cluster.has_node(name):
-        raise ReplicaError(f"no node named {name!r} in the configuration")
-    if name == cluster.primary:
-        raise ReplicaError(
-            f"{name!r} is the primary - switch away from it before removing it"
-        )
-
-    primary = cluster.primary_node
-    steps = [
-        f"stop PostgreSQL on {name}",
-        f"drop the replication slot for {name} on {primary.name}",
-        f"remove {name!r} from cluster.yaml",
-    ]
-    if dry_run:
-        return {"status": "dry-run", "plan": "\n".join(f"  {s}" for s in steps)}
-
-    # Drop the slot if it exists.
-    try:
-        _drop_slot(primary, v.slot_name(name), check=True)
-    except t.SQLError as exc:
-        return {
-            "status": "partial",
-            "steps": ["could not drop the replication slot: " + str(exc)],
-            "note": f"remove {name!r} from cluster.yaml by hand",
-        }
-    return {
-        "status": "ok",
-        "steps": steps,
-        "note": f"remove {name!r} from cluster.yaml (the data on the node is "
-                f"left intact)",
-    }
 
 
 def add_database(cluster: Cluster, database: str, dry_run: bool = True) -> dict:

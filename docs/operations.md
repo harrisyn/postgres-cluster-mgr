@@ -580,6 +580,112 @@ servers, the control plane reaches it as root with `HA_CONTROL_SSH_KEY`.
 | Passwords | generated, never on a command line, kept in the credential store (`pgdog/`, 0600); `--show-password` prints one only to a terminal |
 | Admin database | password generated and written to the pgpass file, so the console can read PgDog's view |
 
+## Backups
+
+The **Backups** page, or `ha-control backup list|run|test`. It uses
+[pgBackRest](https://pgbackrest.org) and works for servers whose PostgreSQL
+runs on the host. PostgreSQL in a container is not supported yet, and the
+page says so.
+
+**Turning it on** installs pgBackRest where it is missing, writes its
+configuration on every server (readable by root and `postgres` only), and
+turns on `archive_mode`, which needs one restart of each server, standbys
+first. If another tool already ships the changes (`archive_command` is set),
+it stops and leaves that alone.
+
+- **Where:** S3-compatible storage, or a folder all the servers share. A
+  folder on the database server's own disk is not a backup, and you are warned.
+- **When:** a full backup every 7 days and the changes on the days between,
+  at 02:00 UTC, kept for 14 days. All of it can be changed. A failed backup is
+  tried again after an hour.
+- **In between:** every change is sent as it happens, so you can go back to
+  any second since the oldest full backup. If the storage is unreachable for
+  long enough to fill 20 GiB, PostgreSQL gives up those changes to keep
+  the disk from filling, and only a new backup closes the gap.
+- **The restore test:** once a week the newest backup is restored into a
+  scratch directory on a standby, started without network access, and every
+  table of every database is read. The scratch copy is then deleted. It
+  needs free disk space for one more copy of the data.
+
+**The passphrase** encrypts everything before it leaves the server. It is
+made in your browser and shown once. Keep it somewhere other than this app
+and these servers. It can't be changed while backups made with it exist.
+
+### Restoring for real
+
+There is no button for this on purpose: it replaces a server's data. These
+steps bring a server back to a moment you choose. Do them on a **spare
+server or a standby**, look at the result, and only then decide.
+
+1. The server needs the same PostgreSQL major version, pgBackRest and
+   `/etc/pgbackrest/ha-control-<port>.conf`. Any server that had backups on
+   has that file already; for a new one, copy it from another server and set
+   `pg1-path` and `pg1-port`. If every server is gone, write it by hand:
+
+   ```ini
+   [global]
+   repo1-type=s3
+   repo1-path=/the-path-on-the-backups-page
+   repo1-s3-bucket=...
+   repo1-s3-region=...
+   repo1-s3-endpoint=...
+   repo1-s3-key=...
+   repo1-s3-key-secret=...
+   repo1-cipher-type=aes-256-cbc
+   repo1-cipher-pass=YOUR PASSPHRASE
+
+   [ha-control]
+   pg1-path=/var/lib/postgresql/17/main
+   pg1-port=5432
+   ```
+
+   Storage other than AWS also needs `repo1-s3-uri-style=path`. Give the file
+   to `root:postgres` with mode `0640`.
+
+2. Stop PostgreSQL, move the old data aside (do not delete it), and restore.
+   Leave out `--type` and `--target` to get everything up to the last change:
+
+   ```bash
+   pg_ctlcluster 17 main stop
+   mv /var/lib/postgresql/17/main /var/lib/postgresql/17/main.before
+   install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/17/main
+   runuser -u postgres -- pgbackrest \
+     --config=/etc/pgbackrest/ha-control-5432.conf --stanza=ha-control \
+     --type=time --target="2026-12-22 11:16:43+00" --target-action=promote \
+     --archive-mode=off restore
+   pg_ctlcluster 17 main start
+   ```
+
+3. Look at the data. To get back one table, copy it out with `pg_dump -t`
+   and load it into the live primary. To make this server the new primary,
+   point the console at it, turn backups on again (`--archive-mode=off`
+   above kept this copy from writing into the backups), and add new standbys.
+
+## Zero-loss replication
+
+Normally a write is confirmed as soon as the primary has it, so a primary
+that dies can take the last moments with it. **Replication → Zero-loss**
+makes every write wait until one standby has it too
+(`synchronous_standby_names = 'ANY 1 (…)'`). Each write then takes one
+network round trip longer.
+
+The monitor keeps the list right: when no standby is streaming, writes stop
+waiting, `sync-off` fires, and they wait again once a standby is back. Until
+the monitor notices (one `HA_CONTROL_MONITOR_INTERVAL`, 30 seconds unless
+you changed it), writes do wait, so expect a pause of up to that long if the
+only standby dies. With two standbys, losing one causes no pause. It needs
+the monitor: keep `HA_CONTROL_MONITOR_INTERVAL` above 0.
+
+## Removing a server
+
+**Servers → Remove**, or `ha-control remove-replica --name <server>`. It shows
+the steps first, then: takes the server out of the cluster and out of PgDog,
+stops PostgreSQL on it and sets it to manual start, and drops its
+replication slot on the primary, which would otherwise hold back disk
+space for ever. The data stays on the server. The primary can't be removed;
+switch first. A PgDog that the console only connects to is not changed, and
+the plan reminds you to take the server out of its configuration.
+
 ## Performance
 
 `ha-control perf report --db app`, or the Performance page.
@@ -646,6 +752,11 @@ changes.
 | `disk:<n>` | over `HA_CONTROL_ALERT_DISK_WARN` (85%) / `_CRIT` (95%) | warning / critical |
 | `connections:<n>` | over 90% of `max_connections` | warning |
 | `cert:<n>` | a node certificate or the CA expires within 21 / 7 days | warning / critical |
+| `copy:<c>` | a read copy stopped, or is over the lag limit | warning |
+| `sync-off` | zero-loss replication is on, but no standby can confirm | critical |
+| `backup-old` | no backup for 36 / 72 hours | warning / critical |
+| `backup-archive` | the changes between backups are not reaching the storage | critical |
+| `backup-test` | the last restore test failed | critical |
 | `eol` | the major version is within 180 days of, or past, end of life | warning / critical |
 
 An alert fires only after its condition holds for `HA_CONTROL_ALERT_FOR`
@@ -666,6 +777,12 @@ The receiver should recompute the signature with
 `HA_CONTROL_ALERT_WEBHOOK_SECRET` (or `..._SECRET_FILE`) and reject old
 timestamps. Delivery is retried three times. The panel's **Send a test
 notification** button checks the wiring.
+
+**Email** needs `HA_CONTROL_ALERT_EMAIL` (up to several addresses, with
+commas) and a mail server, all on the Settings page. Port 465 is encrypted
+from the start; on any other port the server has to offer STARTTLS. The
+certificate is checked either way, and nothing is sent without it. Email and
+the webhook can be used together, and the test button tries both.
 
 **Prometheus**: `GET /metrics` serves the latest sample:
 `ha_control_node_up`, `_node_writable`, `_replication_streaming`,

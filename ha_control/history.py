@@ -105,9 +105,18 @@ CREATE TABLE IF NOT EXISTS db_point (
 """
 
 
+BACKUP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS note (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
 def audit_db() -> SealedDB:
     return SealedDB("audit.db.enc", AUDIT_SCHEMA)
 
 
 def perf_db() -> SealedDB:
     return SealedDB("history.db.enc", PERF_SCHEMA)
+
+
+def backup_db() -> SealedDB:
+    return SealedDB("backups.db.enc", BACKUP_SCHEMA)

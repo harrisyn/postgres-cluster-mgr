@@ -10,10 +10,11 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import config as cfg
-from . import advisor, logical, onboarding, ops, perf, pgdog, pki, provision, replicas, replication, security, upgrade
+from . import advisor, backup, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replicas, replication, security, upgrade
 from . import transport as t
 from . import validate as v
 from .config import ConfigError
@@ -486,21 +487,12 @@ def cmd_sync_check(args) -> int:
 
 def cmd_remove_replica(args) -> int:
     cluster = cfg.load(args.config)
-    try:
-        result = replicas.remove_replica(cluster, args.name, dry_run=not args.yes)
-    except replicas.ReplicaError as exc:
-        print(RED(f"\n  {exc}\n"))
-        return 2
-    if result["status"] == "dry-run":
-        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
-        print(result["plan"])
-        return 0
-    for s in result["steps"]:
-        print(GREEN(f"    ok  {s}"))
-    if result.get("note"):
-        print(DIM(f"  {result['note']}"))
-    print()
-    return 0
+
+    def save(fn):
+        _store_or_fail().mutate(fn)
+        return cfg.load(args.config)
+    return _perf_plan(cluster, removal.plan(cluster, args.name, save), args.name,
+                      args.yes)
 
 
 def cmd_add_database(args) -> int:
@@ -724,6 +716,31 @@ def cmd_perf(args) -> int:
                   f"{x['calls']:<8,} {x['query'][:90]}")
     print()
     return 0
+
+
+def cmd_backup(args) -> int:
+    cluster = cfg.load(args.config)
+    if not (cluster.backup or {}).get("enabled"):
+        print(YELLOW("\n  Backups are off. Turn them on in the console, Backups page.\n"))
+        return 1
+    node = cluster.primary_node
+    if args.backup_command == "run":
+        kind = "full" if args.full else "diff"
+        backup.run_backup(node, kind)
+        print(GREEN(f"\n  {kind} backup finished.\n"))
+        return 0
+    got = backup.info(node)["backups"]
+    if args.backup_command == "test":
+        r = backup.run_test(cluster, got)
+        print(GREEN(f"\n  Restored {r['backup']} on {r['node']} and read every table of "
+                    f"{', '.join(r['databases'])}.\n"))
+        return 0
+    print()
+    for b in got:
+        print(f"  {time.strftime('%Y-%m-%d %H:%M', time.gmtime(b['at']))} UTC  "
+              f"{b['type']:<5} {human_bytes(b['bytes']):>10}  {b['label']}")
+    print("" if got else YELLOW("  No backup yet.\n"))
+    return 0 if got else 1
 
 
 def _run_pooler_plan(cluster, p, yes: bool) -> int:
@@ -1096,7 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_sync_check)
 
-    s = sub.add_parser("remove-replica", help="stop managing a replica")
+    s = sub.add_parser("remove-replica", help="take a replica out: stop it, free its slot")
     s.add_argument("--name", required=True)
     s.add_argument("--yes", action="store_true", help="actually do it")
     s.set_defaults(func=cmd_remove_replica)
@@ -1168,6 +1185,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--from", dest="old", required=True, type=int)
     s.add_argument("--confirm", help="the node name, typed out")
     s.set_defaults(func=cmd_upgrade_finalize)
+
+    s = sub.add_parser("backup", help="the backups, and proof that they restore")
+    s.set_defaults(func=cmd_backup)
+    fsub = s.add_subparsers(dest="backup_command", required=True)
+    fsub.add_parser("list", help="the backups there are")
+    c = fsub.add_parser("run", help="make one now")
+    c.add_argument("--full", action="store_true", help="everything, not only what changed")
+    fsub.add_parser("test", help="restore the newest one into a scratch copy and read it")
 
     s = sub.add_parser("perf", help="slow queries and what to do about them")
     s.set_defaults(func=cmd_perf)
@@ -1252,7 +1277,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (replicas.ReplicaError, pki.PKIError, v.ValidationError,
             provision.ProvisionError, pgdog.PgDogError,
-            upgrade.UpgradeError, perf.PerfError, t.SQLError) as exc:
+            upgrade.UpgradeError, perf.PerfError, t.SQLError, t.SSHError,
+            backup.BackupError, removal.RemovalError) as exc:
         print(RED(f"\n  {exc}\n"))
         return 2
     except KeyboardInterrupt:

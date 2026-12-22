@@ -264,8 +264,8 @@ the old cluster, stopped, until you finalize it.
 
 Monitoring history (24 hours), alert state and console sessions live
 **in memory**, so a restart clears them. The Activity log and the query
-history are kept, encrypted, next to the store (`audit.db.enc` and
-`history.db.enc`). Commands run
+history are kept, encrypted, next to the store (`audit.db.enc`,
+`history.db.enc`; `backups.db.enc` remembers the restore tests). Commands run
 from the console are also written to the container log.
 
 A simple backup, run on the control-plane host:
@@ -525,19 +525,33 @@ and the last lines of each server's log, with credentials redacted.
 Built-in alerts: `primary-down`, `split-brain`, `node-down`,
 `not-streaming`, `lag`, `slot-wal`, `slot-lost`, `disk`, `connections`,
 `cert` (expiry) and `eol` (end of life). An alert fires after two bad samples
-in a row and resolves on the first good one.
+in a row and resolves on the first good one. Read copies (`copy`), zero-loss
+replication (`sync-off`) and backups (`backup-old`, `backup-archive`,
+`backup-test`) have theirs too.
 
 - **Webhook:** set the alert webhook (https) and its signing secret on
   **Settings → Monitoring** (or `HA_CONTROL_ALERT_WEBHOOK` and
   `_SECRET`). Each POST is signed with
   `X-HA-Control-Signature: sha256=HMAC(secret, "<timestamp>.<body>")`.
   **Send a test notification** checks the wiring.
+- **Email:** set the recipients and your mail server on **Settings →
+  Monitoring**. It is only sent over TLS.
 - **Prometheus:** set a metrics token in Settings (or
   `HA_CONTROL_METRICS_TOKEN`) and scrape `/metrics` with
   `Authorization: Bearer <token>`.
 
 Thresholds are on the Settings page. The payload format and the metric names are in
 [docs/operations.md](docs/operations.md#monitoring-and-alerts).
+
+### Backups that are proven to restore
+
+**Backups** sets up pgBackRest: pick S3-compatible storage or a shared
+folder, save the passphrase it makes somewhere safe, and press one button.
+Backups then run every night, every change in between is kept, and once a week
+the newest backup is restored on a standby and read from end to end. You are
+told when any of that stops working. **Keep the passphrase outside this app:**
+without it, nobody can open the backups. See
+[docs/operations.md](docs/operations.md#backups).
 
 ### Slow queries and what to do about them
 
@@ -665,6 +679,8 @@ docker exec -it ha-control ha-control switch --to db-2
 | `init` | guided setup (`--answers file.json` for scripted runs) |
 | `provision`, `adopt`, `upgrade`, `upgrade-rollback`, `upgrade-finalize` | install, adopt and upgrade PostgreSQL |
 | `add-replica`, `remove-replica`, `rejoin`, `add-database` | replicas |
+| `backup list\|run\|test` | the backups, and proof that they restore |
+| `perf report\|enable\|apply` | slow queries and recommendations |
 | `switch`, `failover` | change the primary |
 | `copy list\|add\|counts\|resync\|remove` | read copies (logical) |
 | `pgdog deploy\|apply\|user …` | the pooler |

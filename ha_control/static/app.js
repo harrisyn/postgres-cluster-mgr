@@ -162,6 +162,7 @@ const PAGES = {
   copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
   performance: ['Cluster', 'Performance'],
+  backups: ['Cluster', 'Backups'],
   setup: ['Manage', 'Setup'],
   network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
@@ -1043,42 +1044,16 @@ function renderNodeRemove(name) {
   box.innerHTML = `
     <div class="subpanel subpanel--danger">
       <p class="micro">Remove ${esc(name)}</p>
-      <p class="hint">
-        The node is taken out of the topology. It is not touched on the
-        server: PostgreSQL keeps running, and the app stops managing it.
-      </p>
-      <div class="formgrid">
-        <label class="field">
-          <span class="field__label">Type <b>${esc(name)}</b> to confirm</span>
-          <input class="field__input" type="text" id="node-remove-confirm" placeholder="${esc(name)}">
-        </label>
-        <div class="actions">
-          <button class="btn btn--danger btn--sm" id="btn-node-remove-go" disabled>Remove the node</button>
-          <button class="btn btn--ghost btn--sm" id="btn-node-remove-cancel">Cancel</button>
-        </div>
-      </div>
+      <p class="hint">It leaves the cluster and PgDog, and PostgreSQL on it is stopped. Its data stays on the server.</p>
+      <div id="node-remove-flow"></div>
     </div>`;
-
-  const confirm = $('#node-remove-confirm');
-  const go = $('#btn-node-remove-go');
-  confirm.addEventListener('input', () => {
-    go.disabled = confirm.value.trim() !== name;
+  planFlow($('#node-remove-flow'), {
+    plan: '/api/removal/plan', run: '/api/removal', body: () => ({ name }),
+    label: `Remove ${name}`, danger: true,
+    onCancel: () => { box.innerHTML = ''; },
+    onDone: () => { loadNodes(); loadStatus(true); loadServers(true); },
   });
-  $('#btn-node-remove-cancel').addEventListener('click', () => { box.innerHTML = ''; });
-  go.addEventListener('click', async () => {
-    try {
-      await api(`/api/nodes/${encodeURIComponent(name)}`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: confirm.value.trim() }),
-      });
-      box.innerHTML = '';
-      toast(`${name} was removed from the topology`, 'ok');
-      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
-    } catch (err) {
-      toast(err.message, 'bad');
-    }
-  });
+  box.scrollIntoView({ block: 'nearest' });
 }
 
 async function loadNodes() {
@@ -2857,7 +2832,7 @@ function renderMonitor() {
   }
   const last = d.last_sample;
   $('#monitor-note').textContent = last
-    ? `Sampled every ${d.interval}s, last ${ago(last.at)}${d.webhook ? ' · alerts go to the webhook' : ' · no webhook configured'}`
+    ? `Sampled every ${d.interval}s, last ${ago(last.at)}${d.webhook || d.email ? ` · alerts go to ${[d.email && 'email', d.webhook && 'the webhook'].filter(Boolean).join(' and ')}` : ' · alerts are not sent anywhere yet; add an email server in Settings'}`
     : 'Waiting for the first sample';
 
   const firing = (d.firing || []).map((e) => `
@@ -2896,7 +2871,7 @@ function renderMonitor() {
     <p class="micro" style="margin-top:16px">Replication lag (line: the ${esc(bytes(th.lag_bytes))} limit)</p>
     <div class="lagrows">${lag}</div>
     ${events ? `<p class="micro" style="margin-top:16px">Recent alert changes</p><div class="log">${events}</div>` : ''}
-    ${d.webhook && !state.readOnly ? '<div class="actions"><button class="btn btn--ghost btn--sm" id="btn-monitor-test" type="button">Send a test notification</button></div>' : ''}`;
+    ${(d.webhook || d.email) && !state.readOnly ? '<div class="actions"><button class="btn btn--ghost btn--sm" id="btn-monitor-test" type="button">Send a test notification</button></div>' : ''}`;
 }
 
 async function loadMonitor() {
