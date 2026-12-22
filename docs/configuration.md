@@ -217,7 +217,7 @@ pooler:                          # an existing PgDog, if you have one
 | `pooler.admin_db` / `admin_user` | `pgdog_admin` | PgDog's admin database and user. |
 | `pooler.enabled` | `true` | Whether the app manages and checks it. |
 
-`logical`, `mesh`, `fenced`, `auto_failover`, `backup` and `sync` are written by the console.
+`logical`, `mesh`, `fenced`, `auto_failover`, `backup`, `sync` and `cloud`, and a node's `private_ip` and `private_net`, are written by the console.
 Don't set them by hand.
 
 ## How the pieces fit

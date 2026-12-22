@@ -166,16 +166,14 @@ single cluster does today.
 
 ## Later: cloud providers
 
-Today the tool sets up servers you already have (any Linux host it
-can reach over SSH). A later phase adds integrations with the
-well-known platforms (AWS, DigitalOcean, Azure first; others after
-research): given credentials with the right, narrow permissions, it
-launches right-sized instances, puts them on a private network
-together (VPC / VNet, security groups or firewalls limited to the
-cluster), attaches storage, and then runs the same guided setup on
-them. Credentials stay in the encrypted store, scoped to the least
-the provider allows, and every resource it creates is listed so it can
-be removed again.
+✅ **DigitalOcean and Hetzner.** With a key of yours the console shows
+sizes and prices, launches a server behind a closed firewall on a
+private network of the cluster, and turns it into a standby or the start
+of a new cluster. Everything it makes is tagged, listed and can be
+removed again (`cloudapi.py`, `cloud.py`).
+
+Next: AWS and Azure (credentials with narrow permissions, VPC / VNet and
+security groups), and attached storage that can grow.
 
 ## Security rules that every PR keeps
 

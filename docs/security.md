@@ -221,6 +221,11 @@ The next connection records the new key. If you cannot check the key
 out of band, treat the node as untrusted and do not reconnect to it
 with a password.
 
+A server launched from **Cloud servers** never relies on that first
+connection. The console makes the server's first key itself, accepts only
+that one (its line ends in `ha-control-pinned`), and has the server make a
+new one straight after, because a provider keeps what a server was created
+with.
 
 ## TLS, the cluster CA and the audit
 
@@ -371,6 +376,20 @@ over SSH on standard input, never on a command line, and no page or API
 answer returns them. Backup settings are checked against an allow-list,
 because they end up in that file and in shell commands. The restore test runs
 with no network listener and no archiving, and deletes its copy afterwards.
+
+### 8. A cloud server is closed before it exists
+
+The provider's key is in the vault. It is sent only to that provider's fixed
+address, over checked TLS, never after a redirect, and never to the browser.
+The firewall is made first and the server is created inside it. For the first
+sign-in only, port 22 accepts any address, with our key and no password; it
+is then narrowed to the console's own address. The database port is open to
+the console, the cluster's servers and the application networks you allowed,
+and `pg_hba.conf` and `verify-full` TLS apply on the private network too,
+because providers do not encrypt it. A server is only deleted when it carries
+this cluster's tag, which is checked again at that moment. A request that
+creates something is never repeated, because a lost answer may still have
+cost you money; such a server shows up as "not in the cluster".
 
 ## Safety rails
 

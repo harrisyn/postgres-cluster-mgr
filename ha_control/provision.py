@@ -137,6 +137,8 @@ def render_conf(node: Node, version: int) -> str:
         else f"localhost,{node.host}"
     if node.mesh_ip and node.mesh_ip != node.host:
         listen += f",{node.mesh_ip}"
+    if getattr(node, "private_ip", None) and node.private_ip != node.host:
+        listen += f",{node.private_ip}"
     # Peers come in over the internet: listen on the public address too
     # when it is bound here. PostgreSQL only warns about an address it
     # cannot bind (behind NAT the traffic arrives on `host` anyway).
@@ -516,13 +518,16 @@ def peer_address(target, client) -> str:
 
     The target's chosen network wins: its public address over the
     internet, its own host on the LAN. Otherwise (and for the tailnet)
-    the mesh when both have joined it, else the servers' own addresses.
+    the cloud network both are on, then the mesh when both have joined it, else the servers' own addresses.
     """
     network = getattr(target, "network", None)
     if network == "public" and getattr(target, "public_host", None):
         return target.public_host
     if network == "lan":
         return target.host
+    near = getattr(target, "private_net", None)
+    if near and not network and near == getattr(client, "private_net", None):
+        return target.private_ip
     if getattr(target, "mesh_ip", None) and getattr(client, "mesh_ip", None):
         return target.mesh_ip
     return target.host
@@ -597,7 +602,7 @@ def _repl_passfile(cluster: Cluster) -> str:
             "the primary first (it creates the role and saves the password)")
     # Both addresses: the servers connect by mesh address once there is one.
     hosts = [(h, n.port) for n in cluster.nodes
-             for h in dict.fromkeys((n.peer, n.host))]
+             for h in dict.fromkeys((n.peer, n.host, n.private_ip)) if h]
     lines = [f"{pgpass._escape(h)}:{port}:*:{ROLE_NAMES['replicator']}:"
              f"{pgpass._escape(pw)}" for h, port in hosts]
     return "\n".join(lines) + "\n"

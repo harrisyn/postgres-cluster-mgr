@@ -82,6 +82,10 @@ class Node:
     # "swarm" (a Swarm service named by `service`). None: swarm when a
     # service is set, host otherwise - what older topologies meant.
     runtime: str | None = None
+    # The node's address on a cloud provider's private network, and which
+    # network that is. Two nodes on the same one talk over it.
+    private_ip: str | None = None
+    private_net: str | None = None
     # The cluster's TLS policy, copied onto each node when the cluster
     # is loaded (see `_apply_tls`). Not part of a node's definition.
     sslmode: str = field(default=DEFAULT_SSLMODE, repr=False, compare=False)
@@ -281,6 +285,9 @@ class Cluster:
     # {"enabled": bool, "type": "s3" | "folder", "path": ..., ...}
     # The keys are in the vault, never here.
     backup: dict = field(default_factory=dict)
+    # Servers launched at a cloud provider, and what was made there for
+    # them (see cloud.py). The keys to the accounts are in the vault.
+    cloud: dict = field(default_factory=dict)
     # Zero-loss replication (see syncrep.py): {"enabled": bool}. Empty
     # until it is first turned on; then the monitor keeps it in line.
     sync: dict = field(default_factory=dict)
@@ -475,6 +482,12 @@ def _check_node_fields(n: "Node") -> None:
             v.host(n.public_host)
         if n.mesh_ip:
             v.mesh_ip(n.mesh_ip)
+        if n.private_ip and v.address_kind(n.private_ip) != "lan":
+            raise v.ValidationError(f"{n.private_ip} is not a private address")
+        if bool(n.private_ip) != bool(n.private_net):
+            raise v.ValidationError("a private address needs its network")
+        if n.private_net:
+            v.service(n.private_net.replace(":", "."))
         n.network = v.network(n.network)
         n.runtime = v.runtime(n.runtime)
         if n.runtime in ("container", "swarm") and not n.service:
@@ -548,6 +561,8 @@ def _node_from_dict(d: dict[str, Any]) -> Node:
         mesh_ip=d.get("mesh_ip"),
         network=d.get("network") or None,
         runtime=d.get("runtime") or None,
+        private_ip=d.get("private_ip") or None,
+        private_net=d.get("private_net") or None,
     )
 
 
@@ -659,6 +674,10 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     if not isinstance(bk, dict):
         raise ConfigError(f"{p}: 'backup' has to be a mapping")
     cluster.backup = dict(bk)
+    cl = raw.get("cloud") or {}
+    if not isinstance(cl, dict):
+        raise ConfigError(f"{p}: 'cloud' has to be a mapping")
+    cluster.cloud = dict(cl)
     sy = raw.get("sync") or {}
     if not isinstance(sy, dict):
         raise ConfigError(f"{p}: 'sync' has to be a mapping")
@@ -721,7 +740,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
             "allowed_roles": n.allowed_roles,
         }
         for k in ("ssh_key", "public_host", "service", "process_name",
-                  "admin_user", "mesh_ip", "network", "runtime"):
+                  "admin_user", "mesh_ip", "network", "runtime", "private_ip",
+                  "private_net"):
             v = getattr(n, k)
             if v:
                 entry[k] = v
@@ -747,6 +767,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["auto_failover"] = dict(cluster.auto_failover)
     if cluster.backup:
         doc["backup"] = dict(cluster.backup)
+    if cluster.cloud:
+        doc["cloud"] = dict(cluster.cloud)
     if cluster.sync:
         doc["sync"] = dict(cluster.sync)
     if cluster.pooler:

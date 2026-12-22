@@ -92,6 +92,7 @@
       <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
       <a class="nav__item" href="#/architecture" data-nav="architecture"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="1.5" width="5" height="3.5" rx="1"/><rect x="1.5" y="11" width="4.5" height="3.5" rx="1"/><rect x="10" y="11" width="4.5" height="3.5" rx="1"/><path d="M8 5v3M3.75 11V8h8.5v3"/></svg><span>Architecture</span><span class="nav__badge" id="badge-architecture" hidden></span></a>
       <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
+      <a class="nav__item" href="#/cloud" data-nav="cloud"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5a3 3 0 0 1-.4-5.97 4 4 0 0 1 7.75.72A2.65 2.65 0 0 1 11.5 12.5z"/></svg><span>Cloud servers</span></a>
       <a class="nav__item" href="#/replication" data-nav="replication"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="12" r="2"/><path d="M4 6v2a4 4 0 0 0 4 4h2"/></svg><span>Replication</span><span class="nav__badge" id="badge-replication" hidden></span></a>
       <a class="nav__item" href="#/copies" data-nav="copies"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="6" cy="4" rx="4" ry="1.75"/><path d="M2 4v6c0 1 1.8 1.75 4 1.75"/><path d="M10 7.5 14 7.5M12 5.5l2 2-2 2"/><path d="M10 4v2"/></svg><span>Read copies</span><span class="nav__badge" id="badge-copies" hidden></span></a>
       <a class="nav__item" href="#/monitoring" data-nav="monitoring"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg><span>Monitoring</span><span class="nav__badge" id="badge-monitoring" hidden></span></a>
@@ -170,6 +171,7 @@
         <div class="panel__head">
           <h2 class="panel__title">Nodes</h2>
           <p class="panel__note" id="nodes-note">The topology the app reconciles against</p>
+          <a class="btn btn--ghost btn--sm" href="#/cloud">Launch one in the cloud</a>
           <button class="btn btn--secondary btn--sm" id="btn-node-add" type="button">Add a node</button>
         </div>
         <div class="panel__body" id="nodes-body"></div>
@@ -289,6 +291,30 @@
           <h2 class="panel__title">Largest tables</h2>
         </div>
         <div class="panel__body" id="perf-tables"></div>
+      </section>
+    </div>
+
+    <div class="page" data-page="cloud" hidden>
+      <section class="panel" id="panel-cloud-servers" hidden>
+        <div class="panel__head">
+          <h2 class="panel__title">Your cloud servers</h2>
+          <p class="panel__note">Read from the provider, so nothing you pay for is missing here</p>
+        </div>
+        <div class="panel__body"><div id="cloud-servers"></div><div id="cloud-flow"></div></div>
+      </section>
+      <section class="panel">
+        <div class="panel__head">
+          <h2 class="panel__title">Launch a database server</h2>
+          <p class="panel__note">Its own private network and a closed firewall come with it</p>
+        </div>
+        <div class="panel__body" id="cloud-launch"></div>
+      </section>
+      <section class="panel">
+        <div class="panel__head">
+          <h2 class="panel__title">Accounts</h2>
+          <p class="panel__note">You are billed by the provider, not by us</p>
+        </div>
+        <div class="panel__body"><div class="dl" id="cloud-accounts"></div></div>
       </section>
     </div>
 
@@ -444,6 +470,7 @@
 <script src="/static/flow.js"></script>
 <script src="/static/perf.js"></script>
 <script src="/static/backup.js"></script>
+<script src="/static/cloud.js"></script>
 <script src="/static/vendor/xterm.js"></script>
 <script src="/static/vendor/xterm-addon-fit.js"></script>
 <script src="/static/terminal.js"></script>

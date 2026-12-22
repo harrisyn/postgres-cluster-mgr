@@ -306,6 +306,9 @@ class Store:
             conn.execute("ALTER TABLE nodes ADD COLUMN network TEXT")
         if "runtime" not in cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN runtime TEXT")
+        for col in ("private_ip", "private_net"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE nodes ADD COLUMN {col} TEXT")
         pcols = {r[1] for r in conn.execute("PRAGMA table_info(pooler)")}
         if pcols and "managed" not in pcols:
             # NULL: an older store did not record it (pgdog.is_managed).
@@ -322,12 +325,14 @@ class Store:
         for row in conn.execute(
             "SELECT name, host, port, public_host, ssh_user, ssh_key, "
             "superuser, admin_user, service, process_name, databases, "
-            "allowed_roles, pg_cluster, mesh_ip, network, runtime FROM nodes "
+            "allowed_roles, pg_cluster, mesh_ip, network, runtime, "
+            "private_ip, private_net FROM nodes "
             "ORDER BY position, name"
         ):
             (name, host, port, public_host, ssh_user, ssh_key, superuser,
              admin_user, service, process_name, databases,
-             allowed_roles, pg_cluster, mesh_ip, network, runtime) = row
+             allowed_roles, pg_cluster, mesh_ip, network, runtime,
+             private_ip, private_net) = row
             nodes.append(Node(
                 name=name,
                 host=host,
@@ -345,6 +350,8 @@ class Store:
                 mesh_ip=mesh_ip or None,
                 network=network or None,
                 runtime=runtime or None,
+                private_ip=private_ip or None,
+                private_net=private_net or None,
             ))
         pooler = None
         row = conn.execute(
@@ -376,6 +383,7 @@ class Store:
             auto_failover=json.loads(meta.get("auto_failover") or "{}"),
             backup=json.loads(meta.get("backup") or "{}"),
             sync=json.loads(meta.get("sync") or "{}"),
+            cloud=json.loads(meta.get("cloud") or "{}"),
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -401,6 +409,7 @@ class Store:
                 ("auto_failover", json.dumps(cluster.auto_failover or {})),
                 ("backup", json.dumps(cluster.backup or {})),
                 ("sync", json.dumps(cluster.sync or {})),
+                ("cloud", json.dumps(cluster.cloud or {})),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],
@@ -414,13 +423,14 @@ class Store:
                 position,
                 time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 n.pg_cluster or "main", n.mesh_ip, n.network, n.runtime,
+                n.private_ip, n.private_net,
             ))
         conn.executemany(
             "INSERT INTO nodes (name, host, port, public_host, ssh_user, "
             "ssh_key, superuser, admin_user, service, process_name, "
             "databases, allowed_roles, position, updated_at, pg_cluster, "
-            "mesh_ip, network, runtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?)",
+            "mesh_ip, network, runtime, private_ip, private_net) VALUES ("
+            + ", ".join("?" * 20) + ")",
             rows)
         if cluster.pooler:
             conn.execute(

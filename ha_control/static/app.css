@@ -1257,3 +1257,7 @@ a.btn { text-decoration: none; }
 .stats .stat { align-content: start; }
 .log__time { white-space: nowrap; }
 .pf__gap .field, .formgrid--two .field { align-content: start; }
+
+/* The Cloud servers page */
+.cl__connect { padding: 16px; border-bottom: 1px solid var(--border); }
+.cl__connect:last-child { border-bottom: 0; }

@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import base64
 import csv
+import hmac
 import io
 import os
 import re
 import shlex
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,12 +181,65 @@ def known_hosts_path() -> str | None:
     return None
 
 
-def _host_key_options() -> list[str]:
+PINNED = "ha-control-pinned"
+_hosts_lock = threading.Lock()
+
+
+def _host_key_options(host: str = "") -> list[str]:
     """The options that make the host keys writable and recorded."""
     path = known_hosts_path()
     if not path:
         return []
-    return ["-o", f"UserKnownHostsFile={path}"]
+    out = ["-o", f"UserKnownHostsFile={path}"]
+    if host and _is_pinned(path, host):
+        # We know this server's key from before it existed, so a first
+        # answer with any other key, of any kind, is refused.
+        out = ["-o", "StrictHostKeyChecking=yes",
+               "-o", "HostKeyAlgorithms=ssh-ed25519", *out]
+    return out
+
+
+def _is_pinned(path: str, host: str) -> bool:
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return any(x.split()[:1] == [host] and x.split()[-1] == PINNED for x in lines)
+
+
+def _names(line: str, host: str) -> bool:
+    """Whether a known_hosts line is about this host, hashed or not."""
+    first = (line.split() or [""])[0]
+    if first.startswith("|1|"):
+        try:
+            salt, digest = (base64.b64decode(x) for x in first.split("|")[2:4])
+        except ValueError:
+            return False
+        return hmac.compare_digest(hmac.new(salt, host.encode(), "sha1").digest(), digest)
+    return host in first.split(",")
+
+
+def pin_host(host: str, keys: list[str]) -> None:
+    """Accept only these ed25519 host keys from a server. None forgets it."""
+    from . import validate as v
+    host = v.host(host)
+    path = known_hosts_path()
+    if not path:
+        raise SSHError("there is no writable place to keep server identities")
+    with _hosts_lock:
+        p = Path(path)
+        old = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+        keep = [x for x in old if not _names(x, host)]
+        for key in keys:
+            kind, blob = key.split()[:2]
+            if kind != "ssh-ed25519" or not re.fullmatch(r"[A-Za-z0-9+/=]+", blob):
+                raise SSHError("that is not an ed25519 host key")
+            keep.append(f"{host} {kind} {blob} {PINNED}")
+        tmp = p.with_name(p.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("".join(f"{x}\n" for x in keep))
+        os.replace(tmp, p)
 
 
 def _destination(user: str, host: str) -> str:
@@ -243,7 +298,9 @@ def ssh_argv(host: str, command: str, user: str = "root",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=10",
                 "-o", "LogLevel=ERROR"]
-    cmd += _host_key_options()
+    # ssh keeps the first value it sees for an option.
+    at = cmd.index("ssh") + 1
+    cmd[at:at] = _host_key_options(host)
     if key:
         cmd += ["-i", key]
     # `--` ends ssh's options: whatever the destination holds, it can
@@ -342,7 +399,8 @@ def scp_to(local: str, remote: str, host: str, user: str = "root",
            key: str | None = None, timeout: int = 60) -> None:
     cmd = ["scp", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
            "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
-    cmd += _host_key_options()
+    # scp hands these to ssh, which keeps the first value it sees.
+    cmd[1:1] = _host_key_options(host)
     if key:
         cmd += ["-i", key]
     dest = _destination(user, host)
