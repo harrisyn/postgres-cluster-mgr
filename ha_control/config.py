@@ -291,6 +291,16 @@ class Cluster:
     # Zero-loss replication (see syncrep.py): {"enabled": bool}. Empty
     # until it is first turned on; then the monitor keeps it in line.
     sync: dict = field(default_factory=dict)
+    # What the guided setup was told: {"chosen": {"node", "port", "name"}}
+    # is the main database when it could not be told apart, and
+    # {"adopted": true} a cluster taken on as it is, with nothing changed.
+    setup: dict = field(default_factory=dict)
+
+    @property
+    def is_set_up(self) -> bool:
+        """Built (hardened) by the setup, or adopted as it is."""
+        return bool(self.pg_version and (self.sslmode == "verify-full"
+                                         or self.setup.get("adopted")))
 
     def node(self, name: str) -> Node:
         for n in self.nodes:
@@ -682,6 +692,10 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     if not isinstance(sy, dict):
         raise ConfigError(f"{p}: 'sync' has to be a mapping")
     cluster.sync = dict(sy)
+    su = raw.get("setup") or {}
+    if not isinstance(su, dict):
+        raise ConfigError(f"{p}: 'setup' has to be a mapping")
+    cluster.setup = dict(su)
     return _apply_env(cluster)
 
 
@@ -771,6 +785,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         doc["cloud"] = dict(cluster.cloud)
     if cluster.sync:
         doc["sync"] = dict(cluster.sync)
+    if cluster.setup:
+        doc["setup"] = dict(cluster.setup)
     if cluster.pooler:
         doc["pooler"] = {
             "name": cluster.pooler.name,

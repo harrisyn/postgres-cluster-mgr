@@ -2103,12 +2103,17 @@ function setupProgress(info, st) {
     database: dbOk,
     replicas: dbOk,
     pooler: dbOk,
-    access: info.configured || !!String(f.control_cidrs || '').trim(),
+    access: info.configured || adopting(st) || !!String(f.control_cidrs || '').trim(),
     review: info.configured,
   };
   let current = STEP_TITLES.findIndex(([k]) => !done[k]);
   if (current < 0) current = STEP_TITLES.length - 1;
   return { done, current, scan, basics };
+}
+
+// Keeping an existing cluster exactly as it is: no server is changed.
+function adopting(st) {
+  return st.form.mode === 'existing' && st.form.action === 'adopt';
 }
 
 function sharedKeyOk(info) {
@@ -2122,7 +2127,7 @@ function renderStepper(prog) {
   el.innerHTML = `<ol class="stepper__list">${STEP_TITLES.map(([k, title], i) => {
     const fin = prog.done[k] && i < prog.current;
     const cls = fin ? 'is-done' : (i === prog.current ? 'is-current' : '');
-    return `<li class="stepper__item ${cls}"><a href="#/setup" data-setup-goto="${esc(k)}"><span class="stepper__dot">${fin ? '✓' : i + 1}</span><span class="stepper__label">${esc(title)}</span></a></li>`;
+    return `<li class="stepper__item ${cls}"><a href="#/setup" data-setup-goto="${esc(k)}"${i === prog.current ? ' aria-current="step"' : ''}><span class="stepper__dot">${fin ? '✓' : i + 1}</span><span class="stepper__label">${esc(title)}</span></a></li>`;
   }).join('')}</ol>`;
 }
 
@@ -2238,20 +2243,23 @@ function candidateLabel(c) {
 
 function databaseBody(info, st, scan) {
   const f = st.form;
-  if (info.configured) return `<p>PostgreSQL ${esc(info.pg_version)} runs on <b>${esc(info.primary)}</b>, with verify-full TLS.</p>`;
+  if (info.configured) return `<p>PostgreSQL ${esc(info.pg_version)} runs on <b>${esc(info.primary)}</b>, ${info.adopted ? 'kept as you set it up' : 'with verify-full TLS'}.</p>`;
   if (!scan) return '';
   const primary = (info.nodes || []).find((n) => n.primary) || {};
   let lead = '';
-  if (scan.state === 'found_primary') {
+  const asking = scan.state === 'ask_which' || (st.repick && scan.candidates.length > 1);
+  if (scan.state === 'found_primary' && !asking) {
     const p = scan.primary;
     if (scan.primary_needs_update) {
       return `<p>The database that accepts writes is on <b>${esc(p.node)}</b>${p.port ? ` (port ${esc(p.port)})` : ''}. We will treat that server as the primary.</p>
         <div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" data-setup-primary="${esc(p.node)}" data-port="${esc(p.port || '')}">Use ${esc(p.node)} as the primary</button></div>`;
     }
     lead = `<p>Your database is on <b>${esc(p.node)}</b>. We connect to it to read its version, size and settings, then you choose to keep it as it is or upgrade it.</p>`;
-    return lead + existingBody(st, primary);
+    const other = p.chosen && scan.candidates.length > 1
+      ? '<div class="actions actions--start"><button class="btn btn--ghost btn--sm" type="button" id="btn-setup-repick">Choose a different database</button></div>' : '';
+    return lead + existingBody(st, primary, scan) + other;
   }
-  if (scan.state === 'ask_which' && st.where !== 'install') {
+  if (asking && st.where !== 'install') {
     const opts = scan.candidates.map((c, i) => `
       <label class="choice${String(st.pick) === String(i) ? ' is-on' : ''}"><input type="radio" name="setup-pick" value="${i}" ${String(st.pick) === String(i) ? 'checked' : ''} data-setup-pick="${i}">
         <span class="choice__title">${candidateLabel(c)}</span>
@@ -2299,7 +2307,7 @@ function databaseBody(info, st, scan) {
       <div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-manual">Save and look again</button></div>`;
   }
   return `
-    ${scan.state === 'ask_which' ? '' : '<p>We did not find a running PostgreSQL. Where is your database?</p>'}
+    ${asking ? '' : '<p>We did not find a running PostgreSQL. Where is your database?</p>'}
     <div class="choices choices--one">
       ${card('install', 'There is none yet. Install it for me', 'The usual choice for new servers. You pick the version; the rest is done for you.')}
       ${card('elsewhere', 'It is on a server I have not added', 'Add that server, and we look at it too.')}
@@ -2314,11 +2322,13 @@ function verOptions(info, sel, min) {
     `<option value="${esc(v.major)}" ${String(sel) === String(v.major) ? 'selected' : ''}>PostgreSQL ${esc(v.major)} (latest ${esc(v.latest)}, supported until ${esc(v.eol || '?')})${v.major === info.versions.recommended ? ' — recommended' : ''}</option>`).join('');
 }
 
-function existingBody(st, primary) {
+function existingBody(st, primary, scan) {
   const f = st.form;
   if (f.mode !== 'existing') f.mode = 'existing';
   const d = st.detected;
   const major = d ? d.major : null;
+  // A replica we did not build would be cut off by securing the primary.
+  const standing = (scan && scan.standing) || [];
   const pwError = /password|authentication failed/i.test(st.detectError || '');
   const needPw = !d && primary.login && (primary.password_saved === false || pwError);
   if (needPw) {
@@ -2338,9 +2348,11 @@ function existingBody(st, primary) {
     ${d && d.in_recovery ? '<p class="saybox saybox--bad">This one is a standby copy, not the primary. Pick the server that accepts writes.</p>' : ''}
     ${d && !d.in_recovery ? `
     <div class="choices">
-      ${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major}`, 'Leave the database as it is. New servers get the same version.')}
-      ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back.')}
+      ${choice('action', 'adopt', f.action, 'Keep everything as it is', 'Nothing on your servers changes: no restart, no new logins or access rules. You get monitoring, logs and the terminal.')}
+      ${standing.length ? '' : `${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major} and secure it`, 'Same version. Restarts it once, then only TLS connections from the addresses you name are let in. Needed to add new standby copies.')}
+      ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back.')}`}
     </div>
+    ${standing.length ? `<p class="hint">${esc(standing.join(', '))} already ${standing.length > 1 ? 'copy' : 'copies'} this database. Securing or upgrading it from here would cut that off, so those choices are not offered.</p>` : ''}
     ${f.action === 'upgrade' ? `
     <div class="formrow formrow--2">
       <label class="field">
@@ -2359,8 +2371,13 @@ function existingBody(st, primary) {
 }
 
 /* --- step 5 --- */
-function replicasBody(info, st) {
+function replicasBody(info, st, scan) {
   const f = st.form;
+  if (info.adopted || adopting(st)) {
+    const live = (scan && scan.standing) || [];
+    return `${live.length ? `<ul class="ticks">${live.map((n) => `<li><span><b>${esc(n)}</b> is already a live standby copy. We leave it as it is.</span></li>`).join('')}</ul>` : '<p>No standby copy was found.</p>'}
+      <p class="hint">New copies need the database secured first, so none are made while you keep everything as it is.</p>`;
+  }
   const others = (info.nodes || []).filter((n) => !n.primary);
   const primary = (info.nodes || []).find((n) => n.primary) || {};
   st.replicaSeen = st.replicaSeen || {};
@@ -2394,12 +2411,12 @@ function poolerBody(info, st, scan) {
     <div class="choices">
       ${found.length ? choiceP('connect', 'Use the PgDog we found', 'We connect to its admin console and keep its list of databases up to date.')
         : choiceP('connect', 'Connect the PgDog you already run', 'Next to this control plane in Docker, or on another server. We look for it, then sign in to its admin console.')}
-      ${choiceP('install', 'Install PgDog for me', 'On one of your servers, locked down, with TLS on both sides.')}
+      ${adopting(st) ? '' : choiceP('install', 'Install PgDog for me', 'On one of your servers, locked down, with TLS on both sides.')}
       ${choiceP('skip', 'Not now', 'Applications connect straight to the primary. You can add PgDog later.')}
     </div>
     ${f.pooler_choice === 'connect' ? `<div class="actions actions--start"><button class="btn btn--primary btn--sm" type="button" id="btn-setup-pgdog-connect"${found.length ? ` data-host="${esc(found[0].host)}" data-port="${esc(found[0].port || 6432)}"` : ''}>${found.length ? 'Connect PgDog' : 'Find and connect PgDog'}</button>
       <span class="hint">Your own pgdog.toml is never changed; we only read its pools and send its admin commands.</span></div>` : ''}
-    ${f.pooler_choice === 'install' ? `
+    ${f.pooler_choice === 'install' && !adopting(st) ? `
     <div class="formgrid formgrid--two">
       <label class="field"><span class="field__label">Which server</span>
         <select class="field__input" data-setup-pooler="host"><option value="">Choose…</option>${hosts.map((h) => `<option value="${esc(h)}" ${p.host === h ? 'selected' : ''}>${esc(h)}</option>`).join('')}</select></label>
@@ -2433,6 +2450,12 @@ function accessBody(st, scan) {
 
 /* --- step 8 --- */
 function reviewBody(info, st) {
+  if (info.adopted) {
+    return `<p>Your cluster is set up as it was, and nothing on the servers was changed. You can secure or upgrade it later.</p>
+      <div class="actions actions--start">
+        <a class="btn btn--primary btn--sm" href="#/monitoring">Go to monitoring</a>
+        ${state.readOnly ? '' : '<button class="btn btn--ghost btn--sm" type="button" id="btn-setup-reopen">Open the setup again</button>'}</div>`;
+  }
   if (info.configured) {
     return `<p>Your cluster is built. Run the setup again to add standby copies or the pooler; every step checks before it changes, so it is safe to repeat.</p>
       <div class="actions actions--start">
@@ -2473,7 +2496,7 @@ function drawSetup() {
   PAGES.setup[0] = 'Cluster';
   if (currentPage() === 'setup') showPage('setup');
   $('#setup-note').textContent = info.configured
-    ? `Built: PostgreSQL ${info.pg_version} on ${info.primary}, verify-full TLS. Come back here to grow it.`
+    ? `Built: PostgreSQL ${info.pg_version} on ${info.primary}, ${info.adopted ? 'kept as it was' : 'verify-full TLS'}. Come back here to grow it.`
     : 'Add your servers; we look at what is on them and take it from there';
   const prog = setupProgress(info, st);
   renderStepper(prog);
@@ -2484,16 +2507,17 @@ function drawSetup() {
 
   const scan = prog.scan;
   const f = st.form;
-  if (f.pooler_choice === 'install') f.pooler_on = true; else f.pooler_on = false;
+  if (f.pooler_choice === 'install' && !adopting(st)) f.pooler_on = true; else f.pooler_on = false;
   body.innerHTML = `
     <div class="journey__steps">
       ${jstep(0, 'basics', prog, 'A few things the control plane needs before it can work on your servers.', basicsBody(prog, info))}
       ${jstep(1, 'servers', prog, 'Every server that will be part of your database setup. We connect to each one as you add it.', serversBody(info, scan))}
       ${jstep(2, 'found', prog, 'We check each server for PostgreSQL and PgDog, and which database your applications write to.', foundBody(info, st, scan))}
       ${jstep(3, 'database', prog, 'Keep the database you have, upgrade it, or install a new one.', databaseBody(info, st, scan))}
-      ${jstep(4, 'replicas', prog, 'Copies on your other servers, ready to take over. Optional.', replicasBody(info, st))}
+      ${jstep(4, 'replicas', prog, 'Copies on your other servers, ready to take over. Optional.', replicasBody(info, st, scan))}
       ${jstep(5, 'pooler', prog, 'One address for your applications that always finds the primary. Optional.', poolerBody(info, st, scan))}
-      ${jstep(6, 'access', prog, 'Which machines may connect to the database.', accessBody(st, scan))}
+      ${jstep(6, 'access', prog, 'Which machines may connect to the database.', info.adopted || adopting(st)
+    ? '<p>Your own access rules (<code>pg_hba.conf</code>) stay as they are.</p>' : accessBody(st, scan))}
       ${jstep(7, 'review', prog, 'See exactly what will happen, then confirm.', reviewBody(info, st))}
       ${errBox('Blocked', st.error)}
     </div>`;
@@ -2520,6 +2544,7 @@ async function setupScan(button, quiet) {
     st.scan = await api('/api/setup/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     st.scanKey = nodesKey(st.info);
     st.pick = null;
+    st.repick = false;
     // A fresh look settles the obvious answers; the operator can still change them.
     if (st.scan.state === 'found_primary' && !st.scan.primary_needs_update) { st.form.mode = 'existing'; st.where = null; }
     else if (st.scan.state === 'none') { st.form.mode = 'new'; st.where = st.where || 'install'; }
@@ -2543,10 +2568,10 @@ async function setupReloadAndScan(force) {
   else renderSetup();
 }
 
-async function setupUsePrimary(node, port, extra) {
+async function setupUsePrimary(node, port, extra, name) {
   try {
     if (extra) await jpost(`/api/nodes/${encodeURIComponent(node)}`, extra);
-    await jpost('/api/setup/primary', port ? { node, port: Number(port) } : { node });
+    await jpost('/api/setup/primary', Object.assign({ node, name: name || null }, port ? { port: Number(port) } : {}));
     toast(`${node} holds the primary`, 'ok');
     state.setup.detected = null;
     state.setup.where = null;
@@ -2585,12 +2610,19 @@ function setupClick(ev) {
   if ((b = t('#btn-setup-scan'))) { setupScan(b); return true; }
   if ((b = t('#btn-setup-sharedkey'))) { setupSharedKey(b); return true; }
   if ((b = t('[data-setup-primary]'))) { busy(b, true); setupUsePrimary(b.dataset.setupPrimary, b.dataset.port); return true; }
+  if (t('#btn-setup-repick')) { state.setup.repick = true; state.setup.detected = null; state.setup.form.mode = ''; renderSetup(); return true; }
+  if ((b = t('#btn-setup-reopen'))) {
+    busy(b, true);
+    jpost('/api/setup/reopen', {}).then(() => setupReloadAndScan(true))
+      .catch((err) => { toast(err.message, 'bad'); busy(b, false); });
+    return true;
+  }
   if ((b = t('#btn-setup-usepick'))) {
     const c = state.setup.scan.candidates[Number(state.setup.pick)];
     if (!c) return true;
     busy(b, true);
     const extra = (c.where === 'container' || c.where === 'swarm') ? { runtime: c.where, service: c.name } : null;
-    setupUsePrimary(c.node, c.port, extra);
+    setupUsePrimary(c.node, c.port, extra, c.name);
     return true;
   }
   if ((b = t('#btn-setup-manual'))) {
@@ -2598,7 +2630,7 @@ function setupClick(ev) {
     busy(b, true);
     const extra = { runtime: m.runtime };
     if (m.runtime !== 'host') extra.service = m.service;
-    setupUsePrimary(m.node, m.port || 5432, extra);
+    setupUsePrimary(m.node, m.port || 5432, extra, extra.service);
     return true;
   }
   if ((b = t('#btn-setup-pgdog-connect'))) {
@@ -2642,7 +2674,7 @@ function setupPayload() {
     mode: f.mode,
     control_cidrs: f.control_cidrs,
     app_cidrs: f.app_cidrs,
-    replicas: f.replicas,
+    replicas: adopting(state.setup) ? [] : f.replicas,
   };
   if (f.mode === 'new') out.version = Number(f.version);
   else {
@@ -2710,7 +2742,8 @@ async function setupDetect(button) {
   try {
     state.setup.detected = await api('/api/setup/detect', { method: 'POST' });
     const a = state.setup.detected.assessment || {};
-    state.setup.form.action = a.supported ? 'maintain' : 'upgrade';
+    const standing = (state.setup.scan && state.setup.scan.standing) || [];
+    state.setup.form.action = standing.length ? 'adopt' : (a.supported ? 'maintain' : 'upgrade');
   } catch (err) {
     state.setup.detected = null;
     state.setup.detectError = err.message;

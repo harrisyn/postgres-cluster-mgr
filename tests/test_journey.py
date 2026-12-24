@@ -266,3 +266,62 @@ def test_a_container_on_the_chosen_primary_and_port_is_taken_as_the_primary(env)
     assert s["primary"]["assumed"] is True
     assert s["primary_needs_update"] is False
     assert "we check it" in s["summary"].lower()
+
+
+# ---------------------------------------------------------------------------
+# The answer sticks, and a replica that already runs is recognised
+# ---------------------------------------------------------------------------
+
+BESIDE = ("container=shop-postgres-1|postgres:17||\n"
+          "container=pg-replica|postgres:17|0.0.0.0:5432->5432/tcp|pg-replica\n")
+LIVE = {"primary-1": {"in_recovery": False, "system": "77"},
+        "standby-1": {"in_recovery": True, "system": "77"}}
+
+
+def test_the_chosen_database_is_not_asked_about_again(env):
+    cluster, res = two(PRIMARY, BESIDE)
+    assert journey.survey(cluster, res)["state"] == "ask_which"
+    journey.choose_primary(cluster, "primary-1", 5432)
+    store_mod.save_cluster(cluster)
+    s = journey.survey(cfg.load(), res)
+    assert s["state"] == "found_primary"
+    assert s["primary"]["node"] == "primary-1" and s["primary"]["chosen"]
+    assert s["primary_needs_update"] is False
+    assert len(s["candidates"]) == 3        # still there to choose differently
+
+
+def test_one_of_two_containers_can_be_chosen(env):
+    cluster, res = two("", BESIDE)
+    journey.choose_primary(cluster, "standby-1", None,
+                           {"node": "standby-1", "port": None, "name": "shop-postgres-1"})
+    s = journey.survey(cluster, res)
+    assert s["state"] == "found_primary"
+    assert s["primary"]["name"] == "shop-postgres-1"
+
+
+def test_a_live_replica_in_a_container_is_recognised(env):
+    cluster, res = two(PRIMARY, BESIDE)
+    s = journey.survey(cluster, res, LIVE)
+    assert s["state"] == "found_primary"
+    assert s["standing"] == ["standby-1"]
+    assert [x["name"] for x in s["standbys"]] == ["pg-replica"]
+
+
+def test_a_standby_of_another_database_is_not_our_copy(env):
+    cluster, res = two(PRIMARY, BESIDE)
+    other = LIVE | {"standby-1": {"in_recovery": True, "system": "99"}}
+    s = journey.survey(cluster, res, other)
+    assert s["standing"] == []
+    assert s["state"] == "ask_which"
+
+
+def test_an_adopted_cluster_is_set_up_and_can_be_reopened(client, env):
+    c = cfg.load()
+    c.pg_version, c.setup = 17, {"adopted": True}
+    store_mod.save_cluster(c)
+    client.login()
+    _, info = client.get("/api/setup")
+    assert info["configured"] and info["adopted"]
+    assert client.post("/api/setup/primary", {"node": "standby-1"})[0] == 400
+    assert client.post("/api/setup/reopen", {})[0] == 200
+    assert client.get("/api/setup")[1]["configured"] is False

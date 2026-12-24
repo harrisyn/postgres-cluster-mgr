@@ -740,21 +740,31 @@ select.field__input { appearance: auto; }
 /* ---------------------------------------------------- guided journey -- */
 
 .journey { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); align-items: start; }
-@media (min-width: 1180px) { .journey { grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); } .journey__side { position: sticky; top: 20px; } }
+/* Narrow: the steps come first, then the work, then the picture. */
+.journey__side { display: contents; }
+.journey__nav { order: -1; }
+.journey__side .panel { margin: 0; }
 .journey__side .arch { min-height: 0; }
+@media (min-width: 1180px) {
+  .journey { grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); }
+  .journey__side { display: grid; gap: 0; align-self: stretch; align-content: start; }
+  /* The steps stay in view under the page header; the picture scrolls. */
+  .journey__nav { order: 0; position: sticky; top: 73px; z-index: 2; margin-top: -20px; padding: 20px 0; background: var(--page); }
+}
 
-.stepper { border-bottom: 1px solid var(--border); padding: 12px 20px; overflow-x: auto; }
-.stepper__list { list-style: none; margin: 0; padding: 0; display: flex; gap: 6px; }
-.stepper__item a { display: flex; align-items: center; gap: 7px; padding: 5px 10px 5px 5px; border-radius: 999px; color: var(--text-3); text-decoration: none; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.stepper { padding: 10px; }
+.stepper__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+@media (min-width: 1180px) { .stepper__list { grid-template-columns: minmax(0, 1fr); } }
+.stepper__item a { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: var(--r-lg); color: var(--text-2); text-decoration: none; font-size: 13px; font-weight: 500; }
 .stepper__item a:hover { background: var(--grey-50); color: var(--text-2); }
 .stepper__dot { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--grey-100); color: var(--text-2); font-size: 11px; font-weight: 600; }
-.stepper__item.is-done a { color: var(--text-2); }
+.stepper__item.is-done a { color: var(--text); }
 .stepper__item.is-done .stepper__dot { background: var(--green-50); color: var(--green-800); }
 .stepper__item.is-current a { color: var(--primary); background: var(--blue-50); }
 .stepper__item.is-current .stepper__dot { background: var(--primary); color: #fff; }
 
 .journey__steps { display: grid; gap: 0; }
-.jstep { display: grid; gap: 12px; padding: 18px 0; border-top: 1px solid var(--border); scroll-margin-top: 20px; }
+.jstep { display: grid; gap: 12px; padding: 18px 0; border-top: 1px solid var(--border); scroll-margin-top: 80px; }
 .jstep:first-child { border-top: 0; padding-top: 0; }
 .jstep__head { display: grid; grid-template-columns: 28px 1fr; gap: 12px; align-items: start; }
 .jstep__num { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--grey-100); color: var(--text-2); font-size: 13px; font-weight: 700; }

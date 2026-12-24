@@ -146,6 +146,25 @@ console (`mode`, `version`, `action`, `upgrade_to`, `upgrade_method`,
 `replicas`, `control_cidrs`, `app_cidrs`, `pooler`) for scripted
 setups; without `--yes` it prints the plan and stops.
 
+### Keeping an existing cluster as it is
+
+When a primary already runs, setup offers **Keep everything as it is**. It
+records the PostgreSQL version in the control plane and changes nothing on
+any server: no restart, no new logins, no edit to `pg_hba.conf`,
+replication or PgDog. Monitoring, logs and the terminal work from there.
+
+- A replica that already streams from the primary (also one in a container
+  or Swarm service) is recognised by asking its database, and shown as a
+  live standby copy. It is never offered for cloning.
+- **Keep PostgreSQL N and secure it** and **Upgrade** restart the primary
+  and replace its access rules and replication login. They are refused
+  while the primary feeds a replica this tool did not build, because that
+  replica would be cut off.
+- When several databases are found, the one you pick is remembered (looking
+  again does not ask again); **Choose a different database** changes it.
+- **Open the setup again** on the last step lets you secure or upgrade
+  later. Operations that rewrite `pg_hba.conf` refuse until then.
+
 ## Installing PostgreSQL on a node
 
 ```bash

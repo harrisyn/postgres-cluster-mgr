@@ -346,3 +346,38 @@ def test_readiness_says_whether_the_shared_key_exists(env):
     checks = {c.key: c for c in ob.readiness(_cluster(), editable=True)}
     assert not checks["shared_key"].ok and not checks["shared_key"].blocking
     assert "create it" in checks["shared_key"].detail
+
+
+# ---------------------------------------------------------------------------
+# Keeping everything as it is
+# ---------------------------------------------------------------------------
+
+def test_adopting_changes_only_what_is_recorded_here(env, monkeypatch):
+    def no_server(*a, **k):
+        raise AssertionError("adopting must not touch a server")
+    monkeypatch.setattr(t, "ssh_exec", no_server)
+    c, saved = _cluster(), []
+    s = ob.build(c, _existing(action="adopt", control_cidrs=[]),
+                 persist=saved.append, detected=_detected(170007),
+                 fed=lambda c: ["pg-replica (10.0.0.2, login repl)"])
+    assert [o.key for o in s.ops] == ["adopt"]
+    ob.run(s, log=lambda m: None)
+    assert saved and c.is_set_up and c.pg_version == 17
+    assert c.sslmode != "verify-full"
+    # Nothing can rewrite pg_hba.conf until the networks are named.
+    with pytest.raises(pv.ProvisionError, match="network is not known"):
+        pv.plan(c, "db-2", 17, role="replica")
+
+
+def test_adopting_makes_no_replicas(env):
+    with pytest.raises(ob.SetupError, match="cannot make new standby"):
+        ob.build(_cluster(), _existing(action="adopt", replicas=["db-2"]),
+                 persist=lambda c: None, detected=_detected())
+
+
+@pytest.mark.parametrize("action", ["maintain", "upgrade"])
+def test_a_replica_we_did_not_build_is_never_cut_off(env, action):
+    with pytest.raises(ob.SetupError, match="would cut that off"):
+        ob.build(_cluster(), _existing(action=action, replicas=[]),
+                 persist=lambda c: None, detected=_detected(),
+                 fed=lambda c: ["pg-replica (10.0.0.2, login repl)"])
