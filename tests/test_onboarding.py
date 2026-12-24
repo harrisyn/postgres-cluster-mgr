@@ -352,6 +352,14 @@ def test_readiness_says_whether_the_shared_key_exists(env):
 # Keeping everything as it is
 # ---------------------------------------------------------------------------
 
+COPY = {"node": "db-2", "app": "walreceiver", "state": "streaming"}
+
+
+def _found(state="found", **kw):
+    return {"state": state, "copies": [], "readers": [], "idle_slots": [],
+            "subscriptions": [], "error": None} | kw
+
+
 def test_adopting_changes_only_what_is_recorded_here(env, monkeypatch):
     def no_server(*a, **k):
         raise AssertionError("adopting must not touch a server")
@@ -359,7 +367,7 @@ def test_adopting_changes_only_what_is_recorded_here(env, monkeypatch):
     c, saved = _cluster(), []
     s = ob.build(c, _existing(action="adopt", control_cidrs=[]),
                  persist=saved.append, detected=_detected(170007),
-                 fed=lambda c: ["pg-replica (10.0.0.2, login repl)"])
+                 replication=lambda c: _found(copies=[COPY]))
     assert [o.key for o in s.ops] == ["adopt"]
     ob.run(s, log=lambda m: None)
     assert saved and c.is_set_up and c.pg_version == 17
@@ -380,4 +388,31 @@ def test_a_replica_we_did_not_build_is_never_cut_off(env, action):
     with pytest.raises(ob.SetupError, match="would cut that off"):
         ob.build(_cluster(), _existing(action=action, replicas=[]),
                  persist=lambda c: None, detected=_detected(),
-                 fed=lambda c: ["pg-replica (10.0.0.2, login repl)"])
+                 replication=lambda c: _found(copies=[COPY]))
+
+
+def test_a_logical_reader_or_an_idle_slot_counts_as_replication(env):
+    for found in (_found(readers=[{"app": "cdc", "slot": "cdc", "db": "app"}]),
+                  _found(idle_slots=[{"slot": "old", "type": "physical"}])):
+        with pytest.raises(ob.SetupError, match="already has replication"):
+            ob.build(_cluster(), _existing(action="maintain"),
+                     persist=lambda c: None, detected=_detected(),
+                     replication=lambda c, f=found: f)
+
+
+def test_not_knowing_is_not_taken_as_none(env):
+    with pytest.raises(ob.SetupError, match="could not tell"):
+        ob.build(_cluster(), _existing(action="maintain"),
+                 persist=lambda c: None, detected=_detected(),
+                 replication=lambda c: _found("unknown", error="no access"))
+
+
+def test_a_copy_is_set_up_only_where_there_is_none(env):
+    s = ob.build(_cluster(), _existing(action="maintain"), persist=lambda c: None,
+                 detected=_detected(), replication=lambda c: _found("none"))
+    assert "replica:db-2" in [o.key for o in s.ops]
+    c = _cluster(replicas=("db-2", "db-3"))
+    c.sslmode = "verify-full"
+    s = ob.build(c, _existing(action="maintain"), persist=lambda c: None,
+                 detected=_detected(), replication=lambda c: _found(copies=[COPY]))
+    assert [o.key for o in s.ops if o.key.startswith("replica")] == ["replica:db-3"]

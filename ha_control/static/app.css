@@ -747,9 +747,13 @@ select.field__input { appearance: auto; }
 .journey__side .arch { min-height: 0; }
 @media (min-width: 1180px) {
   .journey { grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); }
-  .journey__side { display: grid; gap: 0; align-self: stretch; align-content: start; }
-  /* The steps stay in view under the page header; the picture scrolls. */
-  .journey__nav { order: 0; position: sticky; top: 73px; z-index: 2; margin-top: -20px; padding: 20px 0; background: var(--page); }
+  /* The column stays in view under the page header and is as tall as the
+     window: the steps on top, the picture scrolling in what is left, so
+     neither ever covers the other. */
+  .journey__side { display: flex; flex-direction: column; gap: 20px; position: sticky; top: 93px; max-height: calc(100vh - 113px); overflow-y: auto; }
+  .journey__nav { order: 0; flex: none; }
+  #panel-setup-arch { flex: 0 1 auto; min-height: 260px; display: flex; flex-direction: column; isolation: isolate; overflow: hidden; }
+  #panel-setup-arch .panel__body { min-height: 0; overflow-y: auto; }
 }
 
 .stepper { padding: 10px; }

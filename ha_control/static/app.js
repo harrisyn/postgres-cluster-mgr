@@ -2328,7 +2328,8 @@ function existingBody(st, primary, scan) {
   const d = st.detected;
   const major = d ? d.major : null;
   // A replica we did not build would be cut off by securing the primary.
-  const standing = (scan && scan.standing) || [];
+  const rep = (d && d.replication) || null;
+  const keepOnly = !!rep && rep.state !== 'none';
   const pwError = /password|authentication failed/i.test(st.detectError || '');
   const needPw = !d && primary.login && (primary.password_saved === false || pwError);
   if (needPw) {
@@ -2349,10 +2350,10 @@ function existingBody(st, primary, scan) {
     ${d && !d.in_recovery ? `
     <div class="choices">
       ${choice('action', 'adopt', f.action, 'Keep everything as it is', 'Nothing on your servers changes: no restart, no new logins or access rules. You get monitoring, logs and the terminal.')}
-      ${standing.length ? '' : `${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major} and secure it`, 'Same version. Restarts it once, then only TLS connections from the addresses you name are let in. Needed to add new standby copies.')}
+      ${keepOnly ? '' : `${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major} and secure it`, 'Same version. Restarts it once, then only TLS connections from the addresses you name are let in. Needed to add new standby copies.')}
       ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back.')}`}
     </div>
-    ${standing.length ? `<p class="hint">${esc(standing.join(', '))} already ${standing.length > 1 ? 'copy' : 'copies'} this database. Securing or upgrading it from here would cut that off, so those choices are not offered.</p>` : ''}
+    ${keepOnly ? `<p class="hint">${rep.state === 'found' ? 'Replication is already set up on this database (see the next step). Securing or upgrading it from here would cut that off, so those choices are not offered.' : 'We could not tell whether replication is already set up, so choices that would change it are not offered.'}</p>` : ''}
     ${f.action === 'upgrade' ? `
     <div class="formrow formrow--2">
       <label class="field">
@@ -2371,25 +2372,71 @@ function existingBody(st, primary, scan) {
 }
 
 /* --- step 5 --- */
+function sizeText(bytes) {
+  if (bytes < 1024) return 'under 1 kB';
+  if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} kB`;
+  return bytes < 1024 ** 3 ? `${Math.round(bytes / 1024 ** 2)} MB` : `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
+function lagText(bytes) {
+  if (bytes === null || bytes === undefined) return '';
+  return bytes < 1024 ? 'up to date' : `${sizeText(bytes)} behind`;
+}
+
+// The replication the primary says it already has, in plain words.
+function replicationFound(rep) {
+  if (!rep || rep.state !== 'found') return '';
+  const row = (name, what, chip, tone) => `
+    <div class="srv"><div class="srv__id"><b>${esc(name)}</b></div>
+      <div class="srv__what">${esc(what)}</div><span class="chip chip--sm chip--${tone}">${esc(chip)}</span></div>`;
+  const list = (x) => x.filter(Boolean).join(' · ');
+  const copies = rep.copies.map((c) => {
+    const off = c.state === 'disconnected';
+    const sync = { sync: 'synchronous', quorum: 'synchronous', async: 'asynchronous', potential: 'standby for synchronous' }[c.sync];
+    return row(c.node || c.app || 'A standby', list([
+      'Copy of the whole server (streaming)', off ? 'not connected to the primary now' : sync,
+      lagText(c.lag_bytes), c.slot && `slot ${c.slot}`,
+      !c.node && `from ${c.addr || 'this server'}, not one of the servers you added`]),
+    off ? 'not connected' : (c.state || 'connected'), !off && c.state === 'streaming' ? 'ok' : 'warn');
+  });
+  const readers = rep.readers.map((r) => row(r.app || r.slot, list([
+    `Reads changes from the database ${r.db || '?'} (logical)`, lagText(r.lag_bytes),
+    r.slot && `slot ${r.slot}`, `from ${r.addr || 'this server'}`]), r.state || 'connected', r.state === 'streaming' ? 'ok' : 'warn'));
+  const idle = rep.idle_slots.map((s) => row(s.slot, list([
+    `A ${s.type} replication slot nobody is connected to`, s.db && `database ${s.db}`,
+    s.kept_bytes > 0 && `the primary keeps ${sizeText(s.kept_bytes)} of changes for it`]),
+  'not connected', 'warn'));
+  return `<p>Replication is already set up:</p><div class="srvlist">${copies.concat(readers, idle).join('')}</div>`;
+}
+
 function replicasBody(info, st, scan) {
   const f = st.form;
+  const rep = st.detected && st.detected.replication;
+  if (rep && rep.state === 'unknown') {
+    return `<p class="saybox saybox--bad">We could not read whether replication is already set up: ${esc(rep.error || 'no answer')}</p>
+      <p class="hint">Nothing is set up until we know. Sign in with a superuser, then read the database again.</p>`;
+  }
+  const found = replicationFound(rep);
   if (info.adopted || adopting(st)) {
     const live = (scan && scan.standing) || [];
-    return `${live.length ? `<ul class="ticks">${live.map((n) => `<li><span><b>${esc(n)}</b> is already a live standby copy. We leave it as it is.</span></li>`).join('')}</ul>` : '<p>No standby copy was found.</p>'}
-      <p class="hint">New copies need the database secured first, so none are made while you keep everything as it is.</p>`;
+    if (found) return `${found}<p class="hint">It is already in place, so nothing is set up here. We leave it as it is and watch it.</p>`;
+    return `${!rep && live.length ? `<p>${esc(live.join(', '))} already ${live.length > 1 ? 'copy' : 'copies'} this database.</p>` : `<p>${rep ? 'We asked the database: no replication is set up.' : 'No standby copy was found.'}</p>`}
+      ${info.adopted ? '' : '<p class="hint">To set up a standby copy, choose <b>Keep PostgreSQL and secure it</b> in the step above. A copy needs the encrypted connection that sets up.</p>'}`;
   }
-  const others = (info.nodes || []).filter((n) => !n.primary);
+  const has = new Set(((rep && rep.copies) || []).filter((c) => c.node && c.state !== 'disconnected').map((c) => c.node));
+  const others = (info.nodes || []).filter((n) => !n.primary && !has.has(n.name));
   const primary = (info.nodes || []).find((n) => n.primary) || {};
   st.replicaSeen = st.replicaSeen || {};
   others.forEach((n) => {
     if (!st.replicaSeen[n.name]) { st.replicaSeen[n.name] = true; if (!f.replicas.includes(n.name)) f.replicas.push(n.name); }
   });
   f.replicas = f.replicas.filter((r) => others.some((n) => n.name === r));
+  if (!others.length && found) return `${found}<p class="hint">Every server you added already has a copy. Nothing to set up.</p>`;
   if (!others.length) {
     return `<p>With one server there is no standby. If it fails, the database is down until it is back.</p>
       ${state.readOnly ? '' : '<div class="actions actions--start"><button class="btn btn--secondary btn--sm" type="button" id="btn-setup-add">Add a server for a standby copy</button><span class="hint">Or carry on; you can add one later.</span></div>'}`;
   }
-  return `<p>Each server ticked here gets a live copy of ${esc(primary.name)} that can take over if it fails.</p>
+  return `${found || (rep ? '<p>We asked the database: no replication is set up yet.</p>' : '')}<p>Each server ticked here gets a live copy of ${esc(primary.name)} that can take over if it fails.</p>
     <div class="checkrow" style="flex-wrap:wrap">${others.map((n) => `
       <label class="check"><input type="checkbox" data-setup-replica="${esc(n.name)}" ${f.replicas.includes(n.name) ? 'checked' : ''}> ${esc(n.name)} <span class="hint" style="margin:0">${esc(n.host)}</span></label>`).join('')}</div>
     <p class="hint">Same PostgreSQL version, copied over an encrypted (verify-full TLS) connection.</p>`;
@@ -2538,7 +2585,7 @@ async function setupScan(button, quiet) {
   if (st.scanning) return;
   st.scanning = true;
   st.scanError = null;
-  if (button) busy(button, true);
+  if (button) { busy(button, true); st.detected = null; }
   if (!quiet) renderSetup();
   try {
     st.scan = await api('/api/setup/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -2555,6 +2602,10 @@ async function setupScan(button, quiet) {
   }
   st.scanning = false;
   renderSetup();
+  // The primary is known and so is its login: read it without asking.
+  const main = ((st.info && st.info.nodes) || []).find((n) => n.primary);
+  if (st.scan && !st.scanError && st.scan.state === 'found_primary' && !st.scan.primary_needs_update
+      && !st.info.configured && main && main.password_saved && !st.detected) await setupDetect(null);
 }
 
 async function setupReloadAndScan(force) {
@@ -2737,13 +2788,13 @@ function renderSetupJob(job) {
 }
 
 async function setupDetect(button) {
-  busy(button, true);
+  if (button) busy(button, true);
   state.setup.detectError = null;
   try {
     state.setup.detected = await api('/api/setup/detect', { method: 'POST' });
     const a = state.setup.detected.assessment || {};
-    const standing = (state.setup.scan && state.setup.scan.standing) || [];
-    state.setup.form.action = standing.length ? 'adopt' : (a.supported ? 'maintain' : 'upgrade');
+    const rep = state.setup.detected.replication;
+    state.setup.form.action = rep && rep.state !== 'none' ? 'adopt' : (a.supported ? 'maintain' : 'upgrade');
   } catch (err) {
     state.setup.detected = null;
     state.setup.detectError = err.message;
