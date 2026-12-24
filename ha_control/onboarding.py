@@ -36,6 +36,7 @@ from typing import Callable
 from . import pgdog
 from . import pki
 from . import provision as pv
+from . import replfind
 from . import secrets as pgpass
 from . import sshkeys
 from . import transport as t
@@ -404,12 +405,13 @@ def build(cluster: Cluster, choices: Choices,
           persist: Callable[[Cluster], None],
           detected: upgrade.Detected | None = None,
           detect: Callable = upgrade.detect,
-          fed: Callable[[Cluster], list[str]] | None = None) -> Setup:
+          replication: Callable[[Cluster], dict] | None = None) -> Setup:
     """Turn the answers into operations. Plans only; changes nothing.
 
-    `fed` says who replicates from the primary now. Hardening rewrites
-    pg_hba.conf and the replicator's password, which would cut off a
-    replica this tool did not build, so it is refused while there is one.
+    `replication` says what already replicates from the primary
+    (`replfind.find`). Copies are only set up where there is none, and
+    hardening - which replaces pg_hba.conf and the replicator's password
+    - is refused while something this tool did not build depends on them.
     """
     primary = cluster.primary_node
     if choices.action == "adopt":
@@ -417,20 +419,32 @@ def build(cluster: Cluster, choices: Choices,
             return _adopt(cluster, choices, persist, detected or detect(primary))
         except upgrade.UpgradeError as exc:
             raise SetupError(str(exc)) from None
-    if choices.mode == "existing" and fed and cluster.sslmode != "verify-full":
-        feeds = fed(cluster)
-        if feeds:
-            raise SetupError(
-                f"{primary.name} is feeding {', '.join(feeds)}. Securing or "
-                "upgrading it restarts it and replaces its access rules and "
-                "replication login, which would cut that off. Choose 'Keep "
-                "everything as it is'")
+    in_place: set[str] = set()
+    if choices.mode == "existing" and replication:
+        found = replication(cluster)
+        if cluster.sslmode != "verify-full":
+            if found["state"] == "unknown":
+                raise SetupError(
+                    f"could not tell whether {primary.name} already has "
+                    f"replication: {found['error']}. Nothing is changed until "
+                    "that is known")
+            if found["state"] == "found":
+                raise SetupError(
+                    f"{primary.name} already has replication: "
+                    f"{', '.join(replfind.names(found))}. Securing or upgrading "
+                    "it restarts it and replaces its access rules and "
+                    "replication login, which would cut that off. Choose 'Keep "
+                    "everything as it is'")
+        in_place = {c["node"] for c in found["copies"]
+                    if c["node"] and c["state"] != "disconnected"}
     others = [n.name for n in cluster.nodes if n.name != primary.name]
     replicas = others if choices.replicas is None else choices.replicas
     for r in replicas:
         if r not in others:
             raise SetupError(f"{r} is not a non-primary node in the topology; "
                              "add it in the Nodes panel first")
+    # Only where there is none: a working copy is never built again.
+    replicas = [r for r in replicas if r not in in_place]
     ca = pki.CA()
     ca_planned = not ca.exists()
     warnings: list[str] = []

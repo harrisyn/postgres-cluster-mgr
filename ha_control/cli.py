@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from . import advisor, backup, journey, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replicas, replication, security, upgrade
+from . import advisor, backup, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replfind, replicas, replication, security, upgrade
 from . import transport as t
 from . import validate as v
 from .config import ConfigError
@@ -921,8 +921,13 @@ def _interview(cluster) -> dict:
         for n in d.notes:
             print(YELLOW(f"  ! {n}"))
         print()
+        found = replfind.find(cluster)
+        for line in replfind.names(found):
+            print(f"  already in place: {line}")
+        if found["error"]:
+            print(YELLOW(f"  ! could not read replication: {found['error']}"))
         if _yes("Keep everything as it is (nothing on the servers changes; "
-                "monitoring only)?", default=bool(journey.fed_by_primary(cluster))):
+                "monitoring only)?", default=found["state"] != "none"):
             answers["action"] = "adopt"
             return answers
         keep = _yes(f"Keep PostgreSQL {a.major} (new nodes match it)? "
@@ -986,7 +991,7 @@ def cmd_init(args) -> int:
         choices = onboarding.choices_from(answers)
         setup = onboarding.build(cluster, choices,
                                  persist=lambda c: cfg.dump(c, path),
-                                 fed=journey.fed_by_primary)
+                                 replication=replfind.find)
     except onboarding.SetupError as exc:
         print(RED(f"\n  {exc}\n"))
         return 2

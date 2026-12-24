@@ -49,6 +49,7 @@ from . import failover as failover_mod
 from . import autofail as autofail_mod
 from . import discover as discover_mod
 from . import journey as journey_mod
+from . import replfind as replfind_mod
 from . import pgdog as pgdog_mod
 from . import poolerfind
 from . import topology as topology_mod
@@ -2219,7 +2220,8 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         self._require_session_and_csrf()
         cluster = cfg.load()
         d = upgrade_mod.detect(cluster.primary_node)
-        self._json(200, d.view())
+        found = replfind_mod.find(cluster)
+        self._json(200, d.view() | {"replication": found})
 
     def _api_setup_scan(self) -> None:
         """Read every server (read-only) and say what is on them."""
@@ -2290,7 +2292,7 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         cluster = cfg.load()
         return cluster, onboarding.build(cluster, choices,
                                          persist=store_mod.save_cluster,
-                                         fed=journey_mod.fed_by_primary)
+                                         replication=replfind_mod.find)
 
     def _api_setup_plan(self) -> None:
         sess = self._require_session_and_csrf()

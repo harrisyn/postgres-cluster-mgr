@@ -101,9 +101,6 @@ def _cidr(ip: str | None) -> str | None:
 
 LIVE_SQL = ("SELECT pg_is_in_recovery(), "
             "(SELECT system_identifier FROM pg_control_system())")
-FEEDS_SQL = ("SELECT coalesce(client_addr::text, 'local'), usename, "
-             "application_name FROM pg_stat_replication "
-             "WHERE state IN ('streaming', 'catchup')")
 
 
 def ask_databases(cluster: Cluster, timeout: int = 8) -> dict:
@@ -134,13 +131,6 @@ def standing_copies(cluster: Cluster, live: dict) -> list[str]:
             if n.name != cluster.primary and n.name in live
             and live[n.name]["in_recovery"]
             and live[n.name]["system"] == main["system"]]
-
-
-def fed_by_primary(cluster: Cluster, timeout: int = 8) -> list[str]:
-    """Who replicates from the primary now, registered here or not."""
-    r = t.try_query(cluster.primary_node.admin_dsn(), FEEDS_SQL, timeout=timeout)
-    return [f"{row[2] or row[1]} ({row[0]}, login {row[1]})"
-            for row in (r.rows if r else []) if len(row) >= 3]
 
 
 def _is_chosen(chosen: dict, c: dict) -> bool:

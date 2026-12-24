@@ -153,13 +153,17 @@ records the PostgreSQL version in the control plane and changes nothing on
 any server: no restart, no new logins, no edit to `pg_hba.conf`,
 replication or PgDog. Monitoring, logs and the terminal work from there.
 
-- A replica that already streams from the primary (also one in a container
-  or Swarm service) is recognised by asking its database, and shown as a
-  live standby copy. It is never offered for cloning.
+- As soon as the primary is known and its login works, setup asks it what
+  replication already exists: streaming standbys (synchronous or not, and
+  how far behind), logical readers and the database each one reads, and
+  slots nobody is connected to. The standby step lists them.
+- New copies are only offered where there is none. If the login may not see
+  replication (it needs a superuser or `pg_monitor`), setup says so and
+  sets nothing up; not knowing is never taken as "none".
 - **Keep PostgreSQL N and secure it** and **Upgrade** restart the primary
   and replace its access rules and replication login. They are refused
-  while the primary feeds a replica this tool did not build, because that
-  replica would be cut off.
+  while the primary has replication this tool did not build, because it
+  would be cut off.
 - When several databases are found, the one you pick is remembered (looking
   again does not ask again); **Choose a different database** changes it.
 - **Open the setup again** on the last step lets you secure or upgrade
