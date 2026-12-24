@@ -383,6 +383,7 @@ class Store:
             auto_failover=json.loads(meta.get("auto_failover") or "{}"),
             backup=json.loads(meta.get("backup") or "{}"),
             sync=json.loads(meta.get("sync") or "{}"),
+            setup=json.loads(meta.get("setup") or "{}"),
             cloud=json.loads(meta.get("cloud") or "{}"),
         )
 
@@ -409,6 +410,7 @@ class Store:
                 ("auto_failover", json.dumps(cluster.auto_failover or {})),
                 ("backup", json.dumps(cluster.backup or {})),
                 ("sync", json.dumps(cluster.sync or {})),
+                ("setup", json.dumps(cluster.setup or {})),
                 ("cloud", json.dumps(cluster.cloud or {})),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),

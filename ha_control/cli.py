@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from . import advisor, backup, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replicas, replication, security, upgrade
+from . import advisor, backup, journey, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replicas, replication, security, upgrade
 from . import transport as t
 from . import validate as v
 from .config import ConfigError
@@ -921,6 +921,10 @@ def _interview(cluster) -> dict:
         for n in d.notes:
             print(YELLOW(f"  ! {n}"))
         print()
+        if _yes("Keep everything as it is (nothing on the servers changes; "
+                "monitoring only)?", default=bool(journey.fed_by_primary(cluster))):
+            answers["action"] = "adopt"
+            return answers
         keep = _yes(f"Keep PostgreSQL {a.major} (new nodes match it)? "
                     "Answer n to upgrade side by side", default=a.supported)
         answers["action"] = "maintain" if keep else "upgrade"
@@ -981,7 +985,8 @@ def cmd_init(args) -> int:
     try:
         choices = onboarding.choices_from(answers)
         setup = onboarding.build(cluster, choices,
-                                 persist=lambda c: cfg.dump(c, path))
+                                 persist=lambda c: cfg.dump(c, path),
+                                 fed=journey.fed_by_primary)
     except onboarding.SetupError as exc:
         print(RED(f"\n  {exc}\n"))
         return 2

@@ -99,12 +99,64 @@ def _cidr(ip: str | None) -> str | None:
     return f"{a}/{32 if a.version == 4 else 128}"
 
 
-def survey(cluster: Cluster, results: dict) -> dict:
+LIVE_SQL = ("SELECT pg_is_in_recovery(), "
+            "(SELECT system_identifier FROM pg_control_system())")
+FEEDS_SQL = ("SELECT coalesce(client_addr::text, 'local'), usename, "
+             "application_name FROM pg_stat_replication "
+             "WHERE state IN ('streaming', 'catchup')")
+
+
+def ask_databases(cluster: Cluster, timeout: int = 8) -> dict:
+    """Ask each node's PostgreSQL itself whether it is a standby.
+
+    Discovery cannot see inside a container; the database can say.
+    Read-only, and a node that does not answer is simply left out.
+    """
+    def one(node):
+        r = t.try_query(node.dsn(), LIVE_SQL, timeout=timeout)
+        if r is None or not r.rows or len(r.rows[0]) < 2:
+            return node.name, None
+        rec, sysid = r.rows[0][:2]
+        return node.name, {"in_recovery": rec in ("t", "true"), "system": sysid}
+
+    if not cluster.nodes:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(cluster.nodes))) as pool:
+        return {n: r for n, r in pool.map(one, cluster.nodes) if r}
+
+
+def standing_copies(cluster: Cluster, live: dict) -> list[str]:
+    """The nodes that already are standby copies of the primary."""
+    main = live.get(cluster.primary)
+    if not main or main["in_recovery"]:
+        return []
+    return [n.name for n in cluster.nodes
+            if n.name != cluster.primary and n.name in live
+            and live[n.name]["in_recovery"]
+            and live[n.name]["system"] == main["system"]]
+
+
+def fed_by_primary(cluster: Cluster, timeout: int = 8) -> list[str]:
+    """Who replicates from the primary now, registered here or not."""
+    r = t.try_query(cluster.primary_node.admin_dsn(), FEEDS_SQL, timeout=timeout)
+    return [f"{row[2] or row[1]} ({row[0]}, login {row[1]})"
+            for row in (r.rows if r else []) if len(row) >= 3]
+
+
+def _is_chosen(chosen: dict, c: dict) -> bool:
+    return (bool(chosen) and c["node"] == chosen.get("node")
+            and c.get("port") == chosen.get("port")
+            and (c.get("name") or None) == (chosen.get("name") or None))
+
+
+def survey(cluster: Cluster, results: dict, live: dict | None = None) -> dict:
     """Plain answers from what each server reported.
 
     `results` maps a node name to its discovery facts, or to an error
-    string when the server could not be read.
+    string when the server could not be read. `live` is what the
+    databases said themselves (`ask_databases`).
     """
+    live = live or {}
     servers = []
     for n in cluster.nodes:
         r = results.get(n.name)
@@ -112,6 +164,15 @@ def survey(cluster: Cluster, results: dict) -> dict:
             servers.append(_server(n, r, None, cluster.primary))
         else:
             servers.append(_server(n, None, str(r or "not read yet"), cluster.primary))
+
+    # Discovery cannot see inside a container; its database can say.
+    for s in servers:
+        said = live.get(s["name"])
+        if said:
+            for i in s["instances"]:
+                if i["role"] == "unknown" and i.get("port") == s["port"]:
+                    i["role"] = "replica" if said["in_recovery"] else "primary"
+    standing = standing_copies(cluster, live)
 
     writable, unknown, standbys = [], [], []
     for s in servers:
@@ -136,7 +197,20 @@ def survey(cluster: Cluster, results: dict) -> dict:
 
     unreachable = [s["name"] for s in servers if not s["reachable"]]
     primary = None
+    everything = writable + unknown
+    picked = [c for c in everything if _is_chosen(cluster.setup.get("chosen"), c)]
     if len(writable) == 1 and not unknown:
+        state = "found_primary"
+        primary = writable[0]
+    elif len(picked) == 1:
+        # The operator already answered; a fresh look does not ask again.
+        state = "found_primary"
+        primary = picked[0] | {"chosen": True}
+    elif (len(writable) == 1 and standing
+          and writable[0]["node"] == cluster.primary
+          and writable[0].get("port") == _port_of(cluster, cluster.primary)):
+        # It accepts writes and a server here is a standby copy of it.
+        # Whatever else runs nearby is not this cluster's database.
         state = "found_primary"
         primary = writable[0]
     elif writable or unknown:
@@ -162,8 +236,9 @@ def survey(cluster: Cluster, results: dict) -> dict:
         "state": state,
         "primary": primary,
         "primary_needs_update": needs_move,
-        "candidates": writable + unknown,
+        "candidates": everything,
         "standbys": standbys,
+        "standing": standing,
         "unreachable": unreachable,
         "pgdog": pgdogs,
         "blank": [s["name"] for s in servers if s.get("blank")],
@@ -181,6 +256,9 @@ def _summary(state: str, primary: dict | None, servers: list[dict],
              unreachable: list[str]) -> str:
     n = len(servers)
     some = f"{n} server{'s' if n != 1 else ''}"
+    if state == "found_primary" and primary.get("chosen"):
+        return (f"You said your main database is on {primary['node']}. "
+                "We check it is the primary when we connect.")
     if state == "found_primary" and primary.get("assumed"):
         return (f"PostgreSQL is running on {primary['node']}, where you said "
                 "your database is. We check it is the primary when we connect.")
@@ -223,16 +301,17 @@ def scan(cluster: Cluster, timeout: int = 25) -> dict:
         with ThreadPoolExecutor(max_workers=min(8, len(cluster.nodes))) as pool:
             for name, r in pool.map(one, cluster.nodes):
                 results[name] = r
-    return survey(cluster, results)
+    return survey(cluster, results, ask_databases(cluster))
 
 
-def choose_primary(cluster: Cluster, name: str, port: int | None = None) -> None:
+def choose_primary(cluster: Cluster, name: str, port: int | None = None,
+                   chosen: dict | None = None) -> None:
     """Before the cluster is built: mark which server holds the primary.
 
     Refused once the setup has run - after that the primary changes
     only by a switchover or a failover, which fence the old one.
     """
-    if cluster.pg_version and cluster.sslmode == "verify-full":
+    if cluster.is_set_up:
         raise ValueError("the cluster is already set up; change the primary "
                          "with a switchover on the Replication page")
     node = cluster.node(name)          # KeyError -> 404
@@ -247,3 +326,5 @@ def choose_primary(cluster: Cluster, name: str, port: int | None = None) -> None
         node.allowed_roles = [ROLE_PRIMARY] + [r for r in node.allowed_roles
                                                 if r != ROLE_PRIMARY]
     cluster.primary = name
+    # The answer is kept, so looking again does not ask again.
+    cluster.setup["chosen"] = chosen or {"node": name, "port": port, "name": None}

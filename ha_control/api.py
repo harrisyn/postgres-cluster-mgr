@@ -1333,6 +1333,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
             if path == "/api/setup/primary":
                 self._api_setup_primary()
                 return
+            if path == "/api/setup/reopen":
+                self._api_setup_reopen()
+                return
             if path == "/api/setup/plan":
                 self._api_setup_plan()
                 return
@@ -2204,8 +2207,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
             "sslmode": cluster.sslmode if cluster else None,
             "pooler": ({"host": cluster.pooler.host, "port": cluster.pooler.port}
                        if cluster and cluster.pooler else None),
-            "configured": bool(cluster and cluster.pg_version
-                               and cluster.sslmode == "verify-full"),
+            "configured": bool(cluster and cluster.is_set_up),
+            "adopted": bool(cluster and cluster.is_set_up
+                            and cluster.sslmode != "verify-full"),
             "read_only": self.server.read_only,
             "error": load_error,
         })
@@ -2247,8 +2251,12 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
                 port = int(port)
             except (TypeError, ValueError):
                 raise ValueError("the port has to be a number") from None
+        # Which of the databases found there, when a server has several.
+        label = str(data.get("name") or "").strip()[:128] or None
+        chosen = {"node": name, "port": port, "name": label}
         try:
-            cluster = store.mutate(lambda c: journey_mod.choose_primary(c, name, port))
+            cluster = store.mutate(
+                lambda c: journey_mod.choose_primary(c, name, port, chosen))
         except KeyError:
             self._error(404, f"there is no node named {name!r}")
             return
@@ -2261,11 +2269,28 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         self._json(200, {"primary": cluster.primary,
                          "port": cluster.node(name).port})
 
+    def _api_setup_reopen(self) -> None:
+        """Open the setup again for a cluster that was adopted as it is."""
+        sess = self._require_session_and_csrf()
+        if self.server.read_only:
+            self._error(403, "the control plane is in read-only mode",
+                        code="read_only")
+            return
+        store = self._editable_store()
+        if store is None:
+            return
+        store.mutate(lambda c: c.setup.pop("adopted", None))
+        self.server.activity.add(sess.username or "operator",
+                                 "setup reopened", "ok",
+                                 "nothing on the servers changed")
+        self._json(200, {"ok": True})
+
     def _setup_from(self, data: dict):
         choices = onboarding.choices_from(data.get("choices") or data)
         cluster = cfg.load()
         return cluster, onboarding.build(cluster, choices,
-                                         persist=store_mod.save_cluster)
+                                         persist=store_mod.save_cluster,
+                                         fed=journey_mod.fed_by_primary)
 
     def _api_setup_plan(self) -> None:
         sess = self._require_session_and_csrf()

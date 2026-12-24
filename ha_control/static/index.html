@@ -342,15 +342,19 @@
             <h2 class="panel__title" id="setup-title">Build your cluster, one step at a time</h2>
             <p class="panel__note" id="setup-note">Add your servers; we look at what is on them and take it from there</p>
           </div>
-          <div class="stepper" id="setup-stepper" aria-label="Progress"></div>
           <div class="panel__body" id="setup-body"></div>
         </section>
-        <aside class="panel journey__side" id="panel-setup-arch" aria-label="Your architecture so far">
-          <div class="panel__head">
-            <h2 class="panel__title">Your architecture so far</h2>
-            <a class="btn btn--ghost btn--sm" href="#/architecture">Open</a>
-          </div>
-          <div class="panel__body panel__body--flush" data-arch-mount="compact"></div>
+        <aside class="journey__side">
+          <nav class="journey__nav" aria-label="Setup steps">
+            <div class="panel stepper" id="setup-stepper"></div>
+          </nav>
+          <section class="panel" id="panel-setup-arch" aria-label="Your architecture so far">
+            <div class="panel__head">
+              <h2 class="panel__title">Your architecture so far</h2>
+              <a class="btn btn--ghost btn--sm" href="#/architecture">Open</a>
+            </div>
+            <div class="panel__body panel__body--flush" data-arch-mount="compact"></div>
+          </section>
         </aside>
       </div>
     </div>

@@ -169,7 +169,7 @@ class Choices:
     control_cidrs: list[str]
     app_cidrs: list[str] = field(default_factory=list)
     version: int | None = None      # new: the version to install
-    action: str = "maintain"        # existing: "maintain" or "upgrade"
+    action: str = "maintain"        # existing: "adopt", "maintain" or "upgrade"
     upgrade_to: int | None = None
     upgrade_method: str = "upgrade"
     replicas: list[str] | None = None   # None: every non-primary node
@@ -211,7 +211,8 @@ def choices_from(data: dict) -> Choices:
         raise SetupError("say whether this is a new cluster or an existing "
                          "primary (mode: new or existing)")
     control = _cidrs(data.get("control_cidrs"), "control_cidrs")
-    if not control:
+    adopt = mode == "existing" and data.get("action") == "adopt"
+    if not control and not adopt:
         raise SetupError("name the network the control plane connects from "
                          "(control_cidrs), e.g. 10.0.0.10/32")
     c = Choices(mode=mode, control_cidrs=control,
@@ -222,8 +223,8 @@ def choices_from(data: dict) -> Choices:
             raise SetupError("choose the PostgreSQL version to install")
     else:
         c.action = str(data.get("action") or "maintain").strip()
-        if c.action not in ("maintain", "upgrade"):
-            raise SetupError("action must be maintain or upgrade")
+        if c.action not in ("adopt", "maintain", "upgrade"):
+            raise SetupError("action must be adopt, maintain or upgrade")
         c.upgrade_to = _int(data.get("upgrade_to"), "upgrade_to")
         c.upgrade_method = str(data.get("upgrade_method") or "upgrade").strip()
         if c.upgrade_method not in upgrade.METHODS:
@@ -336,6 +337,7 @@ def _least_privilege(cluster: Cluster) -> None:
     for n in cluster.nodes:
         n.superuser = pv.ROLE_NAMES["monitor"]
         n.admin_user = pv.ROLE_NAMES["admin"]
+    cluster.setup.pop("adopted", None)
     cluster.sslmode = "verify-full"
     cluster.ssl_root_cert = str(pki.CA().cert_path)
     for n in cluster.nodes:
@@ -363,12 +365,66 @@ def _keep_pooler_reachable(cluster: Cluster) -> str | None:
             f"({r['message']}); reconnect it from the Architecture page")
 
 
+def _adopt(cluster: Cluster, choices: Choices, persist, d) -> Setup:
+    """Take the cluster on as it is: nothing on any server changes.
+
+    The networks are not saved, on purpose: every operation that would
+    rewrite pg_hba.conf needs them and refuses without, so an adopted
+    cluster's access rules stay the operator's until it is secured.
+    """
+    if choices.replicas:
+        raise SetupError(
+            "keeping everything as it is changes no server, so it cannot make "
+            f"new standby copies ({', '.join(choices.replicas)}). Leave them "
+            "out, or choose to secure the database instead")
+    if choices.pooler:
+        raise SetupError(
+            "keeping everything as it is changes no server, so it cannot "
+            "install PgDog. Connect the one you have, or leave it for later")
+    if d.in_recovery:
+        raise SetupError(f"{d.node} is in recovery (a replica); make the real "
+                         "primary the topology's primary first")
+    version = d.version_num // 10000
+
+    def adopt(log):
+        cluster.pg_version = version
+        cluster.control_cidrs, cluster.app_cidrs = [], []
+        cluster.setup["adopted"] = True
+        persist(cluster)
+        return "saved here; no server was touched"
+    return Setup(choices=choices, version=version, warnings=list(d.notes),
+                 detected=d.view(), ops=[Op(
+                     "adopt", "Take on the cluster as it is",
+                     f"record that it runs PostgreSQL {version}. No restart, no "
+                     "new logins, no change to pg_hba.conf, replication or PgDog",
+                     adopt)])
+
+
 def build(cluster: Cluster, choices: Choices,
           persist: Callable[[Cluster], None],
           detected: upgrade.Detected | None = None,
-          detect: Callable = upgrade.detect) -> Setup:
-    """Turn the answers into operations. Plans only; changes nothing."""
+          detect: Callable = upgrade.detect,
+          fed: Callable[[Cluster], list[str]] | None = None) -> Setup:
+    """Turn the answers into operations. Plans only; changes nothing.
+
+    `fed` says who replicates from the primary now. Hardening rewrites
+    pg_hba.conf and the replicator's password, which would cut off a
+    replica this tool did not build, so it is refused while there is one.
+    """
     primary = cluster.primary_node
+    if choices.action == "adopt":
+        try:
+            return _adopt(cluster, choices, persist, detected or detect(primary))
+        except upgrade.UpgradeError as exc:
+            raise SetupError(str(exc)) from None
+    if choices.mode == "existing" and fed and cluster.sslmode != "verify-full":
+        feeds = fed(cluster)
+        if feeds:
+            raise SetupError(
+                f"{primary.name} is feeding {', '.join(feeds)}. Securing or "
+                "upgrading it restarts it and replaces its access rules and "
+                "replication login, which would cut that off. Choose 'Keep "
+                "everything as it is'")
     others = [n.name for n in cluster.nodes if n.name != primary.name]
     replicas = others if choices.replicas is None else choices.replicas
     for r in replicas:
