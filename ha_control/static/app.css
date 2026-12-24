@@ -265,7 +265,11 @@ select.field__input { appearance: auto; }
   border-right: 1px solid var(--border);
   box-shadow: var(--shadow-sidebar);
   padding: 15px 10px;
+  overflow-y: auto;
 }
+
+/* The bar and its menu button only show on narrow screens (see mobile). */
+.mobilebar, .sidebar__close { display: none; }
 
 .sidebar__brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 18px; }
 .sidebar__brand .mark__glyph { width: 26px; height: 26px; }
@@ -825,10 +829,79 @@ select.field__input { appearance: auto; }
 /* ------------------------------------------------------------- mobile -- */
 
 @media (max-width: 860px) {
-  .shell { grid-template-columns: 1fr; }
-  .sidebar { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .nav { display: flex; flex-wrap: wrap; }
-  .nav__group, .sidebar__foot { display: none; }
+  .shell { display: block; }
+
+  .mobilebar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 56px;
+    padding: 0 20px 0 8px;
+    background: #fff;
+    border-bottom: 1px solid var(--border);
+  }
+  .mobilebar .mark__glyph { width: 24px; height: 24px; }
+  .mobilebar__name { font-size: 15px; font-weight: 700; color: var(--text); letter-spacing: -.01em; }
+  .mobilebar__btn, .sidebar__close {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .mobilebar__btn svg, .sidebar__close svg { width: 22px; height: 22px; }
+  .mobilebar__btn:active, .sidebar__close:active { background: var(--grey-100); }
+  .mobilebar__dot { position: absolute; top: 9px; right: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--red-400); border: 1.5px solid #fff; }
+
+  /* The menu: the same sidebar, sliding in over the page. */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 50;
+    width: min(300px, 85vw);
+    height: auto;
+    padding: 6px 10px 15px;
+    background: #fff;
+    overscroll-behavior: contain;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform .2s ease, visibility 0s .2s;
+  }
+  .shell.is-nav-open .sidebar { transform: none; visibility: visible; transition: transform .2s ease; }
+  .nav-scrim { position: fixed; inset: 0; z-index: 40; background: hsla(240, 56%, 9%, .4); }
+  body:has(.shell.is-nav-open) { overflow: hidden; }
+  .sidebar__brand { padding: 4px 0 6px 8px; }
+  .sidebar__close { margin-left: auto; color: var(--text-2); }
+  .nav__item { min-height: 44px; font-size: 15px; gap: 12px; }
+  .nav__item svg { width: 18px; height: 18px; }
+  .sidebar__foot { margin-top: 14px; }
+
+  /* Title and refresh on one line, the state chips under them. */
+  .pagehead {
+    position: static;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+  }
+  .pagehead__right { display: contents; }
+  .crumbs { display: none; }
+  .stamp { grid-column: 1; grid-row: 2; }
+  #btn-refresh { grid-column: 2; grid-row: 1 / span 2; align-self: center; height: 40px; }
+  .pagehead__state { grid-column: 1 / -1; grid-row: 3; justify-content: flex-start; margin-top: 8px; }
+  .pagehead__state:empty { display: none; }
+
   .lagrow { grid-template-columns: 1fr; }
   .noderow, .nodecred { grid-template-columns: 1fr; }
 }
@@ -1112,7 +1185,7 @@ button.apool:hover { box-shadow: var(--shadow-raised); transform: translateY(-1p
 .log--job .log__row { padding: 4px 10px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .drawer, .anode, .apool { transition: none; }
+  .drawer, .anode, .apool, .sidebar, .shell.is-nav-open .sidebar { transition: none; }
 }
 
 a.btn { text-decoration: none; }
@@ -1275,3 +1348,34 @@ a.btn { text-decoration: none; }
 /* The Cloud servers page */
 .cl__connect { padding: 16px; border-bottom: 1px solid var(--border); }
 .cl__connect:last-child { border-bottom: 0; }
+
+/* ------------------------------------------------------------- phones -- */
+/* Last in the file, so these win over the wide layouts above. */
+
+@media (max-width: 640px) {
+  .canvas-main { padding: 15px 15px 40px; gap: 15px; }
+  .page { gap: 15px; }
+  .mobilebar { padding-right: 15px; padding-left: 4px; }
+  .pagehead { padding: 12px 15px; }
+
+  /* A panel's note goes under its title and buttons, not between them. */
+  .panel__title { flex: 1 1 auto; }
+  .panel__note { flex: 1 0 100%; order: 1; }
+
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .stat { padding: 12px; min-width: 0; }
+  .stat__v { font-size: 18px; overflow-wrap: anywhere; }
+
+  .noderows { grid-template-columns: minmax(0, 1fr); }
+  .noderows--creds .noderow { grid-template-columns: minmax(0, 1fr); }
+  .noderow > .chip, .noderow > * > .chip { justify-self: start; }
+  .formgrid--inline, .dl__row--wide { grid-template-columns: minmax(0, 1fr); }
+  .dl__row { overflow-wrap: anywhere; }
+
+  /* Time and who on one line, what happened under them. */
+  .log__row { grid-template-columns: auto minmax(0, 1fr); }
+  .log__text { grid-column: 1 / -1; }
+
+  /* iOS zooms the page into any field with smaller text. */
+  .field__input, .cmd__input { font-size: 16px; }
+}

@@ -200,6 +200,42 @@ function setBadge(page, count, info) {
   b.hidden = !count;
   b.textContent = count ? String(count) : '';
   b.classList.toggle('nav__badge--info', !!info);
+  // On a phone the badges are inside the closed menu: flag its button.
+  const urgent = $$('.nav__badge').some((x) => !x.hidden && !x.classList.contains('nav__badge--info'));
+  $('#menu-dot').hidden = !urgent;
+  $('#btn-menu').setAttribute('aria-label', urgent ? 'Open menu, something needs attention' : 'Open menu');
+}
+
+/* The menu on narrow screens. On wide ones the sidebar is always there. */
+
+const narrow = window.matchMedia('(max-width: 860px)');
+
+function setMenu(open, refocus = true) {
+  const shell = $('#console');
+  if (open === shell.classList.contains('is-nav-open')) return;
+  shell.classList.toggle('is-nav-open', open);
+  $('#nav-scrim').hidden = !open;
+  $('#btn-menu').setAttribute('aria-expanded', String(open));
+  // Keep the keyboard and screen readers inside the open menu.
+  $('.main').inert = open;
+  $('#mobilebar').inert = open;
+  if (open) $('#btn-menu-close').focus();
+  else if (refocus) $('#btn-menu').focus();
+}
+
+function initMenu() {
+  $('#btn-menu').addEventListener('click', () => setMenu(true));
+  $('#btn-menu-close').addEventListener('click', () => setMenu(false));
+  $('#nav-scrim').addEventListener('click', () => setMenu(false));
+  $('#btn-logout').addEventListener('click', () => setMenu(false, false));
+  // Also closes when the page already on screen is picked again.
+  $('.nav').addEventListener('click', (ev) => {
+    if (!ev.target.closest('.nav__item') || !narrow.matches) return;
+    setMenu(false);
+    window.scrollTo(0, 0);
+  });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') setMenu(false); });
+  narrow.addEventListener('change', () => setMenu(false, false));
 }
 
 function renderLoginStatus(status) {
@@ -3679,6 +3715,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   window.addEventListener('hashchange', () => showPage(currentPage() || 'overview'));
+  initMenu();
 
   boot();
 });
