@@ -30,6 +30,13 @@ from . import secrets as _secrets
 # its own file there.
 DEFAULT_KNOWN_HOSTS = "/etc/ha-control/secrets/known_hosts"
 
+# One field can hold a whole answer: the Performance page reads the
+# catalog as a single JSON value, and a database with a few hundred
+# tables passes Python's default limit of 128 KB. psql has already
+# handed over all of its output by the time it is parsed, so the limit
+# protects nothing here. (2**31 - 1 is the most every platform accepts.)
+csv.field_size_limit(2**31 - 1)
+
 # Point libpq at the .pgpass file before any connection is made, so
 # passwords never appear on a command line.
 _secrets.ensure_env()
@@ -94,7 +101,10 @@ def _psql(dsn: str, sql: str, timeout: int = 30,
     if not out:
         return SQLResult([], [])
 
-    rows = list(csv.reader(io.StringIO(out)))
+    try:
+        rows = list(csv.reader(io.StringIO(out)))
+    except csv.Error as exc:
+        raise SQLError(f"cannot read psql's answer: {exc}") from exc
     if not rows:
         return SQLResult([], [])
     header = [h.strip() for h in rows[0]]

@@ -23,6 +23,8 @@ const PF_LEVEL = {
   now: ['chip--bad', 'fix now'], soon: ['chip--warn', 'fix soon'], idea: ['chip--info', 'worth knowing'],
 };
 
+const PF_NO_DATA = '<p class="hint">Shown once the check above works.</p>';
+
 const pfPost = (path, body) => api(path, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
 });
@@ -89,7 +91,9 @@ function renderPerfTop() {
   const box = $('#perf-top');
   if (!box) return;
   if (pf.error && !pf.data) {
-    box.innerHTML = `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">!</span><h3 class="blocked__title">Nothing to show yet</h3></div><p class="blocked__msg">${esc(pf.error)}</p></div>`;
+    const empty = /no servers yet/.test(pf.error);
+    box.innerHTML = `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">!</span><h3 class="blocked__title">${empty ? 'Nothing to show yet' : 'This check did not finish'}</h3></div><p class="blocked__msg">${esc(pf.error)}</p></div>
+      ${empty ? '' : `<div class="actions actions--start"><button type="button" class="btn btn--secondary btn--sm${pf.loading ? ' is-busy' : ''}" id="perf-refresh">Try again</button></div>`}`;
     return;
   }
   const d = pf.data;
@@ -173,7 +177,7 @@ function renderPerfFindings() {
   const box = $('#perf-findings');
   if (!box) return;
   const d = pf.data;
-  if (!d) { box.innerHTML = pf.error ? '' : '<div class="skeleton" style="height:80px"></div>'; return; }
+  if (!d) { box.innerHTML = pf.error ? PF_NO_DATA : '<div class="skeleton" style="height:80px"></div>'; return; }
   const job = pf.job && pf.jobFor && pf.jobFor !== 'enable' ? renderPerfJob() : '';
   const main = d.findings.filter((f) => f.level !== 'idea');
   const ideas = d.findings.filter((f) => f.level === 'idea');
@@ -202,7 +206,7 @@ function renderPerfQueries() {
   const box = $('#perf-queries');
   if (!box) return;
   const d = pf.data;
-  if (!d) { box.innerHTML = ''; return; }
+  if (!d) { box.innerHTML = pf.error ? PF_NO_DATA : ''; return; }
   $('#perf-window').innerHTML = PF_WINDOWS.map(([v, t]) => `<option value="${v}"${v === pf.window ? ' selected' : ''}>${t}</option>`).join('');
   const tracked = d.tracking.state === 'on' || d.tracking.state === 'partial';
   if (!tracked) { box.innerHTML = '<p class="hint">Turn on query tracking above to see them.</p>'; return; }
@@ -252,7 +256,7 @@ function renderPerfTables() {
   const box = $('#perf-tables');
   if (!box) return;
   const d = pf.data;
-  if (!d) { box.innerHTML = ''; return; }
+  if (!d) { box.innerHTML = pf.error ? PF_NO_DATA : ''; return; }
   if (!d.tables.length) { box.innerHTML = '<p class="hint">This database has no tables yet.</p>'; return; }
   const max = Math.max(...d.tables.map((x) => x.bytes), 1);
   const small = d.tables.slice(0, 10);

@@ -126,3 +126,13 @@ def test_ssh_reachable_is_false_on_a_non_zero_exit(monkeypatch):
 
     monkeypatch.setattr(t, "ssh_exec", Refusing())
     assert t.ssh_reachable("10.1.0.3") is False
+
+
+def test_a_large_answer_is_read_whole(tmp_path, monkeypatch):
+    """The Performance page reads a catalog as one JSON value, which for a
+    few hundred tables is larger than the csv module's default limit."""
+    psql = tmp_path / "psql"
+    psql.write_text("#!/bin/sh\necho x\nhead -c 3000000 /dev/zero | tr '\\0' a\n")
+    psql.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    assert len(t.query("host=x", "SELECT 1").scalar()) == 3_000_000
