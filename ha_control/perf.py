@@ -100,11 +100,16 @@ def _is_super(node: Node, admin: bool) -> bool:
     return bool(r is not None and r.rows and r.rows[0][0] == "t")
 
 
+# The port inside a container, which the image's own variables do not say.
+_IN_PORT = ('PGPORT=$(sed -n 4p "${PGDATA:-/var/lib/postgresql/data}/postmaster.pid" 2>/dev/null); '
+            'export PGPORT="${PGPORT:-5432}"; ')
+
+
 def _local_psql(node: Node, db: str) -> list[str]:
     """Shell lines that define `run_sql` (stdin) as the local superuser."""
     target = shlex.quote(f"dbname={_conn_value(db)}")
     if node.is_service:
-        inner = shlex.quote('exec psql -X -q -At -v ON_ERROR_STOP=1 '
+        inner = shlex.quote(_IN_PORT + 'exec psql -X -q -At -v ON_ERROR_STOP=1 '
                             '-U "${POSTGRES_USER:-postgres}" -d "$1" -f -')
         return [f"c=$({node.container_query()})",
                 '[ -n "$c" ] || { echo "the container is not running" >&2; exit 7; }',
@@ -328,7 +333,8 @@ def configure_script(node: Node, restart: bool) -> str:
         if not restart:
             return pv._script(*head, "echo 'SELECT pg_reload_conf()' | run_sql >/dev/null",  # noqa: SLF001
                               "echo reloaded")
-        ready = ('ok=; for i in $(seq 1 60); do docker exec "$c" pg_isready -q && '
+        ready = ('ok=; for i in $(seq 1 60); do docker exec -u postgres "$c" sh -c '
+                 + shlex.quote(_IN_PORT + "exec pg_isready -q") + " && "
                  "{ ok=1; break; }; sleep 1; done")
         if node.runtime_kind == "swarm":
             return pv._script(  # noqa: SLF001
@@ -385,7 +391,8 @@ def _wait_up(cluster: Cluster, node: Node, wait: int = 90) -> str:
                                 "pg_stat_replication WHERE state = 'streaming'",
                                 timeout=8)
             # A replica built elsewhere can stream under another name.
-            if total is not None and int(total.rows[0][0]) >= len(cluster.replicas):
+            if total is not None and int(total.rows[0][0]) >= len(
+                    [n for n in cluster.replicas if n.name not in (cluster.fenced or [])]):
                 return f"{node.name} is streaming again"
         if time.time() > deadline:
             raise PerfError(f"{node.name} did not come back to normal within {wait}s. "
@@ -550,6 +557,8 @@ def execute(p: pv.Plan, log=print, progress=None) -> dict:
         started = time.time()
         if progress:
             progress(step.name, "running", step.description, None)
+            # A long step can say how far it is.
+            p.say = lambda text, name=step.name: progress(name, "running", text, None)
         try:
             out = step.local()
         except Unfinished as exc:
