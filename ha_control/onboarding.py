@@ -339,6 +339,7 @@ def _least_privilege(cluster: Cluster) -> None:
         n.superuser = pv.ROLE_NAMES["monitor"]
         n.admin_user = pv.ROLE_NAMES["admin"]
     cluster.setup.pop("adopted", None)
+    cluster.setup.pop("tls_only", None)
     cluster.sslmode = "verify-full"
     cluster.ssl_root_cert = str(pki.CA().cert_path)
     for n in cluster.nodes:
@@ -422,7 +423,7 @@ def build(cluster: Cluster, choices: Choices,
     in_place: set[str] = set()
     if choices.mode == "existing" and replication:
         found = replication(cluster)
-        if cluster.sslmode != "verify-full":
+        if not cluster.hardened:
             if found["state"] == "unknown":
                 raise SetupError(
                     f"could not tell whether {primary.name} already has "

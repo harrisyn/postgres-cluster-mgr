@@ -110,6 +110,43 @@ CREATE TABLE IF NOT EXISTS note (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
+# What an audit entry is about, from how its action starts. The first
+# match counts; whatever is left is a change to the cluster.
+_KINDS = (
+    ("alerts", ("alert",)),
+    ("access", ("sign-", "terminal", "command", "logs ->", "password", "rotate",
+                "app login", "ssh key", "shared key", "shared ssh key", "key ",
+                "uploaded key", "install shared key", "bootstrap", "pgdog admin login",
+                "mesh key", "credential", "connect ->")),
+    ("performance", ("query ", "add an index", "index the link", "drop ",
+                     "remove the broken index", "vacuum ", "clean up ", "refresh the statistics",
+                     "give postgresql more", "recommendation", "1 recommendation")),
+    ("backups", ("backup",)),
+    ("settings", ("settings",)),
+    ("setup", ("setup", "primary chosen", "discover", "node ", "pooler", "cloud",
+               "firewall")),
+)
+KINDS = ("alerts", "changes", "performance", "access", "setup", "backups", "settings")
+
+
+def audit_kind(action: str) -> str:
+    a = action.lower()
+    for kind, starts in _KINDS:
+        if a.startswith(starts):
+            return kind
+    head = a.split(" ", 1)
+    if len(head) == 2 and head[0].isdigit() and head[1].startswith("recommendation"):
+        return "performance"
+    return "changes"
+
+
+def audit_result(outcome: str) -> str:
+    """good, bad (did not work, or a critical alert) or note."""
+    if outcome == "ok":
+        return "good"
+    return "bad" if outcome in ("failed", "critical") else "note"
+
+
 def audit_db() -> SealedDB:
     return SealedDB("audit.db.enc", AUDIT_SCHEMA)
 

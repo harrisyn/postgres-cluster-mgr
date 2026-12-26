@@ -14,7 +14,6 @@ const state = {
   readOnly: false,
   configured: true,
   status: null,
-  activity: [],
   plan: null,
   planTarget: null,
   replicaPlan: null,
@@ -126,6 +125,7 @@ async function boot() {
     await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
                        loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies(), loadAutofail()]);
     startActivityPoll();
+    startAutofailPoll();
     startMonitorPoll();
   } else {
     showLogin();
@@ -183,8 +183,10 @@ function showPage(name) {
   // A password shown once does not survive leaving the page.
   if (name !== 'credentials' && state.creds.shown) { state.creds.shown = null; renderAppLogins(); }
   $$('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== name; });
+  // Once the cluster is set up, Setup is reached from the Overview page.
+  const shown = name === 'setup' && $('#nav-setup').hidden ? 'overview' : name;
   $$('.nav__item[data-nav]').forEach((a) => {
-    const on = a.dataset.nav === name;
+    const on = a.dataset.nav === shown;
     a.classList.toggle('is-active', on);
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
@@ -321,7 +323,8 @@ function renderStats(d) {
   const box = $('#overview-stats');
   if (!box) return;
   const replicas = d.nodes.filter((n) => n.reachable && !n.writable);
-  const lags = replicas.map((n) => n.lag_bytes).filter((v) => typeof v === 'number');
+  // The primary carries the lag of the replica that is furthest behind.
+  const lags = d.nodes.map((n) => n.lag_bytes).filter((v) => typeof v === 'number');
   const worst = lags.length ? Math.max(...lags) : null;
   const up = d.nodes.filter((n) => n.reachable).length;
   const firing = state.monitor && state.monitor.data ? (state.monitor.data.firing || []).length : null;
@@ -414,30 +417,70 @@ function renderPooler(d) {
 }
 
 function renderNotices(d) {
-  const list = d.assessments || [];
+  const list = (d.assessments || []).slice();
   const panel = $('#panel-attention');
+  // A fix that is open on screen is not redrawn under someone's hands.
+  if (state.fixing && document.querySelector('.notice__flow:not(:empty)')) return;
+  state.fixing = null;
   if (!list.length) { panel.hidden = true; return; }
   panel.hidden = false;
   const order = { blocked: 0, warning: 1 };
   list.sort((a, b) => (order[a.severity] ?? 2) - (order[b.severity] ?? 2));
-  $('#notices').innerHTML = list.map((n) => {
+  // Several findings about one thing are one warning with a list in it.
+  const seen = {};
+  const rows = [];
+  list.forEach((n) => {
+    if (!n.group) { rows.push({ n, more: [] }); return; }
+    if (seen[n.group]) seen[n.group].more.push(n);
+    else { seen[n.group] = { n, more: [n] }; rows.push(seen[n.group]); }
+  });
+  const can = rows.filter(({ n }) => n.fix).length;
+  $('#attention-note').textContent = can && !state.readOnly
+    ? `${rows.length} to look at, ${can} can be fixed from here. You see every step before anything runs`
+    : `${rows.length} to look at`;
+  $('#notices').innerHTML = rows.map(({ n, more }) => {
     const blocked = n.severity === 'blocked';
     const icon = blocked ? '✕' : '!';
     const label = blocked ? 'Blocked' : (n.severity === 'info' ? 'Next step' : 'Warning');
+    const many = more.length > 1;
+    const go = n.fix && !state.readOnly ? `<button type="button" class="btn btn--primary btn--sm" data-fix="${esc(n.id)}" data-fix-label="${esc(n.fix.label)}">${esc(n.fix.label)}</button>`
+      : (n.link ? `<a class="btn btn--secondary btn--sm" href="${esc(n.link.href)}">${esc(n.link.label)}</a>` : '');
     return `
       <div class="notice notice--${blocked ? 'blocked' : 'warning'}">
         <div class="notice__icon">${icon}</div>
-        <div>
-          <h3 class="notice__title">${esc(n.title)}</h3>
-          <p class="notice__detail">${esc(n.detail)}</p>
-          <div class="notice__meta">
-            <span class="chip ${blocked ? 'chip--bad' : 'chip--warn'}"><i class="chip__dot"></i>${esc(label)}</span>
-            ${n.node ? `<span class="chip">${esc(n.node)}</span>` : ''}
-          </div>
+        <div class="notice__body">
+          <div class="notice__row"><div>
+            <h3 class="notice__title">${esc(many ? n.group_title : n.title)}</h3>
+            ${many ? `<details class="pf__more notice__list"><summary>${more.length} rules</summary><ul class="pf__evidence">${more.map((m) => `<li><b>${esc(m.title)}</b>. ${esc(m.detail)}</li>`).join('')}</ul></details>` : `<p class="notice__detail">${esc(n.detail)}</p>`}
+            <div class="notice__meta">
+              <span class="chip ${blocked ? 'chip--bad' : 'chip--warn'}"><i class="chip__dot"></i>${esc(label)}</span>
+              ${n.node ? `<span class="chip">${esc(n.node)}</span>` : ''}
+            </div></div>
+            <div class="notice__go">${go}</div></div>
+          <div class="notice__flow"></div>
         </div>
       </div>`;
   }).join('');
 }
+
+function startFix(button) {
+  const id = button.getAttribute('data-fix');
+  const box = button.closest('.notice').querySelector('.notice__flow');
+  if (state.fixing) { toast('finish or close the open one first', 'warn'); return; }
+  state.fixing = id;
+  button.hidden = true;
+  const redraw = () => { state.fixing = null; loadStatus(true); };
+  planFlow(box, {
+    plan: '/api/fix/plan', run: '/api/fix/run', body: () => ({ id }),
+    label: button.getAttribute('data-fix-label'),
+    onCancel: (ran) => { button.hidden = false; state.fixing = null; if (ran) redraw(); },
+  });
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest ? e.target.closest('[data-fix]') : null;
+  if (b) startFix(b);
+});
 
 /* -------------------------------------------------------------- switch -- */
 
@@ -769,7 +812,7 @@ const STEP_LABEL = {
 };
 
 function stepTracker(job) {
-  const icon = { ok: '✓', running: '', failed: '✕', skipped: '–', pending: '' };
+  const icon = { ok: '✓', running: '', failed: '✕', warn: '!', skipped: '–', pending: '' };
   return `<ol class="tracker">${job.steps.map((s, i) => `
     <li class="tracker__step is-${esc(s.state)}">
       <span class="tracker__icon">${s.state === 'running' ? '<i class="spinner"></i>' : (icon[s.state] || (i + 1))}</span>
@@ -1921,71 +1964,9 @@ async function loadServers(force) {
   }
 }
 
-/* ------------------------------------------------------------- activity -- */
+/* ---------------------------------------------------- automatic failover -- */
 
-async function loadActivity() {
-  // Search results and older entries stay put while someone reads them.
-  if (state.activityPinned) return;
-  try {
-    const data = await api('/api/activity');
-    state.activity = data.entries || [];
-    state.activityKept = !!data.durable;
-    state.activityNext = state.activity.length >= 100;
-    renderActivity();
-  } catch (_) { /* the console stays usable */ }
-}
-
-async function findActivity(more) {
-  const q = $('#activity-search').value.trim();
-  if (!q && !more) { state.activityPinned = false; loadActivity(); return; }
-  state.activityPinned = true;
-  // The first page of the live list has no ids, so the first "older" asks
-  // the kept log from the top.
-  const from = more && state.activityFrom ? state.activityFrom : '';
-  try {
-    const p = new URLSearchParams({ q, before: from || String(Number.MAX_SAFE_INTEGER) });
-    const data = await api(`/api/activity?${p}`);
-    state.activity = from ? state.activity.concat(data.entries) : data.entries;
-    state.activityFrom = data.next;
-    state.activityNext = !!data.next;
-    if (more && !from && data.next) { await findActivity(true); return; }
-    renderActivity();
-  } catch (err) { toast(err.message, 'bad'); }
-}
-
-function renderActivity() {
-  const box = $('#log');
-  $('#activity-note').textContent = state.activityKept
-    ? 'Who did what, when. Kept encrypted, also after a restart'
-    : 'Operations performed since the console started';
-  $('#activity-more').hidden = !state.activityNext;
-  if (!state.activity.length) {
-    box.innerHTML = `<div class="log__empty">${state.activityPinned ? 'Nothing found.' : 'No operations recorded yet.'}</div>`;
-    return;
-  }
-  const today = new Date().toDateString();
-  const when = (iso) => {
-    const d = new Date(iso);
-    return d.toDateString() === today ? clock(iso)
-      : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock(iso)}`;
-  };
-  const cls = (o) => (o === 'ok' ? 'is-ok' : (o === 'failed' ? 'is-failed' : 'is-blocked'));
-  box.innerHTML = state.activity.map((e) => `
-    <div class="log__row ${cls(e.outcome)}">
-      <span class="log__time">${esc(when(e.at))}</span>
-      <span class="log__actor">${esc(e.actor)}</span>
-      <span class="log__text">${esc(e.action)}${e.detail ? ' — ' + esc(e.detail) : ''}</span>
-    </div>`).join('');
-}
-
-function startActivityPoll() {
-  let wait = null;
-  $('#activity-search').addEventListener('input', () => {
-    clearTimeout(wait);
-    wait = setTimeout(() => { state.activityFrom = null; findActivity(false); }, 300);
-  });
-  $('#btn-activity-more').addEventListener('click', () => findActivity(true));
-  setInterval(loadActivity, 5000);
+function startAutofailPoll() {
   // While automatic failover is on, keep its state live: a countdown is
   // only useful if it moves.
   setInterval(() => {
@@ -2036,6 +2017,7 @@ async function loadSetup() {
     if (!state.setup.form) state.setup.form = setupDefaults(info);
     if (!state.setup.manual.node && (info.nodes || []).length) state.setup.manual.node = info.nodes[0].name;
     if (!info.configured && !currentPage()) location.hash = '#/setup';
+    $('#nav-setup').hidden = !!info.configured;
     setBadge('setup', info.configured ? 0 : 1, true);
     renderSetup();
     // First visit with servers already added: look at them straight away.
@@ -2573,10 +2555,10 @@ function drawSetup() {
   const info = st.info;
   if (!info || !body) return;
   panel.hidden = false;
-  const label = $('#nav-setup-label');
-  if (label) label.textContent = info.configured ? 'Setup' : 'Get started';
+  $('#nav-setup').hidden = !!info.configured;
+  renderSetupStrip(info);
   PAGES.setup[1] = info.configured ? 'Setup' : 'Get started';
-  PAGES.setup[0] = 'Cluster';
+  PAGES.setup[0] = info.configured ? 'Overview' : 'Cluster';
   if (currentPage() === 'setup') showPage('setup');
   $('#setup-note').textContent = info.configured
     ? `Built: PostgreSQL ${info.pg_version} on ${info.primary}, ${info.adopted ? 'kept as it was' : 'verify-full TLS'}. Come back here to grow it.`
@@ -2604,6 +2586,21 @@ function drawSetup() {
       ${jstep(7, 'review', prog, 'See exactly what will happen, then confirm.', reviewBody(info, st))}
       ${errBox('Blocked', st.error)}
     </div>`;
+}
+
+/* The way back to Setup, on the Overview page. */
+function renderSetupStrip(info) {
+  const box = $('#overview-setup');
+  if (!box) return;
+  box.hidden = false;
+  if (!info.configured) {
+    box.innerHTML = `<div><h2 class="panel__title">Setup is not finished</h2><p class="hint">It picks up where you left off.</p></div>
+      <a class="btn btn--primary btn--sm" href="#/setup">Continue the setup</a>`;
+    return;
+  }
+  box.innerHTML = `<div><h2 class="panel__title">Setup is complete</h2>
+      <p class="hint">PostgreSQL ${esc(info.pg_version)} on ${esc(info.primary)}${info.adopted ? ', kept as it was' : ''}. Go back to it to add servers or PgDog, or to go through the steps again.</p></div>
+    <a class="btn btn--secondary btn--sm" href="#/setup">Open the setup</a>`;
 }
 
 function renderArchBanner(info, prog) {
@@ -3344,6 +3341,7 @@ document.addEventListener('DOMContentLoaded', () => {
       await Promise.all([loadStatus(), loadActivity(), loadCredentials(),
                          loadServers(), loadNodes(), loadSetup(), loadMonitor(), loadSync(), loadCopies(), loadAutofail()]);
       startActivityPoll();
+    startAutofailPoll();
       startMonitorPoll();
     } catch (err) {
       error.textContent = err.message;

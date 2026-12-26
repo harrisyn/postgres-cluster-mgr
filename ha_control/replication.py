@@ -194,7 +194,7 @@ def repoint_script(cluster: Cluster, replica: Node, primary: Node) -> tuple[str,
     so the replica keeps serving reads throughout.
     """
     ca = _ca_pem()
-    if not ca:
+    if not ca or cluster.setup.get("tls_only"):
         raise ReplicationError(
             "there is no cluster CA, so the replica could not check the new "
             "primary's certificate. Run the setup (or 'ha-control tls init-ca' "
@@ -482,6 +482,12 @@ def sync_check(cluster: Cluster, wait: float = 10.0) -> dict:
                           "SELECT application_name, state, sync_state "
                           "FROM pg_stat_replication")
     sending = {r[0]: (r[1], r[2]) for r in (senders.rows if senders else [])}
+    # A standby that was already there calls itself "walreceiver" or the
+    # like. Its own word that it is streaming counts then, as long as the
+    # primary has such a stream; same cluster and position are proven below.
+    names = {n.name for n in cluster.nodes}
+    unnamed = [r for r in (senders.rows if senders else [])
+               if r[0] not in names and r[1] == "streaming"]
 
     out = []
     for n in cluster.replicas:
@@ -503,6 +509,9 @@ def sync_check(cluster: Cluster, wait: float = 10.0) -> dict:
             row["problems"].append(f"on timeline {info[2]}, the primary is on "
                                    f"{timeline}")
         state, sync_state = sending.get(n.name, (None, None))
+        if state is None and info[3] == "streaming" and unnamed:
+            state = info[3]
+            sync_state = unnamed.pop(0)[2] if len(unnamed) == 1 else None
         row["state"] = state or info[3] or "not connected"
         row["sync_state"] = sync_state
         if state != "streaming":

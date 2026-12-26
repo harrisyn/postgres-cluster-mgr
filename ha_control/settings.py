@@ -181,6 +181,39 @@ SETTINGS: tuple[Setting, ...] = (
 
 BY_NAME = {s.name: s for s in SETTINGS}
 
+# Where each one sits inside its group on the Settings page.
+_SECTIONS = {
+    "How fresh the pages are": (
+        "HA_CONTROL_STATUS_TTL", "HA_CONTROL_SERVER_TTL",
+        "HA_CONTROL_SERVER_TIMEOUT", "HA_CONTROL_SSH_PROBE_TTL"),
+    "Signing in": (
+        "HA_CONTROL_UI_SESSION_TTL", "HA_CONTROL_UI_MAX_ATTEMPTS",
+        "HA_CONTROL_UI_LOCKOUT_SECONDS"),
+    "How often to look": (
+        "HA_CONTROL_MONITOR_INTERVAL", "HA_CONTROL_PERF_INTERVAL"),
+    "When to raise an alert": (
+        "HA_CONTROL_ALERT_FOR", "HA_CONTROL_ALERT_LAG_BYTES",
+        "HA_CONTROL_ALERT_LAG_SECONDS", "HA_CONTROL_ALERT_SLOT_BYTES",
+        "HA_CONTROL_ALERT_DISK_WARN", "HA_CONTROL_ALERT_DISK_CRIT",
+        "HA_CONTROL_ALERT_CONNECTIONS", "HA_CONTROL_ALERT_CERT_DAYS"),
+    "Alerts by email": (
+        "HA_CONTROL_ALERT_EMAIL", "HA_CONTROL_SMTP_HOST", "HA_CONTROL_SMTP_PORT",
+        "HA_CONTROL_SMTP_USER", "HA_CONTROL_SMTP_PASSWORD", "HA_CONTROL_SMTP_FROM"),
+    "Alerts to another system": (
+        "HA_CONTROL_ALERT_WEBHOOK", "HA_CONTROL_ALERT_WEBHOOK_SECRET",
+        "HA_CONTROL_METRICS_TOKEN"),
+    "Switching": ("HA_CONTROL_MAX_LAG_BYTES", "HA_CONTROL_BACKUP_DIR"),
+    "Signing in to servers": (
+        "HA_CONTROL_SERVICE_ACCOUNT", "HA_CONTROL_SSH_INITIAL_EPHEMERAL"),
+    "Commands and terminal": (
+        "HA_CONTROL_CONSOLE_COMMANDS", "HA_CONTROL_COMMAND_TIMEOUT",
+        "HA_CONTROL_CONSOLE_TERMINAL", "HA_CONTROL_TERMINAL_IDLE",
+        "HA_CONTROL_TERMINAL_MAX"),
+    "Package signing keys": (
+        "HA_CONTROL_PGDG_FINGERPRINT", "HA_CONTROL_TAILSCALE_FINGERPRINT"),
+}
+SECTION_OF = {name: s for s, names in _SECTIONS.items() for name in names}
+
 # What stays in the environment, and why. The Settings page and the
 # README show this list.
 BOOTSTRAP_ENV: tuple[tuple[str, str], ...] = (
@@ -367,7 +400,7 @@ def _check(s: Setting, value: str) -> str:
             raise SettingsError(f"{s.label}: at least {s.minimum:g}")
         if s.maximum is not None and num > s.maximum:
             raise SettingsError(f"{s.label}: at most {s.maximum:g}")
-        return str(num)
+        return str(num) if s.kind == "int" or num % 1 else str(int(num))
     if s.kind == "bool":
         low = value.lower()
         if low in ("1", "true", "yes", "on"):
@@ -507,6 +540,7 @@ def view() -> dict:
         src = source(s.name)
         item = {
             "name": s.name, "label": s.label, "group": s.group,
+            "section": SECTION_OF[s.name],
             "kind": s.kind, "help": s.help, "default": "" if s.secret
             else s.default, "applies": s.applies, "source": src,
             "sensitive": s.sensitive,

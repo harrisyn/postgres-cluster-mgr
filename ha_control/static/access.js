@@ -14,6 +14,8 @@ const acc = {
   clear: [],          // secret settings to remove
   cmd: null,          // { node, text, review, result, running }
   removing: null,     // uploaded key id being removed
+  folds: {},          // settings section -> open or closed by hand
+  find: '',
 };
 
 /* global arch, loadAccess, renderDrawer, jpost */
@@ -186,8 +188,49 @@ function settingInput(s) {
       <div class="setrow__label"><label for="${id}">${esc(s.label)}</label>
         <div class="setrow__chips">${src}${s.applies === 'restart' ? '<span class="chip chip--sm chip--info">after restart</span>' : ''}${s.sensitive ? '<span class="chip chip--sm chip--bad">security</span>' : ''}</div>
         <p class="setrow__help">${esc(s.help || '')}${s.locked ? ` Set by <code>${esc(s.name)}</code> in the environment.` : ''}</p></div>
-      <div class="setrow__input">${input}<code class="setrow__env">${esc(s.name)}</code></div>
+      <div class="setrow__input">${input}<span class="setrow__words">${esc(settingInWords(s, (s.locked ? s.value : val) || s.default))}</span><code class="setrow__env">${esc(s.name)}</code></div>
     </div>`;
+}
+
+/* 3600 says little; "1 hour" does. */
+function settingInWords(s, value) {
+  const n = Number(value);
+  if (!value || !Number.isFinite(n) || n <= 0) return '';
+  if (/_BYTES$/.test(s.name)) return bytes(n);
+  if (!/(_TTL|_SECONDS|_INTERVAL|_TIMEOUT|_IDLE|TERMINAL_MAX)$/.test(s.name) || n < 60) return '';
+  const unit = (v, w) => `${Number(v.toFixed(1))} ${w}${v === 1 ? '' : 's'}`;
+  if (n < 3600) return unit(n / 60, 'minute');
+  return n < 172800 ? unit(n / 3600, 'hour') : unit(n / 86400, 'day');
+}
+
+const settingChanged = (s) => Object.prototype.hasOwnProperty.call(acc.dirty, s.name) || acc.clear.includes(s.name);
+const ENV_TAB = 'environment';
+const tabId = (group) => group.toLowerCase().replace(/[^a-z]+/g, '-');
+
+function settingsTab(d) {
+  const ids = [...new Set(d.settings.map((s) => tabId(s.group)))].concat([ENV_TAB]);
+  const t = subPage(ids[0]);
+  return ids.includes(t) ? t : ids[0];
+}
+
+function renderSettingsTabs(d, tab) {
+  const groups = [...new Set(d.settings.map((s) => s.group))];
+  putTabs($('#settings-tabs'), tabBar('settings', groups.map((g) => {
+    const n = d.settings.filter((s) => s.group === g && settingChanged(s)).length;
+    return { id: tabId(g), label: g, count: n ? `${n} unsaved` : 0, tone: 'info' };
+  }).concat([{ id: ENV_TAB, label: 'Environment' }]), tab));
+}
+
+function settingsSections(list) {
+  const out = {};
+  list.forEach((s) => { (out[s.section] = out[s.section] || []).push(s); });
+  return Object.entries(out);
+}
+
+// The first section is open; the others say what is in them.
+function sectionOpen(name, i, list) {
+  if (Object.prototype.hasOwnProperty.call(acc.folds, name)) return acc.folds[name];
+  return i === 0 || list.some(settingChanged);
 }
 
 function renderSettings() {
@@ -196,19 +239,38 @@ function renderSettings() {
   if (!body) return;
   const d = acc.settings;
   if (!d) { body.innerHTML = '<div class="skeleton" style="height:160px"></div>'; return; }
-  const groups = {};
-  d.settings.forEach((s) => { (groups[s.group] = groups[s.group] || []).push(s); });
+  const tab = settingsTab(d);
+  const q = acc.find.trim().toLowerCase();
+  renderSettingsTabs(d, q ? '' : tab);
+  const env = tab === ENV_TAB && !q;
   const dirty = Object.keys(acc.dirty).length + acc.clear.length;
+  // Unsaved changes stay in reach on every tab.
+  $('#panel-settings').hidden = env && !dirty;
+  $('#panel-envkeep').hidden = !env;
+  const shown = d.settings.filter((s) => (q ? `${s.label} ${s.help} ${s.name} ${s.section} ${s.group}`.toLowerCase().includes(q) : tabId(s.group) === tab));
+  const secs = settingsSections(shown);
+  const isOpen = ([name, list], i) => !!q || secs.length === 1 || sectionOpen(name, i, list);
+  const allOpen = secs.every(isOpen);
+  const fold = $('#settings-fold');
+  fold.hidden = !!q || secs.length < 2;
+  fold.textContent = allOpen ? 'Close all' : 'Open all';
+  fold.dataset.to = allOpen ? '' : '1';
   body.innerHTML = `
     ${d.editable ? '' : '<div class="blocked"><div class="blocked__head"><span class="blocked__icon">!</span><h3 class="blocked__title">Read only</h3></div><p class="blocked__msg">Settings are kept in the encrypted store, and no store is configured. Every value comes from the environment or its default.</p></div>'}
-    ${Object.entries(groups).map(([g, list]) => `
-      <div class="setgroup"><p class="micro">${esc(g)}</p>${list.map(settingInput).join('')}</div>`).join('')}
+    ${secs.map((sec, i) => {
+      const [name, list] = sec;
+      const own = list.filter((s) => s.source !== 'default').length;
+      const now = list.filter(settingChanged).length;
+      return `<details class="setsec" data-section="${esc(name)}"${isOpen(sec, i) ? ' open' : ''}>
+        <summary><span class="setsec__name">${esc(name)}</span><span class="setsec__sum">${q ? `${esc(list[0].group)} · ` : ''}${list.length} setting${list.length === 1 ? '' : 's'}${own ? `, ${own} set by you` : ''}</span>${now ? `<span class="chip chip--sm chip--info">${now} unsaved</span>` : ''}</summary>
+        ${list.map(settingInput).join('')}</details>`;
+    }).join('') || (env ? '' : '<p class="allclear">No setting matches.</p>')}
     ${d.editable && !state.readOnly ? `
-    <form class="savebar${dirty ? ' is-on' : ''}" id="settings-save" autocomplete="off">
-      <span class="savebar__count">${dirty ? `${dirty} change${dirty > 1 ? 's' : ''}` : 'No changes'}</span>
-      <input class="field__input" type="password" name="password" placeholder="your console password" autocomplete="current-password" ${dirty ? '' : 'disabled'}>
-      <button type="submit" class="btn btn--primary btn--sm" ${dirty ? '' : 'disabled'}>Save</button>
-      <button type="button" class="btn btn--ghost btn--sm" data-settings-reset="1" ${dirty ? '' : 'disabled'}>Discard</button>
+    <form class="savebar${dirty ? ' is-on' : ''}" id="settings-save" autocomplete="off"${dirty ? '' : ' hidden'}>
+      <span class="savebar__count">${dirty} change${dirty === 1 ? '' : 's'}</span>
+      <input class="field__input" type="password" name="password" placeholder="your console password" autocomplete="current-password">
+      <button type="submit" class="btn btn--primary btn--sm">Save</button>
+      <button type="button" class="btn btn--ghost btn--sm" data-settings-reset="1">Discard</button>
     </form>` : ''}`;
   if (keep) {
     keep.innerHTML = `<div class="dl">${(d.bootstrap || []).map((b) => `
@@ -251,13 +313,28 @@ document.addEventListener('DOMContentLoaded', () => {
       renderSettings();
       return;
     }
+    if ((b = hit('#settings-fold'))) {
+      $$('.setsec').forEach((x) => { acc.folds[x.dataset.section] = !!b.dataset.to; });
+      renderSettings();
+      return;
+    }
+    if (hit('#settings-tabs a')) { acc.find = ''; $('#settings-search').value = ''; renderSettings(); return; }
     if (hit('[data-settings-reset]')) { acc.dirty = {}; acc.clear = []; renderSettings(); return; }
     if (hit('[data-cmd-edit]') && acc.cmd) { acc.cmd.review = false; renderDrawer(); }
   });
+  // Remember what was opened or closed by hand, across redraws.
+  $('#settings-body').addEventListener('click', (ev) => {
+    const sum = ev.target.closest('.setsec > summary');
+    if (sum) acc.folds[sum.parentElement.dataset.section] = !sum.parentElement.open;
+  });
+  $('#settings-search').addEventListener('input', (ev) => { acc.find = ev.target.value; renderSettings(); });
   document.addEventListener('change', (ev) => {
     const t = ev.target;
     const name = t.getAttribute && t.getAttribute('data-setting');
     if (!name) return;
+    // A typed value is handled as it is typed. Leaving the field must not
+    // redraw the page: the click that left it would hit nothing.
+    if (t.type !== 'checkbox' && t.tagName !== 'SELECT') return;
     if (t.type === 'checkbox') acc.dirty[name] = t.checked ? '1' : '0';
     renderSettings();
   });
@@ -269,12 +346,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const bar = $('#settings-save');
     if (bar) {
       const n = Object.keys(acc.dirty).length + acc.clear.length;
+      bar.hidden = false;
       bar.classList.add('is-on');
       bar.querySelector('.savebar__count').textContent = `${n} change${n > 1 ? 's' : ''}`;
-      bar.querySelectorAll('input, button').forEach((x) => { x.disabled = false; });
     }
     const row = t.closest('.setrow');
     if (row) row.classList.add('is-dirty');
+    const s = acc.settings && acc.settings.settings.find((x) => x.name === name);
+    if (row && s && s.kind !== 'secret') row.querySelector('.setrow__words').textContent = settingInWords(s, t.value || s.default);
+    if (acc.settings) renderSettingsTabs(acc.settings, acc.find.trim() ? '' : settingsTab(acc.settings));
   });
   document.addEventListener('submit', (ev) => {
     const f = ev.target;
@@ -306,9 +386,13 @@ if (typeof loadCredentials === 'function') {
 /* Pages that hold credentials or settings are re-read when they are
    opened, so they never show what was true at sign-in. The drawer does
    not follow the operator to another page. */
+acc.page = (/^#\/([a-z]+)/.exec(location.hash || '') || [])[1];
 window.addEventListener('hashchange', () => {
   const page = (/^#\/([a-z]+)/.exec(location.hash || '') || [])[1];
   if (typeof arch !== 'undefined' && arch.drawer && typeof closeDrawer === 'function') closeDrawer();
   if (page === 'credentials' && typeof loadCredentials === 'function') loadCredentials();
-  if (page === 'settings') { acc.dirty = {}; acc.clear = []; loadSettings(); }
+  // Another tab of the same page keeps what was typed.
+  if (page === 'settings' && acc.page === 'settings') renderSettings();
+  else if (page === 'settings') { acc.dirty = {}; acc.clear = []; loadSettings(); }
+  acc.page = page;
 });

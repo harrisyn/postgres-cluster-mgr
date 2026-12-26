@@ -13,7 +13,8 @@ function planFlow(box, opts) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(Object.assign({}, opts.body(), extra)),
   });
-  const cancel = () => { box.innerHTML = ''; if (opts.onCancel) opts.onCancel(); };
+  let ran = false;
+  const cancel = () => { box.innerHTML = ''; if (opts.onCancel) opts.onCancel(ran); };
 
   function show(html) { box.innerHTML = html; }
 
@@ -38,15 +39,10 @@ function planFlow(box, opts) {
       </div>`);
   }
 
-  function progress(j) {
-    const chip = { ok: ['chip--ok', 'done'], failed: ['chip--bad', 'stopped'] }[j.state] || ['chip--warn', 'running'];
-    show(`<div class="plan"><div class="plan__head"><span class="plan__title">${j.state === 'ok' ? 'Done' : (j.state === 'failed' ? 'It stopped' : 'Working on it')}</span>
-        <span class="chip ${chip[0]}"><i class="chip__dot"></i>${chip[1]}</span></div>${stepTracker(j)}</div>
-      ${j.error ? `<div class="blocked"><p class="blocked__msg">${esc(j.error)}</p></div>` : ''}
-      ${j.state === 'running' ? '<p class="hint">You can leave this page; it carries on.</p>' : '<div class="actions actions--start"><button type="button" class="btn btn--ghost btn--sm" data-flow="cancel">Close</button></div>'}`);
-  }
+  function progress(j) { show(jobCard(j, 'data-flow="cancel"')); }
 
   function watch(job) {
+    ran = true;
     progress(job);
     const timer = setInterval(async () => {
       let j;
@@ -54,7 +50,8 @@ function planFlow(box, opts) {
       progress(j);
       if (j.state === 'running') return;
       clearInterval(timer);
-      toast(j.state === 'ok' ? 'done' : (j.error || 'it stopped'), j.state === 'ok' ? 'ok' : 'bad');
+      const v = jobVerdict(j);
+      toast(v.toast, v.kind);
       loadActivity();
       if (opts.onDone) opts.onDone(j);
     }, 1200);

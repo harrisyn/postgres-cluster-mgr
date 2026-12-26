@@ -27,7 +27,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 
 | Page | What is on it |
 | --- | --- |
-| Overview | headline numbers, Attention (ranked problems and security findings), a compact architecture tree |
+| Overview | headline numbers, Attention (ranked problems and security findings, each with a button or a link), the way back to Setup, a compact architecture tree |
 | Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with traffic animated. Click any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
 | Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
 | Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
@@ -35,11 +35,11 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Read copies | copies of chosen databases: state, lag, row counts, resync, remove |
 | Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
 | Network | the optional Tailscale network |
-| Setup | readiness checks and the guided build (also `ha-control init`) |
+| Setup | readiness checks and the guided build (also `ha-control init`). In the sidebar until it is complete; after that, **Open the setup** on the Overview |
 | Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key, uploaded server keys |
-| Performance | slow queries, recommendations with a button, what is running now, the largest tables |
-| Settings | everything that isn't bootstrap configuration: caches, sessions, monitoring and alert thresholds, the webhook, the metrics token, the service account, console commands, signing-key pins. Values set in the environment show as locked. |
-| Activity | who signed in and what was attempted, with the outcome; the last 10,000 entries are kept encrypted (`audit.db.enc`), and searchable |
+| Performance | four tabs, each with a count: What to improve (by kind, ten at a time, several at once), Where the time goes, Running now, Largest tables |
+| Settings | a tab per group, sections that fold, a search over all of them: everything that isn't bootstrap configuration: caches, sessions, monitoring and alert thresholds, the webhook, the metrics token, the service account, console commands, signing-key pins. Values set in the environment show as locked. |
+| Activity | who signed in and what was attempted, with the outcome; the last 10,000 entries are kept encrypted (`audit.db.enc`). Filter by kind, result, person and time, search, download as CSV |
 
 **Attention** puts the conditions the control plane can't work around on
 the front page rather than in a log. The two that matter most:
@@ -48,6 +48,22 @@ the front page rather than in a log. The two that matter most:
   because a primary you can't stop may still be taking writes.
 - *`wal_log_hints` is off*: rejoining the old primary after a switch needs
   a full copy rather than a rewind.
+
+**Fixing a warning from the Overview.** Where the saved access is enough,
+the warning has a button. It shows the steps first and runs nothing until
+you confirm:
+
+| Button | What it does |
+| --- | --- |
+| Correct it | records that a server's PostgreSQL runs in a container. Proven by comparing the running instance, not guessed; nothing on the server changes |
+| Allow the check | lets the console's logins read `pg_hba_file_rules`, read only. The check may then list rules worth tightening |
+| Turn it on | sets `wal_log_hints` and restarts PostgreSQL, standbys first; the primary's name is typed to confirm |
+| Set up certificates | puts a certificate from the console's own CA on each server, reloads, and keeps it only if a verified connection works; else the old one goes back |
+| Require TLS 1.2, Use SCRAM from now on | one setting and a reload |
+
+None of them touches `pg_hba.conf`, a login or the replication: on a
+cluster you kept as it was, those stay yours, and the warning links to
+where you can change them.
 
 Every change follows the same shape: a plan that lists every step (the
 destructive ones marked), then a typed confirmation (usually a node name),
@@ -63,8 +79,9 @@ bootstrap.
 ## Setup in detail
 
 The fastest path from a few hosts to a hardened, replicated cluster is
-the **Get started** page (it becomes **Setup** once the cluster is
-built), or `ha-control init` in a terminal. It is one guided path with
+the **Get started** page, or `ha-control init` in a terminal. Once the
+cluster is built it leaves the sidebar, and **Open the setup** on the
+Overview goes back to it. It is one guided path with
 the architecture drawn beside it; each step opens when the one before
 it is done:
 
@@ -773,7 +790,14 @@ does not start with the new one. It then creates the extension in the
 `ha_control` with functions that return column *statistics* (how many
 distinct values, how wide), never the sampled values. Only the monitoring
 and administration logins may call them. Statements that can hold a password
-(`ALTER ROLE` and the like) are left out of the tracking.
+(`ALTER ROLE` and the like) are left out of the tracking. If that last
+setting cannot be saved on a server, the result says so, and the page shows
+"One setting is left" until it is finished; that needs no restart.
+
+**Several at once.** Tick recommendations of the kinds that change one
+table and review them together (25 at most). They run one after the other,
+each checked again right before its turn. Dropping indexes is confirmed by
+typing, for example, `drop 3`.
 
 **Where the numbers come from.** PgDog sends reads to the replicas, so
 queries and index use are added up over every server. If one does not

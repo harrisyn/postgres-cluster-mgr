@@ -43,6 +43,7 @@ import time
 from . import advisor
 from . import history
 from . import provision as pv
+from . import runtimes
 from . import serverstatus
 from . import sqltext
 from . import transport as t
@@ -57,6 +58,11 @@ TEXT_LIMIT = 6000
 
 class PerfError(RuntimeError):
     """A performance operation cannot go ahead."""
+
+
+class Unfinished(RuntimeError):
+    """One step did not work, and the ones after it do not need it. The
+    run carries on, and says at the end that something is left."""
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +134,26 @@ def run_super(node: Node, db: str, sql: str, timeout: int = 60) -> str:
                       timeout=timeout, input=sql).out
 
 
+def _sql_super(node: Node) -> bool:
+    return any(_is_super(node, a) for a in
+               ([False, True] if node.admin_user else [False]))
+
+
+def runtime_steps(nodes: list[Node]) -> list[pv.Step]:
+    """First steps of a plan that works on these servers: correct a node
+    that turns out to run in Docker, so the steps after it reach it."""
+    out = []
+    for n in nodes:
+        found = runtimes.find(n)
+        if found:
+            out.append(pv.Step(
+                f"find PostgreSQL on {n.name}",
+                f"it runs in {runtimes.words(found)}, which was not recorded; "
+                "save that here (nothing on the server changes)",
+                local=lambda n=n, f=found: runtimes.record(n, f)))
+    return out
+
+
 def _ssh_ok(node: Node) -> bool:
     try:
         return t.ssh_reachable(node.host, user=node.ssh_user, key=t._key_for(node))  # noqa: SLF001
@@ -148,6 +174,7 @@ SELECT current_setting('server_version_num')::int AS version,
        pg_is_in_recovery() AS replica,
        current_setting('shared_preload_libraries') AS preload,
        (SELECT source FROM pg_settings WHERE name = 'shared_preload_libraries') AS source,
+       current_setting('{EXT}.track_utility', true) AS utility,
        EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = '{EXT}') AS available,
        (SELECT n.nspname FROM pg_extension e JOIN pg_namespace n
           ON n.oid = e.extnamespace WHERE e.extname = '{EXT}') AS schema"""
@@ -192,6 +219,7 @@ def tracking(cluster: Cluster) -> dict:
         row |= {"loaded": EXT in _libraries(st["preload"]),
                 "available": st["available"], "preload": st["preload"],
                 "fixed": st["source"] == "command line",
+                "utility": st["utility"],
                 "version": st["version"]}
         if n.name == primary.name:
             schema = st["schema"]
@@ -214,6 +242,8 @@ def tracking(cluster: Cluster) -> dict:
     else:
         state = "off"
     return {"state": state, "schema": schema, "nodes": nodes, "databases": dbs,
+            # These still record statements that can hold a password.
+            "unfinished": [x["name"] for x in loaded if x["utility"] == "on"],
             "problems": problems}
 
 
@@ -389,7 +419,7 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
     st = tracking(cluster)
     if st["problems"]:
         raise PerfError("; ".join(st["problems"]))
-    if st["state"] == "on":
+    if st["state"] == "on" and not st["unfinished"]:
         raise PerfError("query tracking is already on")
     down = [x["name"] for x in st["nodes"] if not x["reachable"]]
     if down:
@@ -422,6 +452,11 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
             + ", ".join(f"'{x}'" for x in
                         [*_libraries(by_name[no_ssh[0]]["preload"]), EXT])
             + "; as a superuser, restart PostgreSQL there, and come back")
+    # A server whose library is loaded by now has the setting on by default.
+    private = [n for n in _restart_order(cluster)
+               if by_name[n.name].get("utility") != "off"]
+    p.steps += runtime_steps([n for n in _restart_order(cluster) if n in todo
+                              or (n in private and not _sql_super(n))])
     for n in todo:
         libs = [*_libraries(by_name[n.name]["preload"]), EXT]
         p.steps.append(_configure_step(
@@ -440,23 +475,35 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
                       f"CREATE EXTENSION IF NOT EXISTS {EXT} SCHEMA public;")
         else:
             run_super(primary, "postgres", f"ALTER EXTENSION {EXT} UPDATE;")
+        return "ready"
+
+    refused: set[str] = set()
+
+    def hide_passwords(n: Node) -> str:
         # Statements like ALTER ROLE ... PASSWORD must never be recorded.
-        for n in _restart_order(cluster):
-            try:
-                run_super(n, "postgres", _alter_system(
-                    {f"{EXT}.track_utility": "off"}) + "SELECT pg_reload_conf();\n")
-            except (t.SQLError, t.SSHError) as exc:
-                return (f"created; {n.name} still records utility statements "
-                        f"({str(exc)[:120]})")
-        return "created"
-    p.steps.append(pv.Step(
-        "extension", f"create {EXT} in the postgres database, and leave statements "
-        "that can hold a password out of the tracking", local=extension))
+        try:
+            run_super(n, "postgres", _alter_system(
+                {f"{EXT}.track_utility": "off"}) + "SELECT pg_reload_conf();\n")
+        except (t.SQLError, t.SSHError) as exc:
+            refused.add(n.name)
+            raise Unfinished(
+                f"this setting could not be saved on {n.name}. Its queries are "
+                "recorded and the page works, but a password change made there "
+                f"could be recorded too. The server said: {_reason(exc)}") from exc
+        return "done"
+    if st["state"] != "on":
+        p.steps.append(pv.Step(
+            "query statistics", f"create {EXT} in the postgres database, where the "
+            "counts are read from", local=extension))
+    for n in private:
+        p.steps.append(pv.Step(
+            f"keep passwords out on {n.name}", "leave statements that can hold a "
+            "password out of the recording", local=lambda n=n: hide_passwords(n)))
     for d in st["databases"]:
         if d["ready"]:
             continue
         p.steps.append(pv.Step(
-            f"helper in {d['name']}",
+            f"read access in {d['name']}",
             f"let {' and '.join(readers(cluster))} read column statistics in "
             f"{d['name']} (counts and widths, never the data itself)",
             local=lambda db=d["name"]: run_super(
@@ -467,9 +514,14 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
         end = time.time() + 20
         while True:     # replicas receive the extension a moment later
             now = tracking(cluster)
-            if now["state"] == "on":
+            if now["state"] == "on" and not now["unfinished"]:
                 return "every server is recording its queries"
-            if time.time() > end:
+            if time.time() > end or (now["state"] == "on"
+                                     and set(now["unfinished"]) <= refused):
+                if now["state"] == "on":
+                    raise Unfinished(
+                        "every server is recording its queries, and "
+                        f"{', '.join(now['unfinished'])} still has one setting left")
                 raise PerfError(f"query tracking is {now['state']}, not on")
             time.sleep(2)
     p.steps.append(pv.Step("verify", "check that every server records its queries",
@@ -477,9 +529,22 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
     return p
 
 
+def _reason(exc: Exception) -> str:
+    """What went wrong, without the wrapping, and in words where we know."""
+    text = " ".join(str(exc).split())
+    if "user postgres does not exist" in text:
+        return ("there is no postgres user on it, so PostgreSQL probably runs in a "
+                "container we could not find")
+    return text[:240]
+
+
 def execute(p: pv.Plan, log=print, progress=None) -> dict:
-    """Run a plan whose steps are all local callables."""
-    done = []
+    """Run a plan whose steps are all local callables.
+
+    `Unfinished` marks its step and carries on; anything else stops the
+    run. A run in which nothing worked is a failure, not a warning.
+    """
+    done, left = [], []
     for i, step in enumerate(p.steps, 1):
         log(f"[{i}/{len(p.steps)}] {step.name}: {step.description}")
         started = time.time()
@@ -487,6 +552,12 @@ def execute(p: pv.Plan, log=print, progress=None) -> dict:
             progress(step.name, "running", step.description, None)
         try:
             out = step.local()
+        except Unfinished as exc:
+            left.append(str(exc))
+            if progress:
+                progress(step.name, "warn", str(exc)[:600],
+                         round(time.time() - started, 1))
+            continue
         except Exception as exc:
             if progress:
                 progress(step.name, "failed", str(exc)[:300],
@@ -496,7 +567,9 @@ def execute(p: pv.Plan, log=print, progress=None) -> dict:
             progress(step.name, "ok", out if isinstance(out, str) else "",
                      round(time.time() - started, 1))
         done.append(step.name)
-    return {"status": "ok", "steps": done}
+    if left and not done:
+        raise PerfError(left[0])
+    return {"status": "ok", "steps": done, "unfinished": left}
 
 
 # ---------------------------------------------------------------------------
@@ -794,8 +867,8 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
 # Applying a recommendation
 # ---------------------------------------------------------------------------
 
-def find(cluster: Cluster, db: str, fid: str) -> advisor.Finding:
-    """The recommendation, worked out again from the database as it is now."""
+def current(cluster: Cluster, db: str) -> list[advisor.Finding]:
+    """Every recommendation, from the database as it is now."""
     state = tracking(cluster)
     if db not in [d["name"] for d in state["databases"]]:
         raise PerfError(f"there is no database named {db!r}")
@@ -805,7 +878,12 @@ def find(cluster: Cluster, db: str, fid: str) -> advisor.Finding:
         found += server_findings(cluster, facts["cache_hit"])
     except (t.SQLError, t.SSHError, KeyError):
         pass
-    for f in found:
+    return found
+
+
+def find(cluster: Cluster, db: str, fid: str) -> advisor.Finding:
+    """The recommendation, worked out again from the database as it is now."""
+    for f in current(cluster, db):
         if f.id == fid:
             if f.action is None:
                 raise PerfError("this one is a guide to follow by hand")
@@ -889,6 +967,7 @@ def plan_apply(cluster: Cluster, f: advisor.Finding) -> pv.Plan:
     elif "settings" in f.target:
         restart = bool(f.action and f.action["restart"])
         nodes = _restart_order(cluster)
+        p.steps += runtime_steps(nodes)
         no_ssh = [n.name for n in nodes if not _ssh_ok(n)]
         if no_ssh:
             raise PerfError(f"cannot reach {', '.join(no_ssh)} over SSH to change "
@@ -904,6 +983,62 @@ def plan_apply(cluster: Cluster, f: advisor.Finding) -> pv.Plan:
     else:
         raise PerfError("there is nothing to run for this one")
     return p
+
+
+# What can be done several at a time: nothing here restarts a server, and
+# "nothing uses it" is left out because it is a judgement, one at a time.
+BATCH_KINDS = ("missing-index", "fk-index", "duplicate-index", "invalid-index",
+               "bloat", "analyze", "wraparound")
+BATCH_MAX = 25
+
+
+def plan_batch(cluster: Cluster, db: str, ids: list[str], applied=None) -> tuple[pv.Plan, str | None]:
+    """One plan for several recommendations, and what to type to confirm.
+
+    They run one after the other. Each is worked out again right before
+    its turn, because the one before may have made it pointless: of two
+    indexes that cover for each other, only the first is dropped.
+    """
+    ids = list(dict.fromkeys(ids))
+    if not 1 <= len(ids) <= BATCH_MAX:
+        raise PerfError(f"choose between 1 and {BATCH_MAX}")
+    by_id = {f.id: f for f in current(cluster, db)}
+    gone = [i for i in ids if i not in by_id]
+    if gone:
+        raise PerfError("some of these no longer apply; check again and choose "
+                        "from the current list")
+    chosen = [by_id[i] for i in ids]
+    if any(f.kind not in BATCH_KINDS or f.action is None for f in chosen):
+        raise PerfError("one of these has to be done on its own")
+    primary = cluster.primary_node
+    p = pv.Plan(node=primary.name, host=primary.host,
+                version=int(cluster.pg_version or 0), role="recommendations")
+
+    def one(fid: str) -> str:
+        try:
+            f = find(cluster, db, fid)
+        except PerfError:
+            return "no longer needed, skipped"
+        try:
+            said = [s.local() for s in plan_apply(cluster, f).steps]
+        except (PerfError, t.SQLError, t.SSHError) as exc:
+            raise Unfinished(_reason(exc)) from exc
+        if applied:
+            applied(f)
+        return said[-1] or "done"
+    names: set[str] = set()
+    for f in chosen:
+        name = f.title if f.title not in names else f"{f.title} ({f.id[:4]})"
+        names.add(name)
+        p.steps.append(pv.Step(name, " ".join(f.sql),
+                               local=lambda fid=f.id: one(fid)))
+    drops = sum("drop" in f.target for f in chosen)
+    builds = sum("index" in f.target for f in chosen)
+    if builds:
+        p.warnings.append(f"{builds} index{'es are' if builds > 1 else ' is'} built in "
+                          "the background, one at a time. Tables stay usable; the "
+                          "server is busier until it is done, so a quiet moment is best")
+    return p, (f"drop {drops}" if drops else None)
 
 
 # ---------------------------------------------------------------------------

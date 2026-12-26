@@ -72,7 +72,7 @@ def test_saving_the_topology_keeps_settings_and_secrets(env):
     settings.save({"HA_CONTROL_STATUS_TTL": "9"})
     st.save(store_mod.empty_cluster())
     assert vault.get("loginkey:abc") == b"secret-bytes"
-    assert settings.raw("HA_CONTROL_STATUS_TTL") == "9.0"
+    assert settings.raw("HA_CONTROL_STATUS_TTL") == "9"
 
 
 def test_a_secret_is_never_on_disk_in_the_clear(env):

@@ -129,9 +129,16 @@ NODE_SQL = (
 REPLICATION_SQL = (
     "SELECT application_name, state, "
     "COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), 0)::bigint, "
-    "COALESCE(EXTRACT(EPOCH FROM replay_lag), 0)::float8 "
-    "FROM pg_stat_replication"
+    "COALESCE(EXTRACT(EPOCH FROM replay_lag), 0)::float8, "
+    "COALESCE(host(client_addr), ''), "
+    "EXISTS (SELECT 1 FROM pg_replication_slots s "
+    "WHERE s.active_pid = r.pid AND s.slot_type = 'logical') "
+    "FROM pg_stat_replication r"
 )
+
+# On a standby: is something fetching changes at all. A row is there for
+# any login, even one that may not read its columns.
+RECEIVER_SQL = "SELECT count(*) FROM pg_stat_wal_receiver"
 
 SLOTS_SQL = (
     "SELECT slot_name, active, "
@@ -204,6 +211,58 @@ def _sample_node(node: Node) -> dict:
             "max_connections": maxc, "sync": row.get("sync")}
 
 
+def _place(cluster: Cluster, s: Sample, source: str, rows) -> dict[str, dict]:
+    """Which registered server each connected standby is.
+
+    A standby that this console built says its own name. One that was
+    already there usually calls itself "walreceiver", so it is known by its
+    address, and behind a container's network by being the only one left on
+    both sides. What it calls itself stays in `app`: only a standby that
+    says its own name can be listed in synchronous_standby_names.
+    """
+    from .replfind import _addresses
+    out: dict[str, dict] = {}
+    rest = []
+    expected = [n for n in cluster.nodes if n.name != source]
+    known = {n.name for n in expected}
+    for row in rows:
+        if len(row) < 4:
+            continue
+        try:
+            rep = {"app": row[0], "state": row[1], "lag_bytes": int(row[2] or 0),
+                   "lag_seconds": float(row[3] or 0)}
+        except (TypeError, ValueError):
+            continue
+        logical = len(row) > 5 and row[5] in ("t", "true")
+        if row[0] in known or logical or len(row) < 5:
+            out[row[0]] = rep
+        else:
+            rest.append((rep, row[4]))
+
+    def left() -> list[Node]:
+        return [n for n in expected if n.name not in out
+                and s.nodes.get(n.name, {}).get("in_recovery")]
+
+    unknown = []
+    for rep, addr in rest:
+        at = [n for n in left() if addr and addr in _addresses(n)]
+        same = [a for _, a in rest if a == addr]
+        if len(at) == 1 and len(same) == 1:
+            out[at[0].name] = rep
+        else:
+            unknown.append(rep)
+    following = [r for r in unknown if r["state"] in ("streaming", "catchup")]
+    if len(following) == 1 and len(left()) == 1:
+        node = left()[0]
+        r = t.try_query(node.dsn(), RECEIVER_SQL)
+        if r is not None and str(r.scalar() or "0") != "0":
+            out[node.name] = following[0]
+            unknown.remove(following[0])
+    for rep in unknown:
+        out.setdefault(rep["app"], rep)
+    return out
+
+
 def _sample_copies(cluster: Cluster) -> dict[str, dict]:
     from . import logical
     try:
@@ -232,15 +291,7 @@ def sample(cluster: Cluster, with_disk: bool = False,
     source = cluster.node(writers[0]) if len(writers) == 1 else None
     if source is not None:
         r = t.try_query(source.dsn(), REPLICATION_SQL)
-        for row in (r.rows if r else []):
-            if len(row) < 4:
-                continue
-            try:
-                s.replication[row[0]] = {"state": row[1],
-                                         "lag_bytes": int(row[2] or 0),
-                                         "lag_seconds": float(row[3] or 0)}
-            except (TypeError, ValueError):
-                continue
+        s.replication = _place(cluster, s, source.name, r.rows if r else [])
         r = t.try_query(source.dsn(), SLOTS_SQL)
         for row in (r.rows if r else []):
             if len(row) < 5:

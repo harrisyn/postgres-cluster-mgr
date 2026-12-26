@@ -46,6 +46,7 @@ from . import logical as logical_mod
 from . import credentials as creds_mod
 from . import mesh as mesh_mod
 from . import failover as failover_mod
+from . import fixes as fixes_mod
 from . import autofail as autofail_mod
 from . import discover as discover_mod
 from . import journey as journey_mod
@@ -486,12 +487,11 @@ def assessments(cluster, snap: dict) -> list[dict]:
                 "severity": "warning",
                 "title": f"{node['name']} cannot be rewound after a switch",
                 "detail": (
-                    "wal_log_hints is off and data checksums are off, so "
-                    "pg_rewind cannot find the common divergence point. "
-                    "Demoting the old primary means a full base backup "
-                    "instead of a rewind. Enable "
-                    "wal_log_hints on the primary - it needs a restart - "
-                    "before relying on a role reversal."
+                    "After a switch, the old primary comes back as a "
+                    "standby. Without wal_log_hints it has to be copied "
+                    "again in full, which takes long for a large database. "
+                    "With it, only what changed is copied. Turning it on "
+                    "restarts PostgreSQL once."
                 ),
                 "node": node["name"],
             })
@@ -549,7 +549,8 @@ def assessments(cluster, snap: dict) -> list[dict]:
         })
 
     out += security_assessments(cluster, snap)
-    return out
+    return fixes_mod.annotate(cluster, out, {
+        n["name"] for n in snap["nodes"] if n["reachable"]})
 
 
 def security_assessments(cluster, snap: dict) -> list[dict]:
@@ -678,6 +679,10 @@ class ActivityLog:
 
     def attach(self, db) -> None:
         self.db = db
+        db.conn.create_function("kind_of", 1, history_mod.audit_kind,
+                                deterministic=True)
+        db.conn.create_function("result_of", 1, history_mod.audit_result,
+                                deterministic=True)
         rows = db.read("SELECT at, actor, action, outcome, detail FROM audit "
                        "ORDER BY id DESC LIMIT ?", (self._limit,))
         with self._lock:
@@ -731,6 +736,58 @@ class ActivityLog:
         keys = ("id", "at", "actor", "action", "outcome", "detail")
         return {"entries": [dict(zip(keys, r)) for r in rows[:limit]],
                 "next": rows[limit - 1][0] if len(rows) > limit else None}
+
+    def search(self, page: int = 1, size: int = 25, text: str = "",
+               kind: str = "", result: str = "", actor: str = "",
+               since: str = "") -> dict:
+        """One page of the log, newest first, and how many of each kind
+        there are with the other filters as they stand."""
+        size = min(max(size, 1), 1000)
+        rows = self._matching(text, result, actor, since)
+        counts = {k: 0 for k in history_mod.KINDS}
+        for r in rows:
+            counts[r["kind"]] = counts.get(r["kind"], 0) + 1
+        everything = len(rows)
+        if kind:
+            rows = [r for r in rows if r["kind"] == kind]
+        pages = max(1, -(-len(rows) // size))
+        page = min(max(page, 1), pages)
+        return {"entries": rows[(page - 1) * size:page * size],
+                "page": page, "pages": pages, "total": len(rows),
+                "all": everything, "counts": counts,
+                "failed": sum(r["result"] == "bad" for r in rows),
+                "actors": self._actors()}
+
+    def _actors(self) -> list[str]:
+        if self.db is None:
+            return sorted({e["actor"] for e in self.entries()})
+        return [r[0] for r in self.db.read(
+            "SELECT DISTINCT actor FROM audit ORDER BY actor LIMIT 50")]
+
+    def _matching(self, text: str, result: str, actor: str, since: str) -> list[dict]:
+        text = text.lower()
+        if self.db is None:
+            return [e | {"kind": history_mod.audit_kind(e["action"]),
+                         "result": history_mod.audit_result(e["outcome"])}
+                    for e in self.entries()
+                    if (not actor or e["actor"] == actor)
+                    and (not since or e["at"] >= since)
+                    and (not result or history_mod.audit_result(e["outcome"]) == result)
+                    and (not text or text in " ".join(
+                        (e["actor"], e["action"], e["outcome"], e["detail"])).lower())]
+        cond, args = ["1"], []
+        for sql, val in (("actor = ?", actor), ("at >= ?", since),
+                         ("result_of(outcome) = ?", result),
+                         ("instr(lower(actor || ' ' || action || ' ' || outcome "
+                          "|| ' ' || detail), ?) > 0", text)):
+            if val:
+                cond.append(sql)
+                args.append(val)
+        keys = ("id", "at", "actor", "action", "outcome", "detail", "kind", "result")
+        return [dict(zip(keys, r)) for r in self.db.read(
+            "SELECT id, at, actor, action, outcome, detail, kind_of(action), "
+            "result_of(outcome) FROM audit WHERE " + " AND ".join(cond)
+            + " ORDER BY id DESC", args)]
 
     def entries(self) -> list[dict]:
         with self._lock:
@@ -1275,6 +1332,12 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
             if path == "/api/pooler/deploy":
                 self._api_pooler_deploy()
                 return
+            if path == "/api/fix/plan":
+                self._api_fix_plan()
+                return
+            if path == "/api/fix/run":
+                self._api_fix_run()
+                return
             if path == "/api/perf/enable/plan":
                 self._api_perf_enable_plan()
                 return
@@ -1711,6 +1774,24 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         except ValueError:
             before = 0
         log = self.server.activity
+        if "page" in query:
+            def one(key: str) -> str:
+                return (query.get(key) or [""])[0][:200]
+            try:
+                page = int(one("page") or 1)
+                size = int(one("size") or 25)
+                days = float(one("days") or 0)
+            except ValueError:
+                self._error(400, "page, size and days have to be numbers")
+                return
+            since = ""
+            if 0 < days < 3650:
+                since = time.strftime("%Y-%m-%dT%H:%M:%S",
+                                      time.gmtime(time.time() - days * 86400))
+            self._json(200, log.search(page, size, text, one("kind"), one("result"),
+                                       one("actor"), since)
+                       | {"durable": bool(log.db and log.db.durable)})
+            return
         if text or before:
             self._json(200, log.page(before or None, text=text)
                        | {"durable": bool(log.db and log.db.durable)})
@@ -2210,7 +2291,7 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
                        if cluster and cluster.pooler else None),
             "configured": bool(cluster and cluster.is_set_up),
             "adopted": bool(cluster and cluster.is_set_up
-                            and cluster.sslmode != "verify-full"),
+                            and not cluster.hardened),
             "read_only": self.server.read_only,
             "error": load_error,
         })
@@ -2232,7 +2313,12 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         self.server.last_scan_pgdog = list(out.get("pgdog") or [])
         self.server.activity.add(
             sess.username or "operator", "setup scan", "ok",
-            f"read {len(out['servers'])} server(s): {out['state']}")
+            f"read {len(out['servers'])} server(s): "
+            + {"found_primary": "found the main database",
+               "ask_which": "more than one database could be the main one",
+               "only_replicas": "only standby copies found",
+               "unreachable": "could not sign in",
+               "none": "no PostgreSQL yet"}.get(out["state"], out["state"]))
         self._json(200, out)
 
     def _api_setup_primary(self) -> None:

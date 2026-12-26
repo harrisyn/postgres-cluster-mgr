@@ -33,7 +33,10 @@ def wanted(cluster: Cluster, sample) -> dict[str, str]:
         ready = sorted(
             n.name for n in cluster.replicas
             if n.name not in (cluster.fenced or [])
-            and (sample.replication.get(n.name) or {}).get("state") == "streaming")
+            and (rep := sample.replication.get(n.name) or {}).get("state") == "streaming"
+            # PostgreSQL matches the name the standby gives itself. Listing
+            # one that says something else would make every write wait.
+            and rep.get("app", n.name) == n.name)
         if ready:
             names = ", ".join(f'"{v.node_name(x)}"' for x in ready)
             out[writers[0]] = f"ANY 1 ({names})"
