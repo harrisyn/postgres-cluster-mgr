@@ -53,9 +53,8 @@ def client_tls_findings(cluster: Cluster) -> list[dict]:
         f"Connections use sslmode={cluster.sslmode}: encrypted when the "
         "server offers TLS, but nothing proves the server is the one it "
         "claims to be, so anyone on the path can impersonate it and collect "
-        "the password. Issue node certificates with 'ha-control tls issue "
-        "--all', install them, then set tls.sslmode: verify-full and "
-        "tls.root_cert (or HA_CONTROL_PG_SSLMODE / HA_CONTROL_PG_SSLROOTCERT).",
+        "the password. Giving each server a certificate from this cluster's "
+        "own authority closes that; it needs no restart.",
         None)]
 
 
@@ -146,12 +145,20 @@ def audit_node(node: Node) -> list[dict]:
         out.append(_finding(
             f"hba-unreadable-{node.name}",
             f"pg_hba.conf on {node.name} could not be audited",
-            "Reading pg_hba_file_rules needs a superuser, or: GRANT SELECT "
-            "ON pg_hba_file_rules TO ha_admin; GRANT EXECUTE ON FUNCTION "
-            "pg_hba_file_rules() TO ha_admin;", node.name, "low"))
+            "pg_hba.conf decides who may connect. This console's login "
+            f"({node.admin_user or node.superuser}) may not read it yet, so weak "
+            "rules in it would go unnoticed.", node.name, "low"))
     else:
-        out += hba_findings(node.name, rules.dicts())
+        # One warning with many lines, not many warnings.
+        out += [f | {"group": f"hba-{node.name}",
+                     "group_title": f"{node.name}'s access rules can be tightened"}
+                for f in hba_findings(node.name, rules.dicts())]
     return out
+
+
+def forget() -> None:
+    """Something was fixed: the next audit looks again."""
+    _CACHE.clear()
 
 
 def audit(cluster: Cluster, reachable: set[str] | None = None,

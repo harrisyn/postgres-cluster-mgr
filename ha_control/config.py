@@ -293,13 +293,24 @@ class Cluster:
     sync: dict = field(default_factory=dict)
     # What the guided setup was told: {"chosen": {"node", "port", "name"}}
     # is the main database when it could not be told apart, and
-    # {"adopted": true} a cluster taken on as it is, with nothing changed.
+    # {"adopted": true} a cluster taken on as it is, with nothing changed,
+    # and {"tls_only": true} one that got our certificates and nothing else.
     setup: dict = field(default_factory=dict)
+
+    @property
+    def hardened(self) -> bool:
+        """Built by the setup: our roles, our pg_hba.conf, our certificates.
+
+        verify-full alone does not say so. An adopted cluster can have had
+        only its certificates replaced (`fixes.py`), which marks it
+        "tls_only"; its access rules and replication are still its own.
+        """
+        return self.sslmode == "verify-full" and not self.setup.get("tls_only")
 
     @property
     def is_set_up(self) -> bool:
         """Built (hardened) by the setup, or adopted as it is."""
-        return bool(self.pg_version and (self.sslmode == "verify-full"
+        return bool(self.pg_version and (self.hardened
                                          or self.setup.get("adopted")))
 
     def node(self, name: str) -> Node:

@@ -10,7 +10,9 @@ from __future__ import annotations
 import urllib.parse
 
 from . import config as cfg
+from . import fixes
 from . import perf
+from . import security
 from . import transport
 
 
@@ -51,7 +53,7 @@ class PerfRoutes:
                    | {"restart": restart})
 
     def _run_perf(self, sess, action: str, target: str, what: str, plan,
-                  detail: str = "", undo: list | None = None) -> None:
+                  detail: str = "", undo: list | None = None, after=None) -> None:
         actor = sess.username or "operator"
 
         def run(job):
@@ -64,7 +66,11 @@ class PerfRoutes:
             except Exception as exc:  # noqa: BLE001
                 self.server.activity.add(actor, what, "failed", str(exc))
                 raise
-            self.server.activity.add(actor, what, "ok", detail)
+            left = out.get("unfinished") or []
+            self.server.activity.add(actor, what, "partial" if left else "ok",
+                                     " ".join([*left, detail]).strip())
+            if after:
+                after()
             return out | {"undo": undo or []}
         self._json(202, self.server.jobs.submit(action, target, run).view())
 
@@ -92,9 +98,20 @@ class PerfRoutes:
         f = perf.find(cluster, str(data.get("db") or ""), str(data.get("id") or ""))
         return cluster, f, perf.plan_apply(cluster, f)
 
+    @staticmethod
+    def _ids(data: dict) -> list[str]:
+        ids = data.get("ids")
+        return [str(x)[:64] for x in ids[:100]] if isinstance(ids, list) else []
+
     def _api_perf_plan(self) -> None:
         self._require_session_and_csrf()
-        cluster, f, plan = self._finding(self._read_json())
+        data = self._read_json()
+        if self._ids(data):
+            plan, confirm = perf.plan_batch(cfg.load(), str(data.get("db") or ""),
+                                            self._ids(data))
+            self._json(200, self._plan_view(plan, confirm))
+            return
+        cluster, f, plan = self._finding(data)
         self._json(200, self._plan_view(plan, perf.confirm_text(cluster, f))
                    | {"finding": f.view()})
 
@@ -103,6 +120,9 @@ class PerfRoutes:
         if sess is None:
             return
         data = self._read_json()
+        if self._ids(data):
+            self._perf_batch(sess, data)
+            return
         cluster, f, plan = self._finding(data)
         if not self._confirmed(data, perf.confirm_text(cluster, f)):
             return
@@ -111,6 +131,47 @@ class PerfRoutes:
                        f.title, plan,
                        " ".join(f.sql) + (f" Undo: {' '.join(f.undo)}"
                                           if f.undo else ""), f.undo)
+
+    def _perf_batch(self, sess, data: dict) -> None:
+        actor = sess.username or "operator"
+
+        def applied(f) -> None:     # one entry each, with its way back
+            self.server.activity.add(
+                actor, f.title, "ok", " ".join(f.sql)
+                + (f" Undo: {' '.join(f.undo)}" if f.undo else ""))
+        cluster, db = cfg.load(), str(data.get("db") or "")
+        plan, confirm = perf.plan_batch(cluster, db, self._ids(data), applied)
+        if not self._confirmed(data, confirm):
+            return
+        n = len(plan.steps)
+        self._run_perf(sess, "perf-batch", db,
+                       f"{n} recommendation{'s' if n > 1 else ''} -> {db}", plan)
+
+    # -- the fixes on the Overview page ----------------------------------
+
+    def _fix(self, data: dict):
+        cluster = cfg.load()
+        return cluster, *fixes.plan(cluster, str(data.get("id") or "")[:200])
+
+    def _api_fix_plan(self) -> None:
+        self._require_session_and_csrf()
+        _cluster, plan, confirm = self._fix(self._read_json())
+        self._json(200, self._plan_view(plan, confirm))
+
+    def _api_fix_run(self) -> None:
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        cluster, plan, confirm = self._fix(data)
+        if not self._confirmed(data, confirm):
+            return
+
+        def after() -> None:
+            security.forget()
+            self.server.cached_snapshot(force=True)
+        self._run_perf(sess, "fix", cluster.primary, f"fix -> {plan.role}", plan,
+                       after=after)
 
     def _api_perf_stop(self) -> None:
         sess = self._mutating()

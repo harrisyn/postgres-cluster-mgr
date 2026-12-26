@@ -302,8 +302,8 @@ Step 1 (**Check the basics**) tells you what is still missing:
 | The control plane has an SSH key for every node | finish step 7 for each server |
 | A certificate authority exists | nothing to do: Setup creates one |
 
-The sidebar pages are Get started (Setup once the cluster is built),
-Overview, Architecture, Servers, Replication, Read copies, Monitoring,
+The sidebar pages are Get started (until the cluster is built; then you
+reach Setup from the Overview), Overview, Architecture, Servers, Replication, Read copies, Monitoring,
 Performance, Network, Credentials, Activity and Settings.
 Anything in **Settings** asks for your password again before it saves.
 

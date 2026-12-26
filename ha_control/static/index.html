@@ -107,7 +107,7 @@
     </div>
     <nav class="nav">
       <p class="nav__group">Cluster</p>
-      <a class="nav__item" href="#/setup" data-nav="setup"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span id="nav-setup-label">Get started</span><span class="nav__badge" id="badge-setup" hidden></span></a>
+      <a class="nav__item" id="nav-setup" href="#/setup" data-nav="setup" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="2.5"/></svg><span id="nav-setup-label">Get started</span><span class="nav__badge" id="badge-setup" hidden></span></a>
       <a class="nav__item" href="#/overview" data-nav="overview"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span>Overview</span><span class="nav__badge" id="badge-overview" hidden></span></a>
       <a class="nav__item" href="#/architecture" data-nav="architecture"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="1.5" width="5" height="3.5" rx="1"/><rect x="1.5" y="11" width="4.5" height="3.5" rx="1"/><rect x="10" y="11" width="4.5" height="3.5" rx="1"/><path d="M8 5v3M3.75 11V8h8.5v3"/></svg><span>Architecture</span><span class="nav__badge" id="badge-architecture" hidden></span></a>
       <a class="nav__item" href="#/servers" data-nav="servers"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></svg><span>Servers</span><span class="nav__badge" id="badge-servers" hidden></span></a>
@@ -154,10 +154,11 @@
       <section class="panel panel--attention" id="panel-attention" hidden>
         <div class="panel__head">
           <h2 class="panel__title">Attention</h2>
-          <p class="panel__note">Conditions the control plane cannot work around</p>
+          <p class="panel__note" id="attention-note"></p>
         </div>
         <div class="notices" id="notices"></div>
       </section>
+      <section class="panel setupstrip" id="overview-setup" hidden></section>
       <section class="panel" id="panel-cluster">
         <div class="panel__head">
           <h2 class="panel__title">Topology</h2>
@@ -283,14 +284,15 @@
 
     <div class="page" data-page="performance" hidden>
       <div id="perf-top"></div>
-      <section class="panel">
+      <div id="perf-tabs"></div>
+      <section class="panel" data-perf-tab="improve">
         <div class="panel__head">
           <h2 class="panel__title">What to improve</h2>
           <p class="panel__note">Most useful first. Nothing changes until you confirm it</p>
         </div>
         <div class="panel__body" id="perf-findings"></div>
       </section>
-      <section class="panel">
+      <section class="panel" data-perf-tab="queries" hidden>
         <div class="panel__head">
           <h2 class="panel__title">Where the time goes</h2>
           <p class="panel__note">Your queries, added up over every server</p>
@@ -298,16 +300,17 @@
         </div>
         <div class="panel__body" id="perf-queries"></div>
       </section>
-      <section class="panel">
+      <section class="panel" data-perf-tab="running" hidden>
         <div class="panel__head">
           <h2 class="panel__title">Running now</h2>
           <p class="panel__note">On all databases; updates by itself</p>
         </div>
         <div class="panel__body" id="perf-live"></div>
       </section>
-      <section class="panel">
+      <section class="panel" data-perf-tab="tables" hidden>
         <div class="panel__head">
           <h2 class="panel__title">Largest tables</h2>
+          <p class="panel__note">The 50 that take the most space</p>
         </div>
         <div class="panel__body" id="perf-tables"></div>
       </section>
@@ -420,10 +423,13 @@
     </div>
 
     <div class="page" data-page="settings" hidden>
+      <div id="settings-tabs"></div>
       <section class="panel" id="panel-settings">
         <div class="panel__head">
           <h2 class="panel__title">Settings</h2>
-          <p class="panel__note">Kept encrypted in the store. A value set in the environment wins and is locked here</p>
+          <p class="panel__note" id="settings-note">Kept encrypted in the store. A value set in the environment wins and is locked here</p>
+          <button type="button" class="btn btn--ghost btn--sm" id="settings-fold">Open all</button>
+          <input class="field__input" id="settings-search" type="search" placeholder="Find a setting" aria-label="Find a setting" style="width:200px">
         </div>
         <div class="panel__body" id="settings-body"></div>
       </section>
@@ -461,10 +467,18 @@
         <div class="panel__head">
           <h2 class="panel__title">Activity</h2>
           <p class="panel__note" id="activity-note">Operations performed through this console</p>
-          <input class="field__input" id="activity-search" type="search" placeholder="Search" aria-label="Search the activity log" style="width:200px">
+          <button type="button" class="btn btn--secondary btn--sm" id="act-download" title="What the filters show, as a spreadsheet">Download</button>
         </div>
-        <div class="log" id="log"></div>
-        <div class="actions actions--start" style="padding:0 20px 15px" id="activity-more" hidden><button type="button" class="btn btn--ghost btn--sm" id="btn-activity-more">Show older</button></div>
+        <div class="act__filters">
+          <input class="field__input" id="activity-search" type="search" placeholder="Search a server, a person, a word" aria-label="Search the activity log">
+          <select class="field__input" id="act-result" aria-label="How it went"><option value="">Any result</option><option value="bad">Did not work, or critical</option><option value="note">Warnings</option><option value="good">Worked</option></select>
+          <select class="field__input" id="act-actor" aria-label="Who"><option value="">Anyone</option></select>
+          <select class="field__input" id="act-days" aria-label="When"><option value="">Any time</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
+          <button type="button" class="btn btn--ghost btn--sm" id="act-clear" hidden>Clear</button>
+        </div>
+        <div id="act-kinds" class="act__kinds"></div>
+        <div id="act-list" class="act"></div>
+        <div id="act-pager" class="act__pager"></div>
       </section>
     </div>
 
@@ -488,6 +502,8 @@
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
 <script src="/static/app.js"></script>
+<script src="/static/tabs.js"></script>
+<script src="/static/activity.js"></script>
 <script src="/static/arch.js"></script>
 <script src="/static/access.js"></script>
 <script src="/static/flow.js"></script>
