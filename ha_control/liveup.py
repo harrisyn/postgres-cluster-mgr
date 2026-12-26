@@ -318,10 +318,10 @@ def assess(cluster: Cluster, node: Node, f: dict, to: int) -> dict:
         if s["su"] != "postgres":
             add("block", f"The superuser is called {s['su']}, not postgres")
         for k, val in h.items():
-            if k.startswith("cluster_") and val.startswith(f"{to}/{node.pg_cluster}/"):
+            if to > old and k.startswith("cluster_") and val.startswith(f"{to}/{node.pg_cluster}/"):
                 add("block", f"There is already a PostgreSQL {to} called "
                     f"{node.pg_cluster} on this server", "Remove it with "
-                    f"pg_dropcluster if nothing uses it.")
+                    "pg_dropcluster, if you are sure nothing uses it.")
     # -- room
     free, data = int(h.get("free") or 0), int(s["bytes"] or 0)
     for m in METHODS:
@@ -1266,6 +1266,12 @@ ACTIONS = {"prepare": "start the upgrade", "switch": "switch over", "back": "go 
 
 def plan(cluster: Cluster, act: str, data: dict, save) -> tuple[pv.Plan, str | None]:
     """The plan for one action, and the word to type for it."""
+    p, word = _plan(cluster, act, data, save)
+    p.warnings = [w[:1].upper() + w[1:] for w in p.warnings]
+    return p, word
+
+
+def _plan(cluster: Cluster, act: str, data: dict, save) -> tuple[pv.Plan, str | None]:
     if act == "prepare":
         to = data.get("to")
         if not str(to or "").isdigit():
@@ -1300,11 +1306,18 @@ def view(cluster: Cluster) -> dict:
         keep = ("node", "old", "new", "method", "phase", "runtime", "image", "started",
                 "ready_at", "result", "retired", "old_volume", "old_bind", "managed_by", "dir",
                 "service", "copying", "going")
+        waiting = u.get("standbys") or (
+            {} if u.get("phase") in ("switched", "returned") else
+            {n.name: {"state": "old"} for n in _others(cluster, u["node"])})
         out["upgrade"] = {k: u.get(k) for k in keep} | {
-            "standbys": {n: c.get("state") for n, c in (u.get("standbys") or {}).items()
+            "standbys": {n: c.get("state") for n, c in waiting.items()
                          if cluster.has_node(n)}}
-        if u.get("managed_by") and u.get("target"):
-            bind = bool(u.get("bind"))
-            out["upgrade"]["snippet"] = recreate.snippet(
-                u["image"], u["bind"] if bind else u["volume"], u["target"], bind)
+        # What each Compose file, or Dokploy, has to say from now on.
+        out["upgrade"]["snippets"] = [
+            {"node": n, "by": c["managed_by"], "service": c["service"],
+             "text": recreate.snippet(c["image"], c.get("bind") or c["volume"], c["target"],
+                                      bool(c.get("bind")))}
+            for n, c in [(u["node"], u), *(u.get("standbys") or {}).items()]
+            if c.get("managed_by") and c.get("target") and cluster.has_node(n)
+            and (c is u or c.get("state") == "new")]
     return out

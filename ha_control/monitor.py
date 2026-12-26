@@ -497,7 +497,7 @@ def evaluate(s: Sample, th: Thresholds, today: dt.date | None = None) -> list[Al
                 + ("is past end of life" if left < 0 else
                    f"reaches end of life in {left} days"),
                 f"End of life {s.eol['eol']}: no security fixes after it. "
-                "Upgrade side by side from the Setup view."))
+                "The Upgrades page moves it to a newer version."))
     return out
 
 

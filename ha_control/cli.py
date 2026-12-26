@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import config as cfg
-from . import advisor, backup, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replfind, replicas, replication, security, upgrade
+from . import advisor, backup, liveup, logical, onboarding, ops, perf, pgdog, pki, provision, removal, replfind, replicas, replication, security, upgrade
 from . import transport as t
 from . import validate as v
 from .config import ConfigError
@@ -819,8 +819,7 @@ def cmd_adopt(args) -> int:
     print("  Choose one:")
     print(f"    keep {a.major}:  ha-control adopt --node {d.node} --maintain --yes")
     if a.majors_behind:
-        print(f"    upgrade:  ha-control upgrade --node {d.node} --to "
-              f"{a.latest_major}")
+        print(f"    upgrade:  ha-control upgrade check --to {a.latest_major}")
     print()
     if args.maintain:
         if not args.yes:
@@ -834,22 +833,99 @@ def cmd_adopt(args) -> int:
     return 0
 
 
+def _save_cluster(args):
+    """Change the topology where it is kept, one change at a time."""
+    from . import store as store_mod
+
+    def save(change):
+        store = store_mod.get_store()
+        if store is not None:
+            store.mutate(change)
+        else:
+            cluster = cfg.load(args.config)
+            change(cluster)
+            cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
+        return cfg.load(args.config)
+    return save
+
+
+def _upgrade_check(cluster, args) -> int:
+    r = liveup.check(cluster, args.to, args.image)
+    print(BOLD(f"\n  {r['node']}: PostgreSQL {r['version']} to {r['to']}\n"))
+    for i in r["items"]:
+        mark = {"block": RED("  x"), "warn": YELLOW("  !"), "ok": GREEN("  ok")}[i["level"]]
+        print(f"{mark} {i['title']}")
+        if i["detail"] and i["level"] != "ok":
+            print(DIM(f"     {i['detail']}"))
+    names = {"live": "while everything keeps running", "pause": "with a pause"}
+    print()
+    for way, w in r["ways"].items():
+        print(f"  --method {way:<6} {names[way]}: "
+              + (GREEN("possible") if w["ok"] else RED("not possible")))
+    print()
+    return 0 if r["best"] else 1
+
+
+def _upgrade_status(cluster) -> int:
+    v = liveup.view(cluster)
+    u = v["upgrade"]
+    if not u:
+        print(f"\n  No upgrade under way. {v['primary']} runs PostgreSQL {v['version']}.")
+        newest = max(v["versions"])
+        print("  That is the newest one.\n" if v["version"] == newest else
+              f"  Start with: ha-control upgrade check --to {newest}\n")
+        return 0
+    print(BOLD(f"\n  {u['node']}: PostgreSQL {u['old']} to {u['new']}, {u['phase']}"))
+    if u["result"]:
+        print(f"  writes waited {u['result']['seconds']} seconds at the switch")
+    if u["phase"] == "ready" and u["method"] == "live":
+        st = liveup.status(cluster)
+        print(f"  {st['ready']} of {st['tables']} tables are copied, "
+              f"{human_bytes(st['lag'])} behind")
+    for name, how in u["standbys"].items():
+        print(f"  {name}: " + ("on the new version" if how == "new" else "has to be rebuilt"))
+    for s in u.get("snippets", []):
+        print(YELLOW(f"\n  In the {'stack' if s['by'] == 'swarm' else 'Compose'} file of "
+                     f"{s['service']}, from now on:"))
+        print("\n".join("    " + x for x in s["text"].splitlines()))
+    print()
+    return 0
+
+
 def cmd_upgrade(args) -> int:
     cluster = cfg.load(args.config)
-    p = upgrade.plan(cluster, args.node, args.to, method=args.method,
-                     detach_replicas=args.detach_replicas)
+    act = args.action
+    if act == "status":
+        return _upgrade_status(cluster)
+    if act in ("check", "prepare") and not args.to:
+        print(RED("\n  Say which version: --to 18\n"))
+        return 2
+    if act == "check":
+        return _upgrade_check(cluster, args)
+    p, word = liveup.plan(cluster, act, {"to": args.to, "method": args.method,
+                                         "image": args.image, "name": args.name},
+                          _save_cluster(args))
     print()
-    for line in p.render().splitlines():
-        print(f"  {line}")
+    for w in p.warnings:
+        print(YELLOW(f"  ! {w}"))
+    for i, s in enumerate(p.steps, 1):
+        print(f"  {i}. {s.name}: {s.description}")
     if not args.yes:
-        print(BOLD("\n  Dry run. Re-run with --yes to do it.\n"))
+        print(BOLD("\n  Nothing has been done yet. To do it, add --yes"
+                   + (f" --confirm {word}" if word else "") + "\n"))
         return 0
+    if word and args.confirm != word:
+        print(RED(f"\n  Type the name to go ahead: --confirm {word}\n"))
+        return 2
     print()
-    result = upgrade.execute(cluster, p, log=lambda m: print(DIM(f"  {m}")))
-    cfg.dump(cluster, args.config or cfg.DEFAULT_CONFIG_PATH)
-    print(GREEN(f"\n  {result['node']} runs PostgreSQL {result['to']}."))
-    print(f"  Next: {result['next']}\n")
-    return 0
+
+    def progress(name, how, detail, seconds):
+        colour = {"ok": GREEN, "failed": RED, "warn": YELLOW}.get(how, DIM)
+        print(colour(f"  {name}: {detail}"))
+    out = perf.execute(p, log=lambda m: None, progress=progress)
+    print(YELLOW("\n  Done, with something left to look at.\n") if out["unfinished"]
+          else GREEN("\n  Done.\n"))
+    return 1 if out["unfinished"] else 0
 
 
 def cmd_upgrade_rollback(args) -> int:
@@ -1172,25 +1248,30 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true")
     s.set_defaults(func=cmd_adopt)
 
-    s = sub.add_parser("upgrade", help="upgrade a node's major version side by side")
-    s.add_argument("--node", required=True)
-    s.add_argument("--to", required=True, type=int, help="the target major")
-    s.add_argument("--method", choices=upgrade.METHODS, default="upgrade",
-                   help="upgrade (copy, default), clone (reflinks) or dump")
-    s.add_argument("--detach-replicas", action="store_true",
-                   help="accept that replicas must be rebuilt afterwards")
-    s.add_argument("--yes", action="store_true")
+    s = sub.add_parser("upgrade", help="move the primary to a newer major version: check, "
+                                       "prepare, switch, standby, finish (or back, cancel)")
+    s.add_argument("action", nargs="?", default="status",
+                   choices=["status", "check", *liveup.ACTIONS])
+    s.add_argument("name", nargs="?", help="the standby to rebuild (standby)")
+    s.add_argument("--to", type=int, help="the target major (check, prepare)")
+    s.add_argument("--method", choices=liveup.METHODS,
+                   help="live: copy while everything keeps running (default where "
+                        "possible); pause: copy at the switch")
+    s.add_argument("--image", help="the image of the new version, for a container")
+    s.add_argument("--yes", action="store_true", help="actually do it")
+    s.add_argument("--confirm", help="the primary's name, typed out")
     s.set_defaults(func=cmd_upgrade)
 
     s = sub.add_parser("upgrade-rollback",
-                       help="go back to the old cluster after an upgrade")
+                       help="go back after an upgrade that was part of the setup")
     s.add_argument("--node", required=True)
     s.add_argument("--from", dest="old", required=True, type=int)
     s.add_argument("--yes", action="store_true")
     s.set_defaults(func=cmd_upgrade_rollback)
 
     s = sub.add_parser("upgrade-finalize",
-                       help="drop the old cluster (ends the rollback)")
+                       help="drop the old cluster after an upgrade that was part "
+                            "of the setup (ends the rollback)")
     s.add_argument("--node", required=True)
     s.add_argument("--from", dest="old", required=True, type=int)
     s.add_argument("--confirm", help="the node name, typed out")

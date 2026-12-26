@@ -1464,6 +1464,25 @@ a.btn { text-decoration: none; }
 .notice__flow .plan, .notice__flow .confirm { background: #fff; }
 .notice__list { margin-top: 2px; }
 
+/* Upgrades */
+.up__h { margin: 22px 0 10px; font-size: 14px; font-weight: 600; color: var(--text); }
+.up__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.pf__more .up__list { margin-top: 10px; }
+.up__item { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; font-size: 13px; line-height: 1.55; color: var(--text-2); }
+.up__item b { font-weight: 600; font-size: 14px; color: var(--text); overflow-wrap: anywhere; }
+.up__item p { margin: 0; overflow-wrap: anywhere; }
+.up__icon { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 11px; font-weight: 700; background: var(--green-50); color: var(--green-800); }
+.up__item--warn .up__icon { background: var(--yellow-50); color: var(--yellow-900); }
+.up__item--block .up__icon { background: #fff; color: var(--red-600); }
+.choice.is-off { opacity: .6; cursor: default; }
+.up__form { max-width: 640px; }
+#upgrade-body .actions .hint { margin: 0; }
+#upgrade-body [hidden] { display: none; }
+.up__steps .jstep:first-child { padding-top: 0; }
+#upgrade-body > .saybox + .up__steps, #upgrade-body > .notice + .up__steps { margin-top: 20px; }
+#upgrade-body > .notice { margin-top: 12px; }
+.up__back { padding-top: 15px; border-top: 1px solid var(--border); }
+
 /* ------------------------------------------------------------- phones -- */
 /* Last in the file, so these win over the wide layouts above. */
 
@@ -1507,6 +1526,8 @@ a.btn { text-decoration: none; }
   .setsec > summary { flex-wrap: wrap; }
   .setupstrip:not([hidden]), .notice__row { flex-direction: column; align-items: stretch; gap: 10px; }
   .setupstrip .btn { align-self: flex-start; }
+
+  .up__steps .jstep__body { padding-left: 0; }
 
   /* iOS zooms the page into any field with smaller text. */
   .field__input, .cmd__input { font-size: 16px; }

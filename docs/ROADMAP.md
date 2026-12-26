@@ -164,6 +164,15 @@ data with logical replication, and configures PgDog's sharded routing.
 Every shard keeps the same failover, fencing and monitoring as a
 single cluster does today.
 
+## Upgrades with almost no downtime
+
+✅ The Upgrades page and `ha-control upgrade`: a live copy next to the old
+version, on a server, in Docker and in Swarm, with checks first, a switch of
+seconds, a way back, and standbys rebuilt afterwards (`liveup.py`).
+
+Next: PostgreSQL that was not installed from Debian packages, and moving a
+Swarm service to another server on the way.
+
 ## Later: cloud providers
 
 ✅ **DigitalOcean and Hetzner.** With a key of yours the console shows

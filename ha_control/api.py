@@ -61,6 +61,7 @@ from .api_access import AccessRoutes
 from .api_backup import BackupRoutes
 from .api_cloud import CloudRoutes
 from .api_perf import PerfRoutes
+from .api_upgrade import UpgradeRoutes
 from . import backup as backup_mod
 from . import cloud as cloud_mod
 from . import cloudapi as cloudapi_mod
@@ -661,6 +662,11 @@ class JobRegistry:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def running(self, action: str) -> Job | None:
+        with self._lock:
+            return next((j for j in self._jobs.values()
+                         if j.action == action and j.state == "running"), None)
+
 
 class ActivityLog:
     """Who did what, when - without a credential in sight.
@@ -871,7 +877,7 @@ class Server(ThreadingHTTPServer):
         return servers
 
 
-class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
+class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes,
               BaseHTTPRequestHandler):
     server_version = "ha-control"
     sys_version = ""
@@ -1177,6 +1183,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         if path == "/api/backup":
             self._api_backup()
             return
+        if path == "/api/upgrade":
+            self._api_upgrade(query)
+            return
         if path == "/api/replication/sync-mode":
             self._api_sync_mode()
             return
@@ -1364,6 +1373,15 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
                 if route is not None:
                     route()
                     return
+            if path == "/api/upgrade/check":
+                self._api_upgrade_check()
+                return
+            if path == "/api/upgrade/plan":
+                self._api_upgrade_plan()
+                return
+            if path == "/api/upgrade":
+                self._api_upgrade_run()
+                return
             if path == "/api/backup/plan":
                 self._api_backup_plan()
                 return
