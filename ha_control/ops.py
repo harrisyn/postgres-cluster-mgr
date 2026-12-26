@@ -399,6 +399,11 @@ def plan_switch(cluster: Cluster, target_name: str) -> SwitchPlan:
             f"{target_name!r} is not a configured node "
             f"({[n.name for n in cluster.nodes]})"
         )
+    if (cluster.upgrade or {}).get("phase") in ("preparing", "ready", "switching"):
+        raise SwitchBlocked(
+            f"{cluster.upgrade.get('node')} is being upgraded, and the copy for that is "
+            "made from the primary. Finish the upgrade on the Upgrades page, or clean it "
+            "up there first")
 
     target = cluster.node(target_name)
     current = cluster.primary_node

@@ -164,6 +164,7 @@ const PAGES = {
   monitoring: ['Cluster', 'Monitoring'],
   performance: ['Cluster', 'Performance'],
   backups: ['Cluster', 'Backups'],
+  upgrades: ['Cluster', 'Upgrades'],
   setup: ['Manage', 'Setup'],
   network: ['Manage', 'Network'],
   credentials: ['Manage', 'Credentials'],
@@ -2369,7 +2370,7 @@ function existingBody(st, primary, scan) {
     <div class="choices">
       ${choice('action', 'adopt', f.action, 'Keep everything as it is', 'Nothing on your servers changes: no restart, no new logins or access rules. You get monitoring, logs and the terminal.')}
       ${keepOnly ? '' : `${choice('action', 'maintain', f.action, `Keep PostgreSQL ${major} and secure it`, 'Same version. Restarts it once, then only TLS connections from the addresses you name are let in. Needed to add new standby copies.')}
-      ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back.')}`}
+      ${choice('action', 'upgrade', f.action, 'Upgrade it safely', 'A newer version is installed next to it on a spare port and everything is copied across. Then the ports are swapped. The old one stays, stopped, so you can go back. Writes stop while it is copied. If you can not have that, keep it as it is now, and use the Upgrades page afterwards: it copies while everything keeps running.')}`}
     </div>
     ${keepOnly ? `<p class="hint">${rep.state === 'found' ? 'Replication is already set up on this database (see the next step). Securing or upgrading it from here would cut that off, so those choices are not offered.' : 'We could not tell whether replication is already set up, so choices that would change it are not offered.'}</p>` : ''}
     ${f.action === 'upgrade' ? `

@@ -117,6 +117,7 @@
       <a class="nav__item" href="#/monitoring" data-nav="monitoring"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg><span>Monitoring</span><span class="nav__badge" id="badge-monitoring" hidden></span></a>
       <a class="nav__item" href="#/performance" data-nav="performance"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 12a6.25 6.25 0 1 1 11.6 0"/><path d="M8 9.5 11 6"/><circle cx="8" cy="10" r="1"/></svg><span>Performance</span><span class="nav__badge" id="badge-performance" hidden></span></a>
       <a class="nav__item" href="#/backups" data-nav="backups"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M4.2 1.5V4h2.5"/><path d="M8 5.2V8l2 1.4"/></svg><span>Backups</span><span class="nav__badge" id="badge-backups" hidden></span></a>
+      <a class="nav__item" href="#/upgrades" data-nav="upgrades"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 11V5.2"/><path d="M5.5 7.5 8 5l2.5 2.5"/></svg><span>Upgrades</span><span class="nav__badge" id="badge-upgrades" hidden></span></a>
       <p class="nav__group">Manage</p>
       <a class="nav__item" href="#/network" data-nav="network"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3" r="1.75"/><circle cx="3" cy="12.5" r="1.75"/><circle cx="13" cy="12.5" r="1.75"/><path d="M7 4.5 4 11M9 4.5l3 6.5M4.75 12.5h6.5"/></svg><span>Network</span><span class="nav__badge" id="badge-network" hidden></span></a>
       <a class="nav__item" href="#/credentials" data-nav="credentials"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4 13.5 2.5M11 5l2 2"/></svg><span>Credentials</span><span class="nav__badge" id="badge-credentials" hidden></span></a>
@@ -357,6 +358,16 @@
       </section>
     </div>
 
+    <div class="page" data-page="upgrades" hidden>
+      <section class="panel">
+        <div class="panel__head">
+          <h2 class="panel__title" id="upgrade-title">Move to a newer PostgreSQL</h2>
+          <p class="panel__note" id="upgrade-note">The old version stays, stopped, until you say it can go</p>
+        </div>
+        <div class="panel__body" id="upgrade-body"><div class="skeleton" style="height:120px"></div></div>
+      </section>
+    </div>
+
     <div class="page" data-page="setup" hidden>
       <div class="journey">
         <section class="panel journey__main" id="panel-setup">
@@ -509,6 +520,7 @@
 <script src="/static/flow.js"></script>
 <script src="/static/perf.js"></script>
 <script src="/static/backup.js"></script>
+<script src="/static/upgrade.js"></script>
 <script src="/static/cloud.js"></script>
 <script src="/static/vendor/xterm.js"></script>
 <script src="/static/vendor/xterm-addon-fit.js"></script>

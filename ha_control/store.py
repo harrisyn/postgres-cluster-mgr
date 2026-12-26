@@ -384,6 +384,7 @@ class Store:
             backup=json.loads(meta.get("backup") or "{}"),
             sync=json.loads(meta.get("sync") or "{}"),
             setup=json.loads(meta.get("setup") or "{}"),
+            upgrade=json.loads(meta.get("upgrade") or "{}"),
             cloud=json.loads(meta.get("cloud") or "{}"),
         )
 
@@ -411,6 +412,7 @@ class Store:
                 ("backup", json.dumps(cluster.backup or {})),
                 ("sync", json.dumps(cluster.sync or {})),
                 ("setup", json.dumps(cluster.setup or {})),
+                ("upgrade", json.dumps(cluster.upgrade or {})),
                 ("cloud", json.dumps(cluster.cloud or {})),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
