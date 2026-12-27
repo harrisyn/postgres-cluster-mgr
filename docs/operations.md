@@ -806,6 +806,21 @@ answer, no index is called unused. Every five minutes
 "last hour" to "last 30 days"; it is kept encrypted for 30 days
 (`history.db.enc`).
 
+**One row per problem.** PostgreSQL counts a statement again for every way
+it is written. The list brings together those that do the same work: the
+same rows read by another list of columns, sort order or number of values,
+and the parts of a report built on the same first `WITH` block. Open a row
+for its versions, shown from where they differ, and its own graph.
+Statements that filter on other columns stay apart, because each may need
+an index of its own.
+
+**Over time.** The graph shows the average query, or how many run a minute,
+for the last hour up to 30 days, or between two moments you choose. Drag
+over it to look closer (tap a moment on a phone); the list then shows what
+ran in those hours. Each query is compared with the same length of time
+before, once the history reaches back that far. The graph of the whole
+database is as fine as the interval above; a single query is kept per hour.
+
 | Recommendation | When | Button |
 |---|---|---|
 | Add an index | a query reads a large table to find a few rows, judged from its filters and the column statistics | `CREATE INDEX CONCURRENTLY`, after a check of the free disk space |

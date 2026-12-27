@@ -1180,6 +1180,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
         if path == "/api/replication/sync-mode":
             self._api_sync_mode()
             return
+        if path == "/api/perf/timeline":
+            self._api_perf_timeline(query)
+            return
         if path == "/api/perf/live":
             self._api_perf_live()
             return

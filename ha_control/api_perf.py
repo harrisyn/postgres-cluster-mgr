@@ -7,6 +7,8 @@ The browser names a recommendation by its id and never sends SQL (see
 """
 from __future__ import annotations
 
+import math
+import time
 import urllib.parse
 
 from . import config as cfg
@@ -33,6 +35,33 @@ class PerfRoutes:
             "read_only": self.server.read_only,
             "history": self.server.perf is not None,
             "history_error": self.server.perf.error if self.server.perf else None})
+
+    def _api_perf_timeline(self, query: str) -> None:
+        """The graph and the queries of one period, from the history alone:
+        no database is asked, so changing the period is instant."""
+        self._require_session()
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+        if self.server.perf is None:
+            self._error(409, "the query history is turned off in Settings", code="blocked")
+            return
+        now = time.time()
+        try:
+            if q.get("range"):
+                start, end = now - perf.WINDOWS[q["range"]] * 3600, now
+            else:
+                start, end = float(q["from"]), float(q["to"])
+            if not (math.isfinite(start) and math.isfinite(end)):
+                raise ValueError
+        except (KeyError, ValueError):
+            self._error(400, "choose 1h, 24h, 7d or 30d, or a from and a to")
+            return
+        try:
+            out = self.server.perf.timeline(q.get("db") or "", start, end,
+                                            q.get("issue") or None, now)
+        except perf.PerfError as exc:
+            self._error(400, str(exc))
+            return
+        self._json(200, out)
 
     def _api_perf_live(self) -> None:
         self._require_session()
