@@ -42,6 +42,7 @@ import time
 
 from . import advisor
 from . import history
+from . import issues
 from . import provision as pv
 from . import runtimes
 from . import serverstatus
@@ -53,6 +54,7 @@ from .config import Cluster, Node
 EXT = "pg_stat_statements"
 HELPER = "ha_control"
 QUERY_LIMIT = 200
+QUERY_SHOWN = 50
 TEXT_LIMIT = 6000
 
 
@@ -636,17 +638,6 @@ def statements(cluster: Cluster, schema: str, db: str | None = None) -> tuple[li
     return merge_statements(per), failed
 
 
-def query_view(q: dict, total: float) -> dict:
-    touched = q.get("hit", 0) + q.get("read", 0)
-    return {"id": q["qid"], "db": q["db"], "query": sqltext.scrub(q["query"], 4000),
-            "calls": q["calls"], "mean_ms": round(q["mean_ms"], 3),
-            "total_ms": round(q["total_ms"], 1),
-            "share": round(q["total_ms"] / total, 4) if total else 0,
-            "rows": round(q["rows"] / max(q["calls"], 1), 1),
-            "cached": round(q["hit"] / touched, 4) if touched else None,
-            "logins": q.get("logins", []), "nodes": q.get("nodes", [])}
-
-
 # ---------------------------------------------------------------------------
 # The facts about one database
 # ---------------------------------------------------------------------------
@@ -840,6 +831,7 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
     if window != "all" and db_history is not None:
         queries, since = db_history.window(db, window)
     total = sum(x["total_ms"] for x in queries)
+    problems = issues.group(queries)
     tables = sorted(facts["tables"].values(), key=lambda x: -x["bytes"])[:50]
     info = facts["info"]
     return {
@@ -853,9 +845,8 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
             "soon": sum(f.level == "soon" for f in findings),
             "ideas": sum(f.level == "idea" for f in findings)},
         "findings": [f.view() for f in findings],
-        "queries": [query_view(x, total) for x in queries[:50]],
+        "queries": [issues.view(x, total) for x in problems[:QUERY_SHOWN]],
         "nodes_missing": facts["nodes_missing"],
-        "trend": db_history.trend(db) if db_history else [],
         "tables": [{"name": advisor.human(x["schema"], x["name"]),
                     "bytes": x["bytes"], "index_bytes": x["index_bytes"],
                     "rows": x["rows"], "dead": x["dead"],
@@ -1122,6 +1113,18 @@ def stop(cluster: Cluster, node_name: str, pid: int, started: str,
 WINDOWS = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30}
 
 
+_EARLIER = 1000         # statements looked at for the period before
+# How much time one point of a graph stands for.
+_STEPS = (300, 600, 900, 1800, 3600, 7200, 10800, 21600, 86400)
+
+
+def _points(rows) -> list[dict]:
+    """The average weighs each query the same; `peak` is the worst look
+    inside the point, which an average over hours would hide."""
+    return [{"at": at, "mean_ms": round(ms / calls, 3), "peak_ms": round(peak, 3),
+             "calls": calls, "total_ms": round(ms, 1)} for at, calls, ms, peak in rows]
+
+
 class Collector:
     """Every few minutes, how much each statement ran since the last time.
 
@@ -1248,28 +1251,87 @@ class Collector:
         hours = WINDOWS.get(window)
         if hours is None:
             raise PerfError("choose 1h, 24h, 7d, 30d or all")
-        first = int((now or time.time()) // 3600) - hours + (hours > 1)
+        last = int((now or time.time()) // 3600)
+        return self._between(db, last - hours + (hours > 1), last)
+
+    def _between(self, db: str, first: int, last: int, limit: int = QUERY_LIMIT):
+        """(statements, since when) from one hour up to and including another."""
         rows = self.db.read(
             "SELECT h.qid, x.text, sum(h.calls), sum(h.ms), sum(h.rows) FROM query_hour h "
             "JOIN query_text x ON x.qid = h.qid AND x.db = h.db "
-            "WHERE h.db = ? AND h.hour >= ? GROUP BY h.qid, x.text "
-            "ORDER BY sum(h.ms) DESC LIMIT 200", (db, first))
-        begin = self.db.read("SELECT min(hour) FROM query_hour WHERE db = ? AND hour >= ?",
-                             (db, first))[0][0]
+            "WHERE h.db = ? AND h.hour BETWEEN ? AND ? GROUP BY h.qid, x.text "
+            "ORDER BY sum(h.ms) DESC LIMIT ?", (db, first, last, limit))
+        begin = self.db.read("SELECT min(hour) FROM query_hour WHERE db = ? "
+                             "AND hour BETWEEN ? AND ?", (db, first, last))[0][0]
         return ([{"qid": r[0], "db": db, "query": r[1], "calls": r[2],
                   "total_ms": r[3], "mean_ms": r[3] / max(r[2], 1), "rows": r[4],
                   "hit": 0, "read": 0} for r in rows],
                 begin * 3600 if begin else None)
 
-    def trend(self, db: str, hours: int = 24, points: int = 144) -> list[dict]:
-        rows = self.db.read("SELECT at, xacts, calls, ms, hit, size, connections FROM "
-                            "db_point WHERE db = ? AND at >= ? ORDER BY at",
-                            (db, int(time.time() - hours * 3600)))
-        step = max(1, len(rows) // points)
-        return [{"at": r[0], "tps": round(r[1], 2),
-                 "mean_ms": round(r[3] / r[2], 2) if r[2] else None,
-                 "hit": r[4], "size": r[5], "connections": r[6]}
-                for r in rows[::step]]
+    def timeline(self, db: str, start: float, end: float, issue: str | None = None,
+                 now: float | None = None) -> dict:
+        """How long queries took between two moments, and which ones ran.
+
+        The database as a whole is known every few minutes, each query per
+        hour, so the list covers the whole hours the period touches.
+        `before` is the same length of time just before it.
+        """
+        now = now or time.time()
+        end = min(end, now)
+        start = max(start, now - history.HISTORY_DAYS * 86400)
+        if end - start < 600:
+            raise PerfError("choose at least ten minutes, in the last "
+                            f"{history.HISTORY_DAYS} days")
+        length = end - start
+        first, last = int(start // 3600), int((end - 1) // 3600)
+        hours = last - first + 1
+        if issue:
+            return self._issue_line(db, issue, first, last)
+        step = next((x for x in _STEPS if x >= self.interval and length / x <= 300),
+                    _STEPS[-1])
+        rows = self.db.read(
+            "SELECT CAST(at / ? AS INTEGER) * ?, sum(calls), sum(ms), max(ms / calls) "
+            "FROM db_point WHERE db = ? AND at >= ? AND at <= ? AND calls > 0 "
+            "GROUP BY 1 ORDER BY 1", (step, step, db, int(start), int(end)))
+        now_rows, since = self._between(db, first, last)
+        found = issues.group(now_rows)
+        total = sum(x["total_ms"] for x in now_rows)
+        earlier: dict[str, dict] = {}
+        whole = False
+        begun = self.db.read("SELECT min(hour) FROM query_hour WHERE db = ?", (db,))[0][0]
+        # Half a period to compare with would read as a change.
+        if begun is not None and begun <= first - hours:
+            old_rows = self._between(db, first - hours, first - 1, _EARLIER)[0]
+            whole = 0 < len(old_rows) < _EARLIER
+            earlier = {x["id"]: x for x in issues.group(old_rows)}
+        shown = [issues.view(x, total) for x in found[:QUERY_SHOWN]]
+        for x in shown:
+            old = earlier.get(x["id"])
+            x["before_ms"] = round(old["mean_ms"], 3) if old else None
+            x["is_new"] = whole and old is None
+        return {"from": start, "to": end, "step": step, "points": _points(rows),
+                "queries": shown, "since": since, "hours": [first * 3600, (last + 1) * 3600],
+                "oldest": begun * 3600 if begun is not None else None}
+
+    def _issue_line(self, db: str, issue: str, first: int, last: int) -> dict:
+        qids = [r[0] for r in self.db.read("SELECT qid, text FROM query_text WHERE db = ?",
+                                           (db,)) if issues.id_of(db, r[1]) == issue]
+        step = next((x for x in _STEPS if x >= 3600 and
+                     (last - first + 1) * 3600 / x <= 300), _STEPS[-1])
+        size = step // 3600
+        slots: dict[int, list] = {}
+        for i in range(0, len(qids), 500):
+            part = qids[i:i + 500]
+            for hour, calls, ms in self.db.read(
+                    "SELECT hour, sum(calls), sum(ms) FROM query_hour WHERE db = ? "
+                    f"AND hour BETWEEN ? AND ? AND qid IN ({','.join('?' * len(part))}) "
+                    "GROUP BY hour", (db, first, last, *part)):
+                s = slots.setdefault(hour // size * step, [0, 0.0, 0.0])
+                s[0] += calls
+                s[1] += ms
+                s[2] = max(s[2], ms / max(calls, 1))
+        return {"from": first * 3600, "to": (last + 1) * 3600, "step": step,
+                "points": _points([(at, *v) for at, v in sorted(slots.items()) if v[0]])}
 
     def start(self) -> None:
         def loop() -> None:

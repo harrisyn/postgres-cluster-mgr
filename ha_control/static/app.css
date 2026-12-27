@@ -1465,6 +1465,55 @@ a.btn { text-decoration: none; }
 .notice__list { margin-top: 2px; }
 
 /* ------------------------------------------------------------- phones -- */
+/* -- a line over time -- */
+.chart { position: relative; margin-top: 12px; }
+.chart svg { display: block; touch-action: pan-y; cursor: crosshair; border-radius: var(--r-sm); }
+.chart svg:focus { outline: none; }
+.chart svg:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.chart__grid { stroke: var(--border); stroke-width: 1; }
+.chart__text { fill: var(--text-3); font-family: var(--sans); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.chart__line { fill: none; stroke: var(--primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart__peak { fill: var(--blue-100); opacity: .6; }
+.chart__dot { fill: var(--primary); }
+.chart__hair { stroke: var(--grey-300); stroke-width: 1; }
+.chart__at { fill: var(--primary); stroke: #fff; stroke-width: 2; }
+.chart__pick { fill: var(--blue-400); opacity: .15; }
+.chart__tip { position: absolute; top: 8px; display: grid; gap: 2px; padding: 8px 12px; background: #fff; border: 1px solid var(--border); border-radius: var(--r-md); box-shadow: var(--shadow-popup); font-size: 12px; color: var(--text-2); pointer-events: none; white-space: nowrap; }
+.chart__tip[hidden] { display: none; }
+.chart__tip b { font-weight: 500; color: var(--text-2); }
+.chart__tip strong { font-weight: 600; font-size: 13px; color: var(--text); }
+.chart__key { display: inline-block; width: 12px; height: 10px; margin-right: 6px; border-radius: 2px; background: var(--blue-100); }
+.chart__table { max-height: 320px; overflow: auto; }
+
+.pf__period { display: grid; gap: 12px; }
+.pf__span, .pf__custom { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 14px; }
+.pf__span b { margin-right: 6px; font-weight: 600; }
+.pf__custom { align-items: flex-end; }
+.pf__custom .field { margin: 0; }
+.pf__facts { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px 32px; margin-top: 18px; }
+.pf__facts.is-loading { opacity: .5; }
+.pf__facts > div:not(.fchips) { display: grid; grid-template-columns: auto auto auto; align-items: baseline; justify-content: start; gap: 2px 10px; }
+.pf__facts .stat__k { grid-column: 1 / -1; }
+.pf__facts b { font-size: 20px; font-weight: 600; color: var(--text); }
+.pf__facts .hint { margin: 0; }
+.pf__facts .fchips { margin-left: auto; }
+.pf__chartnote { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; min-height: 28px; }
+#perf-queries { margin-top: 24px; scroll-margin-top: 90px; }
+#perf-queries:empty { margin: 0; }
+.pf__issues .pf__toggle code { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pf__issues .pf__toggle { width: 100%; }
+.pf__issues .pf__toggle:hover code { color: var(--blue-600); }
+.pf__chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.pf__up { display: block; font-size: 12px; color: var(--text-3); }
+.pf__table .pf__issue.is-open td { border-bottom: 0; }
+.pf__issuebody td { padding: 0 10px 18px; }
+.pf__sub { margin: 14px 0 0; font-size: 13px; font-weight: 600; color: var(--text); }
+.pf__versions { margin: 8px 0 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--r-md); }
+.pf__versions li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 20px; padding: 9px 12px; }
+.pf__versions li + li { border-top: 1px solid var(--border); }
+.pf__versions span { color: var(--text-2); white-space: nowrap; }
+@media (hover: none) { .pf__mouse { display: none; } }
+
 /* Last in the file, so these win over the wide layouts above. */
 
 @media (max-width: 640px) {
@@ -1491,6 +1540,19 @@ a.btn { text-decoration: none; }
   .log__row { grid-template-columns: auto minmax(0, 1fr); }
   .log__text { grid-column: 1 / -1; }
 
+  .pf__facts { gap: 12px 24px; }
+  /* A query and its numbers under each other, so that nothing is cut off. */
+  .pf__issues, .pf__issues tbody { display: block; }
+  .pf__issues thead { display: none; }
+  .pf__issues tr { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 6px 16px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+  .pf__issues td, .pf__issues td:first-child { display: block; min-width: 0; padding: 0; border: 0; text-align: left; }
+  .pf__issues td:first-child { grid-column: 1 / -1; }
+  .pf__issues .pf__issue td:nth-child(3)::after { content: ' times'; }
+  .pf__issues .pf__issue td:nth-child(4)::before { content: 'of all query time '; float: right; color: var(--text-3); }
+  .pf__issues .pf__issue.is-open { border-bottom: 0; padding-bottom: 0; }
+  .pf__facts .fchips { margin-left: 0; width: 100%; }
+  .pf__versions li { grid-template-columns: minmax(0, 1fr); }
+  .pf__custom .field { flex: 1 1 100%; }
   .pf__pick { width: 100%; }
   .pf__pick .field__input { width: auto; flex: 1 1 0; min-width: 0; }
   .pf__body { padding-left: 0; }

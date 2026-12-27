@@ -296,9 +296,8 @@
         <div class="panel__head">
           <h2 class="panel__title">Where the time goes</h2>
           <p class="panel__note">Your queries, added up over every server</p>
-          <select class="field__input pf__window" id="perf-window" aria-label="Period" style="width:auto"></select>
         </div>
-        <div class="panel__body" id="perf-queries"></div>
+        <div class="panel__body"><div id="perf-chart"></div><div id="perf-queries"></div></div>
       </section>
       <section class="panel" data-perf-tab="running" hidden>
         <div class="panel__head">
@@ -507,6 +506,7 @@
 <script src="/static/arch.js"></script>
 <script src="/static/access.js"></script>
 <script src="/static/flow.js"></script>
+<script src="/static/chart.js"></script>
 <script src="/static/perf.js"></script>
 <script src="/static/backup.js"></script>
 <script src="/static/cloud.js"></script>

@@ -713,7 +713,8 @@ def cmd_perf(args) -> int:
         print(BOLD("\n  Where the time goes"))
         for x in r["queries"][:args.top]:
             print(f"    {x['share']:>5.0%}  {advisor.ms(x['mean_ms']):>8} x "
-                  f"{x['calls']:<8,} {x['query'][:90]}")
+                  f"{x['calls']:<8,} {x['title'][:90]}"
+                  + DIM(f"  ({x['version_count']} versions)" if x["version_count"] > 1 else ""))
     print()
     return 0
 

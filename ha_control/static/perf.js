@@ -10,7 +10,11 @@
 
 const pf = {
   data: null, error: null, loading: false,
-  db: null, window: 'all',
+  db: null,
+  // The period on screen: one of PF_WINDOWS, or a span of it [from, to].
+  range: '24h', span: null, chosen: false, custom: false,
+  line: null, lineError: null, lineBusy: false, lineSeq: 0,
+  metric: 'mean', pick: null, issue: {}, openIssues: new Set(),
   live: null, liveTimer: null,
   open: null,        // { id | 'enable', plan, error }
   job: null, jobFor: null, poll: null,
@@ -57,7 +61,7 @@ async function loadPerf(quiet) {
   if (pf.loading) return;
   pf.loading = true;
   if (!quiet) renderPerf();
-  const q = new URLSearchParams({ window: pf.window });
+  const q = new URLSearchParams();
   if (pf.db) q.set('db', pf.db);
   try {
     pf.data = await api(`/api/perf?${q}`);
@@ -71,6 +75,7 @@ async function loadPerf(quiet) {
   }
   pf.loading = false;
   renderPerf();
+  if (!pf.error) loadPerfLine();
 }
 
 async function loadPerfLive() {
@@ -108,7 +113,8 @@ function renderPerfTop() {
   const s = d.summary;
   const todo = s.now + s.soon;
   const tracked = d.tracking.state === 'on' || d.tracking.state === 'partial';
-  const slow = d.queries.length ? d.queries.reduce((a, b) => (b.mean_ms > a.mean_ms ? b : a)) : null;
+  const ran = pfQueries();
+  const slow = ran.length ? ran.reduce((a, b) => (b.mean_ms > a.mean_ms ? b : a)) : null;
   const cache = s.cache_hit;
   box.innerHTML = `
     <div class="pf__bar">
@@ -118,7 +124,7 @@ function renderPerfTop() {
     </div>
     <div class="stats">
       ${pfTile('To improve', todo ? String(todo) : 'Nothing', s.now ? 'is-bad' : (todo ? 'is-warn' : 'is-ok'), s.now ? `${s.now} worth fixing now` : (todo ? 'none urgent' : (tracked ? 'this database looks healthy' : 'turn on query tracking to see more')), 'improve')}
-      ${pfTile('Slowest query', slow ? pfMs(slow.mean_ms) : '—', slow && slow.mean_ms >= 500 ? 'is-warn' : '', slow ? 'on average, each time it runs' : (tracked ? 'no queries recorded yet' : 'needs query tracking'), 'queries')}
+      ${pfTile('Slowest query', slow ? pfMs(slow.mean_ms) : '—', slow && slow.mean_ms >= 500 ? 'is-warn' : '', slow ? `on average, ${pf.span || pfAll() ? (pfAll() ? 'since counting began' : 'in the chosen period') : `in the ${pfPeriod().toLowerCase()}`}` : (tracked ? 'no queries recorded yet' : 'needs query tracking'), 'queries')}
       ${pfTile('Served from memory', pfPct(cache), cache !== null && cache !== undefined && cache < 0.95 ? 'is-warn' : '', 'reading from disk is far slower; 99% is good')}
       ${pfTile('Size', bytes(s.bytes), '', `${s.connections} open connection${s.connections === 1 ? '' : 's'}`, 'tables')}
     </div>
@@ -281,7 +287,7 @@ function renderPerfTabs() {
   const d = pf.data;
   const now = perfTab();
   const s = d ? d.summary : { now: 0, soon: 0 };
-  const slow = d ? d.queries.filter((x) => x.mean_ms >= PF_SLOW).length : 0;
+  const slow = pfQueries().filter((x) => x.mean_ms >= PF_SLOW).length;
   const running = pf.live ? pf.live.running : [];
   const stuck = running.filter((r) => r.blocks).length;
   putTabs(box, tabBar('performance', [
@@ -293,38 +299,225 @@ function renderPerfTabs() {
   $$('[data-perf-tab]').forEach((p) => { p.hidden = p.dataset.perfTab !== now; });
 }
 
+/* What ran in the period on screen. "All recorded" is PostgreSQL's own
+   count; every other period comes from the history. */
+const pfAll = () => pf.range === 'all';
+function pfQueries() {
+  if (pfAll() || !pf.data || !pf.data.history) return pf.data ? pf.data.queries : [];
+  return pf.line ? pf.line.queries : [];
+}
+
+function pfPeriod() {
+  if (!pf.span) return (PF_WINDOWS.find(([v]) => v === pf.range) || ['', ''])[1];
+  const [a, b] = pf.span;
+  return chartDay(a) === chartDay(b - 1) ? `${chartDay(a)}, ${chartClock(a)} to ${chartClock(b)}` : `${chartDay(a)}, ${chartClock(a)} to ${chartDay(b)}, ${chartClock(b)}`;
+}
+
+function pfSpanQuery() {
+  const q = new URLSearchParams({ db: pf.db });
+  if (pf.span) { q.set('from', pf.span[0]); q.set('to', pf.span[1]); }
+  else q.set('range', pfAll() ? '30d' : pf.range);
+  return q;
+}
+
+async function loadPerfLine() {
+  if (!pf.data || !pf.data.history || !pf.db) { renderPerfQueries(); return; }
+  const seq = ++pf.lineSeq;
+  pf.lineBusy = true;
+  renderPerfChart();
+  let line = null, error = null;
+  try { line = await api(`/api/perf/timeline?${pfSpanQuery()}`); } catch (err) { error = err.message; }
+  if (seq !== pf.lineSeq) return;         // another period was chosen since
+  pf.lineBusy = false;
+  pf.line = line;
+  pf.lineError = error;
+  // A history that is still empty must not hide what PostgreSQL counted.
+  if (line && !line.queries.length && !pf.chosen && !pfAll()) { pf.range = 'all'; loadPerfLine(); return; }
+  pf.issue = {};
+  renderPerfTop();
+  renderPerfTabs();
+  renderPerfQueries();
+  pf.openIssues.forEach(loadPerfIssue);
+}
+
+const pfShort = () => !!pf.line && pf.line.to - pf.line.from < 6 * 3600;
+
+async function loadPerfIssue(id) {
+  if (!pf.data || !pf.data.history || pf.issue[id] || !pfQueries().some((x) => x.id === id)) return;
+  const seq = pf.lineSeq;
+  const q = pfSpanQuery();
+  // One query is known per hour: an hour or two is no graph, the day up to
+  // then is.
+  if (pfShort()) { q.delete('range'); q.set('from', pf.line.to - 86400); q.set('to', pf.line.to); }
+  q.set('issue', id);
+  let got;
+  try { got = await api(`/api/perf/timeline?${q}`); } catch (err) { got = { error: err.message }; }
+  if (seq !== pf.lineSeq) return;
+  pf.issue[id] = got;
+  const box = document.querySelector(`[data-issue-line="${CSS.escape(id)}"]`);
+  if (box) { box.innerHTML = renderPerfIssueLine(id); drawCharts(); }
+}
+
+function perfRange(range, span) {
+  Object.assign(pf, { range: range || pf.range, span: span || null, chosen: true, pick: null, custom: false, queryPage: 1 });
+  loadPerfLine();
+}
+
+/* The list is kept per hour, so a period is whole hours. */
+function perfZoom(from, to) {
+  const now = Date.now() / 1000;
+  const a = Math.floor(from / 3600) * 3600;
+  let b = Math.ceil(to / 3600) * 3600;
+  if (b <= a) b = a + 3600;
+  if (now - a < 600) return;
+  perfRange(null, [a, b]);
+}
+
+const PF_METRICS = {
+  mean: {
+    label: 'Average time', value: (p) => p.mean_ms, peak: (p) => p.peak_ms, format: pfAxis,
+    tip: (p, step) => [[pfMs(p.mean_ms), 'on average'], ...(p.peak_ms > p.mean_ms * 1.05 ? [[pfMs(p.peak_ms), 'at worst']] : []), [pfNum(p.calls), p.calls === 1 ? 'query' : 'queries']],
+  },
+  rate: {
+    label: 'Queries a minute', value: null, format: (v) => (v >= 10000 ? `${Number((v / 1000).toFixed(1))}k` : String(Number(v.toFixed(1)))),
+    tip: (p, step) => [[pfNum(p.calls / (step / 60)), 'a minute'], [pfNum(p.calls), 'in all'], [pfMs(p.mean_ms), 'on average']],
+  },
+};
+
+function pfAxis(ms) {
+  if (ms >= 1000) return `${Number((ms / 1000).toFixed(2))} s`;
+  return `${Number(ms.toFixed(2))} ms`;
+}
+
+function pfChart(id, line, metric, extra) {
+  const m = PF_METRICS[metric];
+  return lineChart(id, {
+    points: line.points, from: line.from, to: line.to, step: line.step,
+    value: m.value || ((p) => p.calls / (line.step / 60)),
+    peak: m.peak && line.points.some((p) => p.peak_ms > p.mean_ms * 1.05) ? m.peak : null,
+    format: m.format, tip: (p) => m.tip(p, line.step), label: `${m.label}, ${pfPeriod()}`, ...extra,
+  });
+}
+
+function renderPerfChart() {
+  const box = $('#perf-chart');
+  if (!box || !pf.data) return;
+  const d = pf.data;
+  const tracked = d.tracking.state === 'on' || d.tracking.state === 'partial';
+  if (!tracked) { box.innerHTML = ''; return; }
+  if (!d.history) { box.innerHTML = '<p class="hint">The graph over time needs the query history, which is turned off in Settings.</p>'; return; }
+  const l = pf.line;
+  const local = (t) => { const x = new Date(t * 1000); return new Date(x - x.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+  const bar = `<div class="pf__period">
+    ${filterChips('perf-range', [...PF_WINDOWS, ['custom', 'Choose…']], pf.custom || pf.span ? 'custom' : pf.range)}
+    ${pf.span ? `<div class="pf__span"><b>${esc(pfPeriod())}</b>
+      <button type="button" class="btn btn--secondary btn--xs" data-perf-move="-1">Earlier</button>
+      <button type="button" class="btn btn--secondary btn--xs" data-perf-move="1"${pf.span[1] >= Date.now() / 1000 ? ' disabled' : ''}>Later</button>
+      <button type="button" class="btn btn--ghost btn--xs" data-perf-back="1">Back to ${esc((PF_WINDOWS.find(([v]) => v === pf.range) || ['', ''])[1].toLowerCase())}</button></div>` : ''}
+    ${pf.custom ? `<form class="pf__custom" id="perf-custom">
+      <label class="field"><span class="field__label">From</span><input class="field__input" type="datetime-local" name="from" step="3600" required value="${local(l ? l.from : Date.now() / 1000 - 86400)}"></label>
+      <label class="field"><span class="field__label">To</span><input class="field__input" type="datetime-local" name="to" step="3600" required value="${local(l ? l.to : Date.now() / 1000)}"></label>
+      <button type="submit" class="btn btn--primary btn--sm">Show</button></form>` : ''}</div>`;
+  if (!l) {
+    box.innerHTML = `${bar}${pf.lineError ? `<p class="hint">${esc(pf.lineError)}</p>` : '<div class="skeleton" style="height:240px"></div>'}`;
+    return;
+  }
+  const calls = l.points.reduce((a, p) => a + p.calls, 0);
+  const ms = l.points.reduce((a, p) => a + p.total_ms, 0);
+  const worst = l.points.reduce((a, p) => (!a || p.peak_ms > a.peak_ms ? p : a), null);
+  const pick = pf.pick || null;
+  const hourOf = (p) => Math.floor(p.at / 3600) * 3600;
+  const close = pf.span && pf.span[1] - pf.span[0] <= 3600;
+  const look = (p, words) => (close ? '' : `<button type="button" class="btn btn--secondary btn--xs" data-perf-hour="${hourOf(p)}">${words}</button>`);
+  box.innerHTML = `${bar}
+    <div class="pf__facts${pf.lineBusy ? ' is-loading' : ''}">
+      <div><span class="stat__k">Average query</span><b>${calls ? pfMs(ms / calls) : '—'}</b></div>
+      <div><span class="stat__k">Slowest moment</span><b>${worst ? pfMs(worst.peak_ms) : '—'}</b>${worst ? `<span class="hint">${esc(chartWhen(worst.at, l.step))}</span>${look(worst, 'See what ran')}` : ''}</div>
+      <div><span class="stat__k">Queries run</span><b>${pfNum(calls)}</b></div>
+      ${filterChips('perf-metric', Object.entries(PF_METRICS).map(([k, m]) => [k, m.label]), pf.metric)}
+    </div>
+    ${l.points.length > 1 ? `${pfChart('perf-main', l, pf.metric, { height: 240, onZoom: perfZoom, onPick: (p) => { pf.pick = p; renderPerfPick(); } })}
+      <p class="hint pf__chartnote"><span id="perf-pick"></span><span class="pf__chartkey">${pf.metric === 'mean' && l.points.some((p) => p.peak_ms > p.mean_ms * 1.05) ? '<i class="chart__key"></i>The shaded part reaches up to the worst few minutes. ' : ''}${close ? '' : '<span class="pf__mouse">Drag over the graph to look closer.</span>'}</span></p>
+      <details class="pf__more" id="perf-astable"><summary>The same as a table</summary><div class="pf__scroll chart__table"></div></details>`
+    : `<p class="allclear">${l.oldest ? 'Nothing was recorded in this period.' : 'The graph fills up from now on: the history has only just started.'}</p>`}`;
+  drawCharts();
+  if (pick) renderPerfPick();
+}
+
+function renderPerfPick() {
+  const box = $('#perf-pick');
+  const p = pf.pick;
+  if (!box || !p || (pf.span && pf.span[1] - pf.span[0] <= 3600)) return;
+  box.innerHTML = `${esc(chartWhen(p.at, pf.line.step))}: ${pfMs(p.mean_ms)} on average. <button type="button" class="btn btn--secondary btn--xs" data-perf-hour="${Math.floor(p.at / 3600) * 3600}">See what ran then</button>`;
+}
+
+function renderPerfIssueLine(id) {
+  const l = pf.issue[id];
+  if (!l) return '<div class="skeleton" style="height:130px"></div>';
+  if (l.error) return `<p class="hint">${esc(l.error)}</p>`;
+  if (l.points.length < 2) return '<p class="hint">Not enough recorded in this period for a graph yet.</p>';
+  return `<p class="pf__sub">Average time of this query, per hour${pfShort() ? ', over the day up to then' : ''}</p>${pfChart(`perf-issue-${id}`, l, 'mean', { height: 130, peak: null })}`;
+}
+
+/* Only a change that somebody would notice. */
+function pfChange(x) {
+  if (x.is_new) return '<span class="chip chip--sm chip--info">new in this period</span>';
+  const was = x.before_ms;
+  if (!was || Math.abs(x.mean_ms - was) < 1 || x.calls < 3) return '';
+  const r = x.mean_ms / was;
+  if (r >= 1.5) return `<span class="chip chip--sm chip--warn">${r >= 10 ? Math.round(r) : r.toFixed(1)}× slower than before</span>`;
+  return r <= 0.67 ? `<span class="chip chip--sm chip--ok">faster than before</span>` : '';
+}
+
+function renderPerfIssue(x) {
+  const open = pf.openIssues.has(x.id);
+  const n = x.version_count;
+  const total = x.versions.reduce((a, v) => a + v.total_ms, 0);
+  const chips = `${n > 1 ? `<span class="chip chip--sm">${n} versions</span>` : ''}${pfChange(x)}`;
+  return `<tr class="pf__issue${open ? ' is-open' : ''}"><td><button type="button" class="pf__toggle" data-perf-issue="${esc(x.id)}" aria-expanded="${open}"><code>${esc(x.title)}</code></button>${chips ? `<span class="pf__chips">${chips}</span>` : ''}</td>
+    <td class="is-num${x.mean_ms >= PF_SLOW ? ' is-bad' : ''}">${pfMs(x.mean_ms)}${x.slowest_ms >= 1 && x.slowest_ms > x.mean_ms * 1.5 ? `<span class="pf__up">up to ${pfMs(x.slowest_ms)}</span>` : ''}</td><td class="is-num">${pfNum(x.calls)}</td>
+    <td><span class="pf__share">${pfPct(x.share)}</span><span class="meter"><i style="width:${Math.max(1, Math.round(x.share * 100))}%"></i></span></td></tr>
+    ${open ? `<tr class="pf__issuebody"><td colspan="4">
+      ${pf.data.history ? `<div data-issue-line="${esc(x.id)}">${renderPerfIssueLine(x.id)}</div>` : ''}
+      ${n > 1 ? `<p class="pf__sub">${n} versions of the same work</p><p class="hint">They read the same tables in the same way, so one fix often helps them all. Shown from where they differ.</p>
+        <ul class="pf__versions">${x.versions.map((v) => `<li><code>${esc(v.part)}</code><span>${pfMs(v.mean_ms)}, ${pfNum(v.calls)} time${v.calls === 1 ? '' : 's'}, ${pfPct(v.total_ms / (total || 1))} of this</span></li>`).join('')}</ul>${n > x.versions.length ? `<p class="hint">And ${n - x.versions.length} more that take less time.</p>` : ''}` : ''}
+      <details class="pf__more"${n > 1 ? '' : ' open'}><summary>${n > 1 ? 'The whole statement that takes the most time' : 'The whole statement'}</summary><pre class="pf__sql">${esc(x.query)}</pre></details>
+      <p class="hint">Returns or changes ${pfNum(x.rows)} row${Math.round(x.rows) === 1 ? '' : 's'} each time.${x.cached !== null ? ` ${pfPct(x.cached)} read from memory.` : ''}${x.before_ms ? ` Averaged ${pfMs(x.before_ms)} in the same length of time before.` : ''}${x.logins.length ? ` Run by ${esc(x.logins.join(', '))}.` : ''}${x.nodes.length ? ` On ${esc(x.nodes.join(', '))}.` : ''} In total ${pfMs(x.total_ms)}.</p></td></tr>` : ''}`;
+}
+
 function renderPerfQueries() {
   const box = $('#perf-queries');
   if (!box) return;
   const d = pf.data;
-  if (!d) { box.innerHTML = pf.error ? PF_NO_DATA : ''; return; }
-  $('#perf-window').innerHTML = PF_WINDOWS.map(([v, t]) => `<option value="${v}"${v === pf.window ? ' selected' : ''}>${t}</option>`).join('');
+  if (!d) { box.innerHTML = pf.error ? PF_NO_DATA : ''; $('#perf-chart').innerHTML = ''; return; }
   const tracked = d.tracking.state === 'on' || d.tracking.state === 'partial';
+  renderPerfChart();
   if (!tracked) { box.innerHTML = '<p class="hint">Turn on query tracking above to see them.</p>'; return; }
-  const trend = (d.trend || []).filter((p) => p.mean_ms !== null).map((p) => [p.at, p.mean_ms]);
-  const max = Math.max(...trend.map((p) => p[1]), 0);
-  const chart = trend.length > 1 ? `<div class="lagrow"><span class="lagrow__name">Average query</span>${sparkline(trend, 0).replace('replication lag trend', 'average query time over the last day')}<span class="lagrow__now">${pfMs(trend[trend.length - 1][1])} now, ${pfMs(max)} at worst in the last 24 hours</span></div>` : '';
-  if (!d.queries.length) {
-    box.innerHTML = `${chart}<p class="hint">${pf.window === 'all' ? 'No queries recorded yet.' : (d.history ? 'Nothing recorded for this period yet. The history fills up from the moment tracking is on; “All recorded” shows what there is.' : 'The query history is turned off in Settings.')}</p>`;
+  renderPerfList();
+}
+
+function renderPerfList() {
+  const box = $('#perf-queries');
+  const all = pfQueries();
+  if (!all.length) {
+    box.innerHTML = pf.lineBusy ? '' : `<p class="hint">${pfAll() ? 'No queries recorded yet.' : (pf.lineError ? '' : 'No queries were recorded in this period.')}</p>`;
     return;
   }
   const q = pf.findQuery.toLowerCase();
   const by = { total: (x) => x.total_ms, mean: (x) => x.mean_ms, calls: (x) => x.calls }[pf.sort];
-  const list = d.queries.filter((x) => !q || x.query.toLowerCase().includes(q)).sort((a, b) => by(b) - by(a));
+  const list = all.filter((x) => !q || `${x.query} ${x.versions.map((v) => v.query).join(' ')}`.toLowerCase().includes(q)).sort((a, b) => by(b) - by(a));
   const pg = pageOf(list, pf.queryPage, PF_SIZE);
   pf.queryPage = pg.page;
   const keep = document.activeElement && document.activeElement.id === 'perf-find-query' ? document.activeElement.selectionStart : null;
-  box.innerHTML = `${chart}
+  const since = pfAll() ? 'This list is everything PostgreSQL has counted; the graph shows the last 30 days. ' : (pf.line && pf.line.since && pf.line.since > pf.line.from + 3600 ? `The history starts ${esc(new Date(pf.line.since * 1000).toLocaleString())}. ` : '');
+  box.innerHTML = `
     <div class="pf__filters">${filterChips('perf-sort', [['total', 'Most time in all'], ['mean', 'Slowest each time'], ['calls', 'Run most often']], pf.sort)}
       <div class="pf__pick"><input class="field__input" id="perf-find-query" type="search" placeholder="Find in the queries" aria-label="Find in the queries" value="${esc(pf.findQuery)}"></div></div>
-    <div class="pf__scroll"><table class="pf__table"><thead><tr><th>Query</th><th class="is-num">Each time</th><th class="is-num">Times run</th><th>Share of all query time</th></tr></thead><tbody>
-    ${pg.rows.map((x) => `<tr><td><details class="pf__q"><summary><code>${esc(x.query.replace(/\s+/g, ' ').slice(0, 160))}</code></summary><pre class="pf__sql">${esc(x.query)}</pre>
-      <p class="hint">Returns or changes ${pfNum(x.rows)} row${Math.round(x.rows) === 1 ? '' : 's'} each time.${x.cached !== null ? ` ${pfPct(x.cached)} read from memory.` : ''}${x.logins.length ? ` Run by ${esc(x.logins.join(', '))}.` : ''}${x.nodes.length ? ` On ${esc(x.nodes.join(', '))}.` : ''} In total ${pfMs(x.total_ms)}.</p></details></td>
-      <td class="is-num${x.mean_ms >= 500 ? ' is-bad' : ''}">${pfMs(x.mean_ms)}</td><td class="is-num">${pfNum(x.calls)}</td>
-      <td><span class="pf__share">${pfPct(x.share)}</span><span class="meter"><i style="width:${Math.max(1, Math.round(x.share * 100))}%"></i></span></td></tr>`).join('')}
-    </tbody></table></div>
+    <div class="pf__scroll"><table class="pf__table pf__issues"><thead><tr><th>Query</th><th class="is-num">Each time</th><th class="is-num">Times run</th><th>Share of all query time</th></tr></thead><tbody>
+    ${pg.rows.map(renderPerfIssue).join('')}</tbody></table></div>
     ${list.length ? '' : '<p class="allclear">Nothing matches.</p>'}${pager('perf-queries', pg)}
-    <p class="hint">${d.since ? `Counted since ${esc(new Date(d.since * 1000).toLocaleString())}. ` : ''}The queries that take the most time in all are where a fix pays off most. A “?” or “$1” stands for a value we hide.</p>`;
+    <p class="hint">${since}Queries that do the same work share one row, however they are written. The ones that take the most time in all are where a fix pays off most. A “?” or “$1” stands for a value we hide.</p>`;
+  drawCharts();
   if (keep !== null) { const i = $('#perf-find-query'); i.focus(); i.setSelectionRange(keep, keep); }
 }
 
@@ -444,13 +637,35 @@ document.addEventListener('click', (e) => {
     return;
   }
   if ((b = at('[data-perf-kind]'))) { pf.kind = b.getAttribute('data-perf-kind'); pf.page = 1; renderPerfFindings(); return; }
-  if ((b = at('[data-perf-sort]'))) { pf.sort = b.getAttribute('data-perf-sort'); pf.queryPage = 1; renderPerfQueries(); return; }
+  if ((b = at('[data-perf-sort]'))) { pf.sort = b.getAttribute('data-perf-sort'); pf.queryPage = 1; renderPerfList(); return; }
+  if ((b = at('[data-perf-metric]'))) { pf.metric = b.getAttribute('data-perf-metric'); renderPerfChart(); return; }
+  if ((b = at('[data-perf-range]'))) {
+    const r = b.getAttribute('data-perf-range');
+    if (r === 'custom') { pf.custom = !pf.custom; renderPerfChart(); } else perfRange(r);
+    return;
+  }
+  if ((b = at('[data-perf-hour]'))) { const h = Number(b.getAttribute('data-perf-hour')); perfZoom(h, h + Math.max(3600, pf.line ? pf.line.step : 0)); return; }
+  if ((b = at('[data-perf-move]')) && pf.span) {
+    const by = (pf.span[1] - pf.span[0]) * Number(b.getAttribute('data-perf-move'));
+    perfZoom(pf.span[0] + by, pf.span[1] + by);
+    return;
+  }
+  if (at('[data-perf-back]')) { perfRange(pf.range); return; }
+  if ((b = at('[data-perf-issue]'))) {
+    const id = b.getAttribute('data-perf-issue');
+    if (pf.openIssues.has(id)) pf.openIssues.delete(id); else pf.openIssues.add(id);
+    renderPerfList();
+    const again = document.querySelector(`[data-perf-issue="${CSS.escape(id)}"]`);
+    if (again) again.focus();
+    if (pf.openIssues.has(id)) loadPerfIssue(id);
+    return;
+  }
   if (at('#perf-none')) { pf.picked.clear(); renderPerfFindings(); return; }
   if ((b = at('[data-pager]'))) {
     const to = Number(b.getAttribute('data-to'));
     const which = b.getAttribute('data-pager');
     if (which === 'perf-findings') { pf.page = to; renderPerfFindings(); }
-    else if (which === 'perf-queries') { pf.queryPage = to; renderPerfQueries(); }
+    else if (which === 'perf-queries') { pf.queryPage = to; renderPerfList(); $('#perf-queries').scrollIntoView({ block: 'start' }); return; }
     else if (which === 'perf-tables') { pf.tablePage = to; renderPerfTables(); }
     else return;
     $('#perf-tabs').scrollIntoView({ block: 'start' });
@@ -467,8 +682,8 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('change', (e) => {
   if (e.target.id === 'perf-db') {
-    Object.assign(pf, { db: e.target.value, open: null, page: 1, queryPage: 1, tablePage: 1, kind: '' });
-    pf.picked.clear(); pf.shown.clear();
+    Object.assign(pf, { db: e.target.value, open: null, page: 1, queryPage: 1, tablePage: 1, kind: '', line: null, pick: null });
+    pf.openIssues.clear(); pf.picked.clear(); pf.shown.clear();
     loadPerf();
   }
   if (e.target.id === 'perf-level') { pf.level = e.target.value; pf.page = 1; renderPerfFindings(); }
@@ -483,14 +698,31 @@ document.addEventListener('change', (e) => {
     if (pf.open && pf.open.id === 'batch') pf.open = null;      // a new choice needs a new plan
     renderPerfFindings();
   }
-  if (e.target.id === 'perf-window') { pf.window = e.target.value; loadPerf(); }
 });
 
 document.addEventListener('input', (e) => {
   if (e.target.id === 'perf-find') { pf.find = e.target.value; pf.page = 1; renderPerfFindings(); }
-  if (e.target.id === 'perf-find-query') { pf.findQuery = e.target.value; pf.queryPage = 1; renderPerfQueries(); }
+  if (e.target.id === 'perf-find-query') { pf.findQuery = e.target.value; pf.queryPage = 1; renderPerfList(); }
   if (e.target.id === 'perf-find-table') { pf.findTable = e.target.value; pf.tablePage = 1; renderPerfTables(); }
 });
+
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'perf-custom') return;
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const [a, b] = ['from', 'to'].map((k) => new Date(String(f.get(k))).getTime() / 1000);
+  if (!(b > a)) { toast('"To" has to be after "From"', 'warn'); return; }
+  if (a > Date.now() / 1000 - 600) { toast('choose a time that has passed', 'warn'); return; }
+  perfZoom(a, b);
+});
+
+// The table behind the graph is only made when somebody opens it.
+document.addEventListener('toggle', (e) => {
+  if (e.target.id !== 'perf-astable' || !e.target.open || !pf.line) return;
+  const l = pf.line;
+  e.target.querySelector('.chart__table').innerHTML = `<table class="pf__table"><thead><tr><th>When</th><th class="is-num">Average</th><th class="is-num">At worst</th><th class="is-num">Queries</th></tr></thead><tbody>
+    ${l.points.slice().reverse().map((p) => `<tr><td>${esc(chartWhen(p.at, l.step))}</td><td class="is-num">${pfMs(p.mean_ms)}</td><td class="is-num">${pfMs(p.peak_ms)}</td><td class="is-num">${pfNum(p.calls)}</td></tr>`).join('')}</tbody></table>`;
+}, true);
 
 document.addEventListener('ha:page', (e) => {
   const was = pf.on;
@@ -498,7 +730,7 @@ document.addEventListener('ha:page', (e) => {
   if (!pf.on) { clearInterval(pf.liveTimer); return; }
   renderPerfTabs();
   // From one tab to another: nothing to ask the database again.
-  if (was) { if (perfTab() === 'running') loadPerfLive(); return; }
+  if (was) { if (perfTab() === 'running') loadPerfLive(); if (perfTab() === 'queries') drawCharts(); return; }
   clearInterval(pf.liveTimer);
   loadPerf(!!pf.data);
   loadPerfLive();
