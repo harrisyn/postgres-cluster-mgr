@@ -1916,13 +1916,19 @@ function renderServers(data) {
     const mem = s.memory || {};
     const pg = s.postgres || {};
     const log = s.log || {};
+    const place = pg.place || {};
+    const docker = place.kind === 'swarm' || place.kind === 'container';
+    const kind = place.kind === 'swarm' ? 'Swarm service' : (docker ? 'Docker container' : 'on the server');
+    const up = pg.running === true ? ['chip--ok', 'postgres running'] : (pg.running === false ? ['chip--bad', 'postgres not running'] : ['chip--warn', 'postgres state unknown']);
+    const at = encodeURIComponent(s.name);
     const bar = (pct) => `<span class="meter"><i style="width:${Math.min(100, pct || 0)}%"></i></span>`;
     return `
       <article class="server">
         <div class="server__head">
           <span class="server__name">${esc(s.name)}</span>
           <span class="server__addr">${esc(s.host)}</span>
-          <span class="chip ${pg.running ? 'chip--ok' : 'chip--bad'}"><i class="chip__dot"></i>${pg.running ? 'postgres running' : 'postgres not running'}</span>
+          <span class="chip ${up[0]}"><i class="chip__dot"></i>${up[1]}</span>
+          ${docker ? `<span class="chip chip--info">${kind}</span>` : ''}
           ${pg.in_recovery === true ? '<span class="chip chip--info"><i class="chip__dot"></i>in recovery</span>' : ''}
           ${pg.read_only ? '<span class="chip chip--warn"><i class="chip__dot"></i>read-only</span>' : ''}
         </div>
@@ -1943,7 +1949,12 @@ function renderServers(data) {
             <span class="kv__k">PostgreSQL</span>
             <span class="kv__v">${esc(pg.version || '—')}${pg.lag_bytes !== null && pg.lag_bytes !== undefined ? ` · lag ${esc(bytes(pg.lag_bytes))}` : ''}</span>
           </div>
-          <div class="kv">
+          <div class="kv kv--wrap">
+            <span class="kv__k">Runs</span>
+            <span class="kv__v">${docker ? `${kind} <code>${esc(place.service || '')}</code>` : 'on the server itself'}</span>
+            ${docker && place.status ? `<span class="kv__v is-dim">${esc(place.status)}${place.image ? ` · ${esc(place.image.split('@')[0])}` : ''}</span>` : ''}
+          </div>
+          <div class="kv kv--wrap">
             <span class="kv__k">Log</span>
             <span class="kv__v">${esc(log.source || 'not located')}</span>
           </div>
@@ -1951,9 +1962,24 @@ function renderServers(data) {
         ${log.available && log.lines.length
           ? `<pre class="loglines">${log.lines.map((l) => esc(l)).join('\n')}</pre>`
           : `<p class="server__reason">${esc(log.reason || 'no log lines')}</p>`}
+        ${place.problem && place.problem !== log.reason ? `<p class="server__reason">${esc(place.problem[0].toUpperCase() + place.problem.slice(1))}</p>` : ''}
+        ${docker && place.recorded === false ? `<p class="server__reason">This is not how the server is recorded yet. <a href="#/overview">The Overview</a> offers to correct it, so that a switch stops the right thing.</p>` : ''}
+        <div class="server__go">
+          <a class="btn btn--secondary btn--sm" href="#/logs?node=${at}&source=postgres">Follow the log</a>
+          ${state.readOnly ? '' : `${place.container ? `<a class="btn btn--secondary btn--sm" href="#/terminal?node=${at}&in=container">Terminal in the container</a>` : ''}
+          <a class="btn btn--ghost btn--sm" href="#/terminal?node=${at}">Terminal on the server</a>`}
+        </div>
       </article>`;
   }).join('');
+  showLogEnds();
 }
+
+// The newest lines are the ones to see. A page that is hidden cannot be
+// scrolled, so this runs again when Servers is opened.
+function showLogEnds() {
+  $('#servers-body').querySelectorAll('.loglines').forEach((el) => { el.scrollTop = el.scrollHeight; });
+}
+document.addEventListener('ha:page', (ev) => { if (ev.detail === 'servers') showLogEnds(); });
 
 async function loadServers(force) {
   try {

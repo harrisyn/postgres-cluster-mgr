@@ -78,11 +78,14 @@ def annotate(cluster: Cluster, found: list[dict], reachable: set[str]) -> list[d
     out = [dict(a) for a in found]
     for name, how in runtimes.known(
             [n for n in cluster.nodes if n.name in reachable]).items():
+        node = cluster.node(name)
+        was = (runtimes.words({"runtime": node.runtime_kind, "service": node.service})
+               if node.service else "installed on the server itself")
         out.append({
             "id": f"runtime-{name}", "severity": "warning", "node": name,
             "title": f"PostgreSQL on {name} runs in a container",
             "detail": f"It runs in {runtimes.words(how)}, but is recorded here as "
-                      "installed on the server itself. Reading its log, changing its "
+                      f"{was}. Reading its log, changing its "
                       "settings and stopping it during a switch look in the wrong "
                       "place until this is corrected. Nothing on the server changes."})
     for a in out:

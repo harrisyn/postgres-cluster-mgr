@@ -663,7 +663,8 @@ sequence.
 
 ## Terminal and logs
 
-**Terminal** opens a real shell on any server in the browser (it asks for
+**Terminal** opens a real shell on any server, or inside the container
+PostgreSQL runs in, in the browser (it asks for
 your console password again, and closes after 15 minutes idle). **Logs**
 follows PostgreSQL, PgDog, the system journal or the control plane's own
 output live. See [docs/SERVER-ACCESS.md](docs/SERVER-ACCESS.md).

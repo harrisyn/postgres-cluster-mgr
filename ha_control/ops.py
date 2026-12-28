@@ -178,8 +178,11 @@ def inspect_node(node: Node, deadline: float | None = None) -> NodeStatus:
         st.replay_lsn = t.scalar(node.dsn(),
                                  "SELECT pg_last_wal_replay_lsn()",
                                  timeout=left())
-        st.wal_position = t.scalar(node.dsn(), "SELECT pg_current_wal_lsn()",
-                                   timeout=left())
+        # Only a primary has one; asking a standby outright writes an
+        # ERROR to its log on every refresh.
+        st.wal_position = t.scalar(
+            node.dsn(), "SELECT CASE WHEN NOT pg_is_in_recovery() "
+            "THEN pg_current_wal_lsn() END", timeout=left())
         st.databases = [
             r["datname"]
             for r in t.query(

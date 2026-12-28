@@ -931,12 +931,25 @@ database, cannot hold the whole answer up.
 
 A node that cannot be reached says so. It does not show zeroes.
 
+**How PostgreSQL runs is looked up each time**, not only read from the
+node's `runtime` and `service`: a container gets a new name with every
+deploy. The container is found by the recorded service or container
+name, then by the port it publishes, then by asking the database and each
+container which instance it is. The card says whether it is a Docker
+container, a Swarm service or on the server itself. `docker` is used as
+the SSH account, or through `sudo -n` when the account may not use it
+directly; when Docker refuses, the card says so rather than calling
+PostgreSQL stopped, and a database that answers is never shown as
+stopped. When what is recorded is out of date, the Overview offers to
+correct it: a switch stops the old primary by that name.
+
 **Where the log comes from**, in this order:
 
-1. a node that runs PostgreSQL in a container (`service:` in
-   `cluster.yaml`) → `docker logs --tail N <container>`;
+1. PostgreSQL in a container → the log file it keeps inside the container
+   if it has one, `docker logs --tail N <container>` otherwise. If that
+   cannot be read the reason is shown, never the server's own journal;
 2. otherwise the file PostgreSQL itself reports, `pg_current_logfile()`,
-   read with `tail -n N`;
+   or the one `pg_lsclusters` names, read with `tail -n N`;
 3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
 
 At most 60 lines are *shown*, each one is truncated to 400 characters,

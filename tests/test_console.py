@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from ha_control import console
+from ha_control import console, runtimes
 from ha_control import config as cfg
 
 
@@ -126,9 +126,12 @@ def test_log_commands_are_fixed_and_quoted():
         cfg.Node(name="c", host="10.0.0.3", port=5432, service="pg-c", runtime="container"),
     ])
     assert "awk '$3 == 5433" in console.log_command(c, c.nodes[0], "postgres")
-    assert console.log_command(c, c.nodes[1], "postgres").startswith(
-        "docker service logs --raw -f --tail 300 pg_main")
-    assert console.log_command(c, c.nodes[2], "postgres").startswith("docker logs -f --tail 300 pg-c")
+    swarm = console.log_command(c, c.nodes[1], "postgres")
+    assert "label=com.docker.swarm.service.name=pg_main" in swarm and "docker logs -f" in swarm
+    assert "'name=^/pg-c$'" in console.log_command(c, c.nodes[2], "postgres")
+    away = runtimes.recorded(c.nodes[1]) | {"elsewhere": "other-server"}
+    assert console.log_command(c, c.nodes[1], "postgres", place=away).startswith(
+        "exec docker service logs --raw -f --tail 300 pg_main")
     with pytest.raises(ValueError):
         console.log_command(c, c.nodes[0], "rm -rf /")
     assert [s["id"] for s in console.log_sources(c, c.nodes[0])] == ["postgres", "system", "auth"]
@@ -313,6 +316,33 @@ def test_the_terminal_can_be_turned_off(client, server, cluster_file, fake_clust
              "password": "correct horse battery"})
     msgs = ws.messages()
     assert any(b"turned off" in d for op, d in msgs if op == 1)
+    ws.close()
+
+
+def test_a_terminal_can_open_inside_the_container(client, server, cluster_file, fake_cluster, monkeypatch):
+    base, _ = server
+    ran, place = [], runtimes._place("container", service="pg", container="pg", running=True)
+    monkeypatch.setattr(runtimes, "look", lambda n, timeout=25: place)
+    monkeypatch.setattr(console, "terminal_argv", lambda node, c, r, run=None: (
+        ran.append(run) or (["sh", "-c", "echo hello-from-inside"], None)))
+    client.login()
+
+    def ask():
+        ws = WS(base, "/api/ws/terminal", cookie=_cookie(client))
+        ws.send({"type": "open", "csrf": client.csrf, "node": "primary-1", "inside": True,
+                 "container": "chosen-by-the-browser", "password": "correct horse battery"})
+        return ws
+
+    ws = ask()
+    msgs = ws.messages(until=lambda m: any(b"hello-from-inside" in d for _, d in m))
+    assert any(b"in the container pg" in d for _, d in msgs)
+    assert len(ran) == 1 and ran[0].startswith("exec docker exec -it pg sh -c ")
+    ws.close()
+
+    place.update(container=None, problem="the container pg is not running (Exited (1))")
+    ws = ask()
+    assert any(b"is not running" in d for _, d in ws.messages())
+    assert len(ran) == 1
     ws.close()
 
 

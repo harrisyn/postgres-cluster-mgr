@@ -70,6 +70,11 @@ open at once, one tab each.
   `restrict`ed: the PTY is made on the server by a small Python relay sent
   over the SSH command (or by `script` where there is no `python3`), not by
   sshd.
+- Where PostgreSQL runs in Docker there is a second button, **in its
+  container**: a shell inside the container that runs it now, with `psql`
+  ready to use (`docker exec -it`, through `sudo -n` when the account may
+  not use Docker itself). The server looks the container up; the browser
+  never names one. It has the container's own default user, often root.
 - It closes after `HA_CONTROL_TERMINAL_IDLE` seconds without a keystroke
   (900 by default), after `HA_CONTROL_TERMINAL_MAX` seconds in total (7200),
   and when you sign out. At most 8 are open at once.
@@ -84,7 +89,8 @@ open at once, one tab each.
 The **Logs** page follows a log live, like `tail -f`: the PostgreSQL
 server log, PgDog's log (container or systemd unit) on the server it runs
 on, the system journal and the authentication log, and the control plane's
-own output. Pause, clear and follow again are on the page.
+own output. PostgreSQL in Docker is followed across restarts and deploys: when
+the container ends, the one that takes its place is followed next. Pause, clear and follow again are on the page.
 
 The server picks the command for each source from a fixed list (a source
 name from the browser is only looked up, never run), the stream is

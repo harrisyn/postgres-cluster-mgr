@@ -47,6 +47,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from . import runtimes
+from . import serverstatus
 from . import transport as t
 from . import validate as v
 
@@ -194,12 +196,15 @@ class WebSocket:
 RELAY = r'''
 import os, pty, sys, select, struct, fcntl, termios, signal
 cols, rows = int(sys.argv[1]), int(sys.argv[2])
+cmd = sys.argv[3:]
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"] = "xterm-256color"
     os.environ["HA_CONTROL_TERMINAL"] = "1"
     sh = "/bin/bash" if os.path.exists("/bin/bash") else (os.environ.get("SHELL") or "/bin/sh")
     os.chdir(os.path.expanduser("~"))
+    if cmd:
+        os.execvp(cmd[0], cmd)
     os.execvp(sh, [sh, "-l"])
 def size(c, r):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
@@ -235,6 +240,15 @@ while True:
                 c, r2 = struct.unpack(">HH", p)
                 size(c, r2)
                 os.kill(pid, signal.SIGWINCH)
+if cmd:
+    # Docker leaves a command running in the container when its client
+    # goes away, so the shell in there is asked to leave first.
+    try:
+        for keys in (b"\x03\x04", b"\x04"):      # psql first, then the shell
+            os.write(fd, keys)
+            select.select([], [], [], 0.3)
+    except OSError:
+        pass
 try:
     os.kill(pid, signal.SIGHUP)
 except OSError:
@@ -250,14 +264,28 @@ NO_PYTHON = b"__ha_control_no_python3__"
 TTY_MARK = b"\x1b]777;ha-tty;"
 
 
-def remote_command(cols: int, rows: int) -> str:
-    """The relay when python3 is there; `script` when it is not."""
+def container_shell(place: dict, idle: int = 900) -> str:
+    """A shell inside the container, with `psql` ready to use. It ends by
+    itself too when it is left alone, should the connection just vanish."""
+    inner = ('export TERM=xterm-256color PGUSER="${PGUSER:-${POSTGRES_USER:-postgres}}" '
+             'PGDATABASE="${PGDATABASE:-postgres}"; '
+             f"export TMOUT={int(idle) + 60}; "
+             'cd "${PGDATA:-/}" 2>/dev/null; '
+             "command -v bash >/dev/null 2>&1 && exec bash; exec sh")
+    return (f"exec {place['docker']} exec -it {shlex.quote(v.service(place['container']))} "
+            f"sh -c {shlex.quote(inner)}")
+
+
+def remote_command(cols: int, rows: int, run: str | None = None) -> str:
+    """The relay when python3 is there; `script` when it is not. `run`
+    is what to run in it instead of the account's login shell."""
     cols, rows = max(10, min(int(cols), 500)), max(4, min(int(rows), 300))
     inner = ("printf '\\033]777;ha-tty;%s\\007' \"$(tty)\"; "
              f"stty cols {cols} rows {rows}; export TERM=xterm-256color; cd; "
-             "exec /bin/bash -l")
+             + (run or "exec /bin/bash -l"))
+    cmd = f" /bin/sh -c {shlex.quote(run)}" if run else ""
     return (f"if command -v python3 >/dev/null 2>&1; then exec python3 -c {shlex.quote(RELAY)} "
-            f"{cols} {rows}; fi; echo {NO_PYTHON.decode()}; "
+            f"{cols} {rows}{cmd}; fi; echo {NO_PYTHON.decode()}; "
             f"exec script -qfc {shlex.quote(inner)} /dev/null")
 
 
@@ -459,10 +487,11 @@ class Relay:
         return int(time.monotonic() - self.started)
 
 
-def terminal_argv(node, cols: int, rows: int) -> tuple[list[str], dict | None]:
+def terminal_argv(node, cols: int, rows: int,
+                  run: str | None = None) -> tuple[list[str], dict | None]:
     """ssh to the node as its SSH account, running the relay. Never
     elevated: the shell is the account's own; it can use sudo."""
-    return t.ssh_argv(node.host, remote_command(cols, rows), user=node.ssh_user,
+    return t.ssh_argv(node.host, remote_command(cols, rows, run), user=node.ssh_user,
                       key=t._key_for(node), elevate=False)
 
 
@@ -478,20 +507,14 @@ def resizer_for(node):
 LOG_LINES = 300
 
 
-def runtime_of(node) -> str:
-    if node.runtime in ("host", "container", "swarm"):
-        return "host" if node.runtime != "host" and not node.service else node.runtime
-    return "swarm" if node.service else "host"
-
-
 def log_sources(cluster, node) -> list[dict]:
     """What can be followed on a node, in the order it is offered."""
     out = []
-    rt = runtime_of(node)
-    if rt == "swarm":
-        out.append({"id": "postgres", "label": f"PostgreSQL (service {node.service})"})
-    elif rt == "container":
-        out.append({"id": "postgres", "label": f"PostgreSQL (container {node.service})"})
+    place = runtimes.last(node)
+    if place["kind"] == "swarm":
+        out.append({"id": "postgres", "label": f"PostgreSQL (Swarm service {place['service']})"})
+    elif place["kind"] == "container":
+        out.append({"id": "postgres", "label": f"PostgreSQL (container {place['service']})"})
     else:
         out.append({"id": "postgres", "label": "PostgreSQL"})
     p = cluster.pooler
@@ -502,16 +525,59 @@ def log_sources(cluster, node) -> list[dict]:
     return out
 
 
-def log_command(cluster, node, source: str, lines: int = LOG_LINES) -> str:
+def container_follow(place: dict, n: int) -> str:
+    """Follow PostgreSQL's log in Docker, across restarts and redeploys.
+
+    A container's log ends when the container does, and a deploy puts a
+    new one under a new name in its place. So the container is looked up
+    again each time the log ends, by service or name, and followed from
+    where it left off. While there is none, a byte that a terminal does
+    not show is written now and then: that is what ends the script when
+    nobody is listening any more.
+    """
+    d, name = place["docker"], v.service(place["service"])
+    if place["elsewhere"]:
+        return (f"exec {d} service logs --raw -f --tail {n} {name} 2>&1")
+    flt = (f"label=com.docker.swarm.service.name={name}" if place["kind"] == "swarm"
+           else f"name=^/{name}$")
+    return "\n".join([
+        f"q() {{ {d} ps $1 --filter {shlex.quote(flt)} --format '{{{{.Names}}}}' 2>/dev/null | head -n 1; }}",
+        f'e=$({d} ps -q 2>&1 >/dev/null) || {{ echo "[docker did not answer: $e]"; exit 1; }}',
+        "last=; at=; waiting=",
+        "while :; do",
+        "  c=$(q)",
+        '  if [ -z "$last$c" ]; then',
+        "    old=$(q -a)",
+        f'    [ -z "$old" ] || {{ {d} logs --tail {n} "$old" 2>&1; last=$old; at=$(date +%s); }}',
+        "  fi",
+        '  if [ -n "$c" ]; then',
+        f'    if [ -z "$last" ]; then set -- --tail {n}',
+        '    elif [ "$c" = "$last" ]; then set -- --since "$at"; echo "[$c is running again]"',
+        '    else set -- --tail all; echo "[a new container: $c]"; fi',
+        "    last=$c; waiting=",
+        f"    f=$({d} exec \"$c\" {serverstatus.CONTAINER_LOGFILE} 2>/dev/null | head -n 1)",
+        '    if [ -n "$f" ]; then',
+        '      echo "[PostgreSQL writes to $f in the container]"',
+        f'      {d} exec "$c" tail -n {n} -F "$f" 2>&1',
+        "    else",
+        f'      {d} logs -f "$@" "$c" 2>&1 || {{ echo "[docker could not give the log of $c]"; exit 1; }}',
+        "    fi",
+        "    at=$(date +%s); sleep 1",
+        "  else",
+        f'    [ -n "$waiting" ] || echo "[{name} has no container running here; waiting for one]"',
+        "    waiting=1; printf '\\000'; sleep 3",
+        "  fi",
+        "done"])
+
+
+def log_command(cluster, node, source: str, lines: int = LOG_LINES,
+                place: dict | None = None) -> str:
     """The fixed, read-only follow command for one source on one node."""
     n = int(max(10, min(int(lines), 2000)))
-    q = shlex.quote
     if source == "postgres":
-        rt = runtime_of(node)
-        if rt == "swarm":
-            return f"docker service logs --raw -f --tail {n} {q(v.service(node.service))} 2>&1"
-        if rt == "container":
-            return f"docker logs -f --tail {n} {q(v.service(node.service))} 2>&1"
+        place = place or runtimes.recorded(node)
+        if place["kind"] != "host":
+            return container_follow(place, n)
         port = int(node.port)
         # The Debian cluster on this port: its log file, or its unit.
         return (
@@ -541,7 +607,13 @@ def log_command(cluster, node, source: str, lines: int = LOG_LINES) -> str:
 def log_argv(cluster, node, source: str) -> tuple[list[str], dict | None]:
     # Reading the server's logs needs root on most systems: the service
     # account is elevated by the usual rule.
-    return t.ssh_argv(node.host, log_command(cluster, node, source),
+    place = None
+    if source == "postgres":
+        try:
+            place = runtimes.look(node)
+        except t.SSHError:
+            place = None        # the follow command will say why
+    return t.ssh_argv(node.host, log_command(cluster, node, source, place=place),
                       user=node.ssh_user, key=t._key_for(node))
 
 
