@@ -630,10 +630,19 @@ def test_read_copy_endpoints_check_the_csrf_token(client, cluster_file, fake_clu
         assert client.post(path, {"name": "x"})[0] == 403, path
 
 
-def test_read_copies_list_and_refuse_unknown(client, cluster_file, fake_cluster):
+def test_read_copies_list_and_refuse_unknown(client, cluster_file, fake_cluster,
+                                             monkeypatch):
+    from ha_control import logical, transport
+    monkeypatch.setattr(transport, "try_query", lambda dsn, sql, **k:
+                        transport.SQLResult(["datname"], [("appdb",), ("postgres",)])
+                        if sql == logical.DB_LIST_SQL else None)
+    monkeypatch.setattr(logical, "followers", lambda cluster: {
+        "replicas": [{"node": "standby-1", "state": "streaming"}],
+        "readers": [], "replication_error": None})
     client.login()
     status, body = client.get("/api/logical")
     assert status == 200 and body["copies"] == [] and body["databases"] == ["appdb"]
+    assert body["replicas"][0]["node"] == "standby-1" and "version" in body["blocked"]
     status, body = client.post("/api/logical/plan", {
         "name": "reports", "host": "10.1.0.9", "databases": ["appdb"]})
     assert status == 409 and "version" in body["error"]

@@ -204,3 +204,63 @@ def test_resync_and_remove_scripts(env):
     assert "TRUNCATE" not in r.steps[0].stdin  # removing keeps the data
     assert any("left in place" in w for w in r.warnings)
     _syntax_ok(lg._logical_decoding_script(c.primary_node))
+
+
+def _answers(monkeypatch, dbs):
+    """The primary answers the database list (None: it does not answer)."""
+    monkeypatch.setattr(t, "try_query", lambda dsn, sql, **k:
+                        t.SQLResult(["datname"], [(d,) for d in dbs])
+                        if dbs is not None and sql == lg.DB_LIST_SQL else None)
+
+
+def test_the_databases_come_from_the_primary_itself(monkeypatch):
+    # An adopted cluster routes nothing, so Node.databases is empty.
+    c = _cluster()
+    c.primary_node.databases = []
+    _answers(monkeypatch, ["metabasedb", "nyaho", "postgres"])
+    assert lg.databases(c.primary_node) == (["metabasedb", "nyaho"], True)
+    _answers(monkeypatch, None)
+    assert lg.databases(c.primary_node) == ([], False)
+    assert lg.databases(_cluster().primary_node) == (["appdb", "billing"], False)
+
+
+def test_a_database_only_the_primary_knows_of_can_be_copied(env, monkeypatch):
+    c = _cluster()
+    c.primary_node.databases = []
+    monkeypatch.setattr(t, "try_query", lambda dsn, sql, **k: t.SQLResult(
+        ["x"], [("logical",)] if "wal_level" in sql else [("shop",)]))
+    _, lc, _, _ = lg.plan_create(c, {"name": "reports", "host": "10.0.0.9",
+                                     "databases": ["shop"]})
+    assert lc.databases == ["shop"]
+
+
+def test_an_adopted_cluster_says_why_it_cannot_have_one(env):
+    c = _cluster()
+    assert lg.blocked(c) is None
+    c.control_cidrs, c.setup = [], {"adopted": True}
+    assert "pg_hba.conf" in lg.blocked(c)
+    with pytest.raises(lg.LogicalError, match="pg_hba.conf"):
+        lg.plan_create(c, {"name": "r", "host": "10.0.0.9", "databases": ["appdb"]})
+
+
+def test_existing_replicas_are_listed_apart_from_our_copies(monkeypatch):
+    from ha_control import journey, replfind
+    c = _cluster()
+    c.logical.append(cfg.LogicalCopy(name="reports", host="10.0.0.9",
+                                     databases=["appdb"]))
+    live = {"db-1": {"in_recovery": False, "system": "7"},
+            "db-2": {"in_recovery": True, "system": "7"}}
+    found = {"state": "found", "error": None,
+             "copies": [{"node": "db-2", "state": "streaming"}],
+             "readers": [{"slot": lg.sub_name("reports", "appdb")}, {"slot": "cdc"}]}
+    monkeypatch.setattr(journey, "ask_databases", lambda cluster: live)
+    monkeypatch.setattr(replfind, "find", lambda cluster, live: found)
+    out = lg.followers(c)
+    assert [(r["node"], r["address"]) for r in out["replicas"]] == [
+        ("db-2", "10.0.0.2:5432")]
+    assert [r["slot"] for r in out["readers"]] == ["cdc"]
+    # A login that may not see replication still shows the standby itself.
+    found.update(state="unknown", copies=[], readers=[], error="may not look")
+    out = lg.followers(c)
+    assert [r["node"] for r in out["replicas"]] == ["db-2"]
+    assert out["replicas"][0]["state"] is None and out["replication_error"]

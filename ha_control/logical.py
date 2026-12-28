@@ -43,6 +43,7 @@ from . import security
 from . import transport as t
 from . import validate as v
 from .config import Cluster, LogicalCopy, Node
+from .credentials import DB_LIST_SQL
 
 LOGICAL_ROLE = "ha_logical"
 PUBLICATION = "ha_all_tables"
@@ -282,27 +283,74 @@ def _copy_from(cluster: Cluster, data: dict) -> LogicalCopy:
                        sslmode=cluster.sslmode, sslrootcert=cluster.ssl_root_cert)
 
 
+def databases(primary: Node) -> tuple[list[str], bool]:
+    """The databases a copy can be made of, and whether the primary said so.
+
+    `Node.databases` is what PgDog routes, which is empty on a cluster that
+    was adopted as it is, so the primary is asked what it really holds. The
+    saved list only stands in while the primary does not answer. `postgres`
+    is left out: every server has its own, so it can't be copied into one.
+    """
+    r = t.try_query(primary.dsn(), DB_LIST_SQL, timeout=8)
+    names = primary.databases if r is None else [row[0] for row in r.rows if row]
+    return [d for d in names if d and d != "postgres"], r is not None
+
+
+def blocked(cluster: Cluster) -> str | None:
+    """Why no read copy can be made on this cluster at all, or None."""
+    if not cluster.pg_version:
+        return ("the cluster's PostgreSQL version is not known; run the setup "
+                "first")
+    if not cluster.control_cidrs:
+        if cluster.setup.get("adopted"):
+            return ("this cluster was taken on as it is, so its access rules "
+                    "(pg_hba.conf) are not managed here. A read copy needs them "
+                    "changed, which is only possible once the setup has secured "
+                    "the database")
+        return "the control plane's network is not saved; run the setup again"
+    if not pki.CA().exists():
+        return "there is no cluster CA; run the setup first"
+    return None
+
+
+def followers(cluster: Cluster) -> dict:
+    """What else already follows the primary: whole-server replicas, and
+    logical readers this tool did not make. Read-only.
+
+    A login that may not read pg_stat_replication still gets the replicas
+    that say they are standbys of this primary, with their state unknown.
+    """
+    from . import journey, replfind
+    live = journey.ask_databases(cluster)
+    found = replfind.find(cluster, live)
+    ours = {sub_name(lc.name, db) for lc in cluster.logical for db in lc.databases}
+    replicas = found["copies"]
+    if found["state"] == "unknown":
+        replicas = [{"node": n, "state": None}
+                    for n in journey.standing_copies(cluster, live)]
+    hosts = {n.name: f"{n.host}:{n.port}" for n in cluster.nodes}
+    return {"replicas": [r | {"address": hosts.get(r["node"])} for r in replicas],
+            "readers": [r for r in found["readers"] if r["slot"] not in ours],
+            "replication_error": found["error"]}
+
+
 def plan_create(cluster: Cluster, data: dict):
     """Check a new read copy and list every step. Changes nothing."""
     lc = _copy_from(cluster, data)
-    if not cluster.pg_version:
-        raise LogicalError("the cluster's PostgreSQL version is not known; run "
-                           "the setup first")
+    why = blocked(cluster)
+    if why:
+        raise LogicalError(why)
     if not lc.version or lc.version < int(cluster.pg_version):
         raise LogicalError(f"a read copy runs PostgreSQL {cluster.pg_version} or "
                            "newer (logical replication works across majors)")
     if lc.version not in pv.SUPPORTED_VERSIONS:
         raise LogicalError(f"PostgreSQL {lc.version} is not supported here")
-    if not cluster.control_cidrs:
-        raise LogicalError("the control plane's network is not saved; run the "
-                           "setup again")
-    if not pki.CA().exists():
-        raise LogicalError("there is no cluster CA; run the setup first")
     primary = cluster.primary_node
-    missing = sorted(set(lc.databases) - set(primary.databases))
+    known, _ = databases(primary)
+    missing = sorted(set(lc.databases) - set(known))
     if missing:
         raise LogicalError(f"{', '.join(missing)} is not one of the primary's "
-                           f"databases ({', '.join(primary.databases) or 'none listed'})")
+                           f"databases ({', '.join(known) or 'none listed'})")
     try:
         ok = t.ssh_reachable(lc.host, user=lc.ssh_user, key=t._key_for(lc.as_node()),
                              timeout=8)

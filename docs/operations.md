@@ -32,7 +32,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
 | Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
 | Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |
-| Read copies | copies of chosen databases: state, lag, row counts, resync, remove |
+| Read copies | copies of chosen databases: state, lag, row counts, resync, remove; and the whole-server replicas that already exist |
 | Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
 | Network | the optional Tailscale network |
 | Setup | readiness checks and the guided build (also `ha-control init`). In the sidebar until it is complete; after that, **Open the setup** on the Overview |
@@ -549,6 +549,13 @@ replication. It can be read and **is never promoted**. It lives in its
 own list in the topology, not among the nodes, so the switch, the
 monitor's physical rules and PgDog's automatic primary detection never
 mistake a writable copy for a primary.
+
+The Read copies page also lists what already follows the primary, apart
+from the read copies: whole-server replicas (managed on Replication) and
+logical readers something else set up. The databases to choose from are
+read from the primary itself. On a cluster that was adopted as it is, the
+page says why a read copy can't be made: it needs pg_hba.conf changed,
+and an adopted cluster's access rules are left alone.
 
 How it is built (the Read copies page shows each step before it runs):
 

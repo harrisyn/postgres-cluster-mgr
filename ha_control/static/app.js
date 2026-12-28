@@ -3162,6 +3162,32 @@ async function loadCopies() {
   setBadge('copies', bad);
 }
 
+// What already follows the primary but is not a read copy: whole-server
+// replicas, and logical readers that something else set up.
+function copyFollowers(d) {
+  const row = (name, addr, what, chip, tone) => `
+    <div class="srv"><div class="srv__id"><b>${esc(name)}</b>${addr ? `<code>${esc(addr)}</code>` : ''}</div>
+      <div class="srv__what">${esc(what.filter(Boolean).join(' · '))}</div>
+      <span class="chip chip--${tone}" style="justify-self:start"><i class="chip__dot"></i>${esc(chip)}</span></div>`;
+  const dbs = d.databases || [];
+  const replicas = (d.replicas || []).map((r) => {
+    const off = r.state === 'disconnected';
+    return row(r.node || r.app || 'A replica', r.address || r.addr, [
+      dbs.length ? `Every database: ${dbs.join(', ')}` : 'Every database',
+      off && 'not connected to the primary now', lagText(r.lag_bytes),
+      !r.node && 'not one of the servers you added'],
+    off ? 'not connected' : (r.state || 'state not known'), off ? 'bad' : (r.state === 'streaming' ? 'ok' : 'warn'));
+  });
+  const readers = (d.readers || []).map((r) => row(r.app || r.slot || 'A reader', r.addr, [
+    `Reads changes from ${r.db || 'one database'}`, lagText(r.lag_bytes), 'not made by HA Control'],
+  r.state || 'connected', r.state === 'streaming' ? 'ok' : 'warn'));
+  const group = (title, hint, rows) => (rows.length ? `<p class="micro">${title}</p>
+    <p class="hint" style="margin:4px 0 10px">${hint}</p><div class="srvlist" style="margin-bottom:20px">${rows.join('')}</div>` : '');
+  return (d.replication_error ? `<p class="saybox saybox--bad" style="margin-bottom:15px">We could not read what follows the primary: ${esc(d.replication_error)}</p>` : '')
+    + group('Whole-server replicas', 'A live copy of the entire server, for reading and for taking over. Look after these on <a href="#/replication">Replication</a>.', replicas)
+    + group('Other logical readers', 'Something else reads changes from the primary. HA Control leaves these alone.', readers);
+}
+
 function renderCopies() {
   const body = $('#copies-body');
   const d = state.copies.data;
@@ -3171,12 +3197,14 @@ function renderCopies() {
     return;
   }
   if (!d) { body.innerHTML = '<div class="skeleton" style="height:60px"></div>'; return; }
+  const others = copyFollowers(d);
+  const title = others ? '<p class="micro">Read copies of chosen databases</p>' : '';
   if (!d.copies.length) {
-    body.innerHTML = '<p class="hint" style="margin:0">No read copies yet. Physical replicas (Replication) copy the whole server and can take over; a read copy holds only the databases you choose.</p>';
+    body.innerHTML = `${others}${title}<p class="hint" style="margin:${title ? '4px' : '0'} 0 0">None yet. A read copy holds only the databases you choose and never takes over.</p>`;
     return;
   }
   const act = state.copies.action;
-  body.innerHTML = d.copies.map((c) => {
+  body.innerHTML = others + title + d.copies.map((c) => {
     const counts = state.copies.counts[c.name];
     const dbs = c.databases.map((x) => `
       <div class="noderow">
@@ -3248,7 +3276,10 @@ function renderCopyAdd() {
     return;
   }
   const f = state.copies.form;
+  const feeding = (d.replicas || []).filter((r) => r.state !== 'disconnected').map((r) => r.node || r.app || 'a replica');
   body.innerHTML = `
+    ${d.blocked ? `<p class="saybox" style="margin-bottom:15px">A read copy can't be made yet: ${esc(d.blocked)}.${d.adopted && feeding.length
+      ? ` Setup won't do that while ${esc(feeding.join(', '))} streams from ${esc(d.primary)}, because it would cut the replica off. For reading, ${esc(feeding.join(', '))} already holds every database.` : ''}</p>` : ''}
     <div class="formgrid formgrid--two">
       <label class="field"><span class="field__label">Name</span>
         <input class="field__input" id="copy-name" type="text" placeholder="reports" spellcheck="false" value="${esc(f.name || '')}"></label>
@@ -3260,11 +3291,11 @@ function renderCopyAdd() {
         <input class="field__input" id="copy-cluster" type="text" placeholder="automatic" spellcheck="false" value="${esc(f.pg_cluster || '')}"></label>
     </div>
     <p class="micro" style="margin-top:15px">Databases to copy</p>
-    <div class="checkrow" style="margin:8px 0 4px">${(d.databases || []).map((db) => `
-      <label class="check"><input type="checkbox" data-copy-db="${esc(db)}" ${f.databases.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || '<span class="hint">The primary lists no databases (Servers &gt; Nodes).</span>'}</div>
+    <div class="checkrow" style="flex-wrap:wrap;margin:8px 0 4px">${(d.databases || []).map((db) => `
+      <label class="check"><input type="checkbox" data-copy-db="${esc(db)}" ${f.databases.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || `<span class="hint">${d.databases_read ? `${esc(d.primary)} holds no databases besides postgres.` : `${esc(d.primary)} did not answer, so its databases can't be listed. Check its login on <a href="#/credentials">Credentials</a>.`}</span>`}</div>
     <label class="check" style="margin-top:10px"><input type="checkbox" id="copy-restart" ${f.restart_ok ? 'checked' : ''}>
       If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>
-    <div class="actions"><button class="btn btn--primary" id="btn-copy-preview">Preview</button></div>
+    <div class="actions"><button class="btn btn--primary" id="btn-copy-preview" ${d.blocked ? 'disabled' : ''}>Preview</button></div>
     <p class="hint">The copy is installed and hardened like a primary, then subscribes to the primary over verify-full TLS as a read-only replication role. Schema changes and sequence values are not replicated: after a schema change, resync it.</p>`;
 }
 
