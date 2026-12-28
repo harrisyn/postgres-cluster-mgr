@@ -21,6 +21,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Only the newest run matters: a new merge to main cancels the build and
+# deploy of the merge before it, and a new push to a pull request cancels
+# that pull request's older run. Pull requests never cancel each other or
+# a deploy. The event name keeps a manual run, which does not deploy,
+# from cancelling a deploy that is under way.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
