@@ -4,12 +4,16 @@ Everything here is collected over the existing SSH transport, so it
 needs the same key an ordinary connection would use. It is read-only:
 nothing in this module can change the cluster.
 
-**How the log is found on a node**, in this order:
+**How the log is found on a node** follows how PostgreSQL runs there,
+which is looked up on the server each time (`runtimes.look`):
 
-1. a node that runs PostgreSQL in a container (`service:` in
-   `cluster.yaml`) → `docker logs --tail N <container>`;
-2. otherwise the file PostgreSQL itself reports, `pg_current_logfile()`,
-   read with `tail -n N`;
+1. in a container → the file PostgreSQL keeps inside it if it keeps
+   one, `docker logs --tail N <container>` otherwise. When that cannot
+   be read the reason is given; the server's own journal is not a
+   stand-in for it;
+2. on the server → the file PostgreSQL itself reports,
+   `pg_current_logfile()`, then the one `pg_lsclusters` names, read
+   with `tail -n N`;
 3. otherwise the systemd journal, `journalctl -u postgresql -n N`.
 
 At most `MAX_LOG_LINES` lines are **shown**, each one is truncated, and
@@ -24,6 +28,7 @@ import re
 import shlex
 import time
 
+from . import runtimes
 from . import transport as t
 from .config import Cluster, Node
 from .transport import _key_for
@@ -173,30 +178,28 @@ def memory_usage(node: Node, deadline: float | None = None) -> dict:
     }
 
 
-def postgres_running(node: Node, deadline: float | None = None) -> dict:
-    """Is PostgreSQL running on the node?
+def postgres_running(node: Node, deadline: float | None = None,
+                     answered: bool = False) -> dict:
+    """Is PostgreSQL running on the node, and in what?
 
-    A containerised node is asked about its service; a host install
-    is asked about its processes.
+    `answered`: the database has just answered a query, which settles
+    that it runs whatever the server says about processes and containers.
     """
-    if node.is_service:
-        ok, out = _run(node, node.container_query(), deadline=deadline)
-        if not ok:
-            return {"available": False,
-                    "reason": _reason(deadline, "docker did not answer"),
-                    "running": None}
-        running = bool(out.strip())
-        container = out.strip() or None
-        return {"available": True, "running": running,
-                "container": container}
-    ok, out = _run(node, "pgrep -x postgres > /dev/null && echo running "
-                         "|| echo stopped", deadline=deadline)
-    if not ok:
-        return {"available": False,
-                "reason": _reason(deadline, "pgrep did not answer"),
-                "running": None}
-    return {"available": True, "running": out.strip() == "running",
-            "container": None}
+    limit = 25
+    if deadline is not None:
+        limit = max(1, min(limit, int(deadline - time.monotonic())))
+    try:
+        if _out_of_time(deadline):
+            raise t.SSHError("")
+        place = runtimes.look(node, timeout=limit)
+    except Exception as exc:  # noqa: BLE001
+        why = str(exc)[:200] or "the server did not answer"
+        return {"available": False, "running": True if answered else None,
+                "reason": _reason(deadline, why),
+                "place": runtimes.recorded(node) | {
+                    "problem": _reason(deadline, why)}}
+    return {"available": True, "running": True if answered else place["running"],
+            "container": place["container"], "place": place}
 
 
 def log_file(node: Node, deadline: float | None = None) -> str | None:
@@ -223,8 +226,25 @@ def log_file(node: Node, deadline: float | None = None) -> str | None:
     return path or None
 
 
+# Prints the log of a container: the file PostgreSQL writes inside it when
+# it keeps its own, what the container prints otherwise. The first line
+# names the file, or is empty.
+CONTAINER_LOGFILE = (
+    "sh -c 'cd \"$PGDATA\" 2>/dev/null && [ -s current_logfiles ] && "
+    "f=$(head -n 1 current_logfiles | cut -d\" \" -f2-) && "
+    "[ -r \"$f\" ] && readlink -f \"$f\"'")
+
+
+def _container_log(place: dict, fetch: int) -> str:
+    d, c = place["docker"], shlex.quote(place["container"])
+    return (f"f=$({d} exec {c} {CONTAINER_LOGFILE} 2>/dev/null | head -n 1); "
+            'printf "%s\\n" "$f"; if [ -n "$f" ]; then '
+            f'{d} exec {c} tail -n {fetch} "$f"; '
+            f"else {d} logs --tail {fetch} {c}; fi 2>&1")
+
+
 def recent_log(node: Node, limit: int = MAX_LOG_LINES,
-               deadline: float | None = None) -> dict:
+               deadline: float | None = None, place: dict | None = None) -> dict:
     """The last few lines of the PostgreSQL log.
 
     The log is read, never written. Whatever it contains is redacted
@@ -239,19 +259,32 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
     lines: list[str] = []
     fetch = max(LOG_FETCH_LINES, limit)
 
-    if node.is_service:
-        ok, out = _run(node, node.container_query(), deadline=deadline)
-        container = out.strip() if ok else ""
-        if container:
-            ok, out = _run(node, f"docker logs --tail {fetch} "
-                                 f"{shlex.quote(container)} 2>&1",
+    place = place or runtimes.last(node)
+    if place["kind"] != "host":
+        # Never the server's own journal: it knows nothing of a container,
+        # and an empty box says less than the reason does.
+        if place["container"]:
+            ok, out = _run(node, _container_log(place, fetch), deadline=deadline)
+            path, _, out = out.partition("\n")
+            source = (f"{path} in {place['container']}" if path
+                      else f"docker logs {place['container']}")
+        elif place["service"] and place["elsewhere"]:
+            source = f"docker service logs {place['service']}"
+            ok, out = _run(node, f"timeout 15 {place['docker']} service logs --raw "
+                                 f"--tail {fetch} {shlex.quote(place['service'])} 2>&1",
                            deadline=deadline)
-            if ok:
-                source = f"docker logs {container}"
-                lines = out.splitlines()
-    if source is None:
-        path = log_file(node, deadline=deadline)
-        if path:
+        else:
+            ok, out = False, place["problem"]
+        if not ok:
+            why = redact_log(out).strip().splitlines()
+            return {"available": False, "source": source, "lines": [],
+                    "reason": _reason(deadline, why[-1][:MAX_LINE_LENGTH] if why
+                                      else "docker did not give the log")}
+        lines = out.splitlines()
+    else:
+        for path in (log_file(node, deadline=deadline), place["logfile"]):
+            if not path or source:
+                continue
             # The path comes from the server, so it is quoted before it
             # reaches the remote shell.
             ok, out = _run(node, f"tail -n {fetch} {shlex.quote(path)}",
@@ -282,6 +315,9 @@ def recent_log(node: Node, limit: int = MAX_LOG_LINES,
         if len(line) > MAX_LINE_LENGTH:
             line = line[:MAX_LINE_LENGTH] + " …"
         cleaned.append(line)
+    if not any(cleaned):
+        return {"available": True, "source": source, "lines": [],
+                "reason": "there is nothing in it"}
     return {"available": True, "source": source, "lines": cleaned}
 
 
@@ -347,8 +383,9 @@ def server_status(node: Node, sql: dict | None = None,
 
     out["disk"] = disk_usage(node, deadline=deadline)
     out["memory"] = memory_usage(node, deadline=deadline)
-    out["postgres"] = postgres_running(node, deadline=deadline)
-    out["log"] = recent_log(node, deadline=deadline)
+    answered = bool(sql) and sql.get("in_recovery") is not None
+    out["postgres"] = postgres_running(node, deadline=deadline, answered=answered)
+    out["log"] = recent_log(node, deadline=deadline, place=out["postgres"]["place"])
     if sql:
         out["postgres"].update({
             "version": sql.get("version"),

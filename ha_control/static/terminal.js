@@ -22,7 +22,7 @@ const tm = {
   sources: null,      // { sources: [...], terminal: bool }
   tabs: [],           // { id, node, xterm, fit, ws, status, reason, el }
   active: null,
-  opening: null,      // node name waiting for the password
+  opening: null,      // { node, inside } waiting for the password
   log: null,          // { node, source, label, xterm, fit, ws, paused, held, status }
   started: false,
 };
@@ -96,21 +96,24 @@ function renderTerminalPage() {
   }
   const tabs = tm.tabs.map((t) => `
     <button type="button" class="term__tab${t.id === tm.active ? ' is-on' : ''}" data-term-tab="${t.id}">
-      <i class="term__dot is-${esc(t.status)}"></i><span>${esc(t.node)}</span>
+      <i class="term__dot is-${esc(t.status)}"></i><span>${esc(t.node)}${t.inside ? ' · container' : ''}</span>
       <span class="term__x" data-term-close="${t.id}" title="Close">✕</span></button>`).join('');
-  const opts = nodes.map((n) => `<button type="button" class="btn btn--secondary btn--sm" data-term-new="${esc(n.name)}">${esc(n.name)}${n.role === 'primary' ? ' <span class="chip chip--sm chip--primary">primary</span>' : ''}</button>`).join('');
+  const places = tm.sources.places || {};
+  const inDocker = (n) => ['swarm', 'container'].includes((places[n] || {}).kind);
+  const opts = nodes.map((n) => `<button type="button" class="btn btn--secondary btn--sm" data-term-new="${esc(n.name)}">${esc(n.name)}${n.role === 'primary' ? ' <span class="chip chip--sm chip--primary">primary</span>' : ''}</button>${inDocker(n.name) ? `<button type="button" class="btn btn--secondary btn--sm" data-term-new="${esc(n.name)}" data-term-inside title="${esc(places[n.name].service)}">${esc(n.name)} <span class="chip chip--sm chip--info">in its container</span></button>` : ''}`).join('');
   $('#term-bar').innerHTML = `
     <div class="term__tabs">${tabs || '<span class="hint">No terminal open.</span>'}</div>
     <div class="term__new"><span class="hint">Open a shell on</span>${opts}</div>`;
   const open = $('#term-open');
   if (tm.opening) {
-    const n = nodes.find((x) => x.name === tm.opening) || { name: tm.opening };
+    const n = nodes.find((x) => x.name === tm.opening.node) || { name: tm.opening.node };
+    const inside = tm.opening.inside;
     open.innerHTML = `
       <form class="term__auth" id="term-auth" autocomplete="off">
         <div class="grants">
-          <p class="grants__head">Open a shell on ${esc(n.name)}${n.host ? ` <code>${esc(n.host)}</code>` : ''}</p>
+          <p class="grants__head">Open a shell ${inside ? 'in the PostgreSQL container on' : 'on'} ${esc(n.name)}${n.host ? ` <code>${esc(n.host)}</code>` : ''}</p>
           <ul class="grants__list">
-            <li>a login shell as the control plane's SSH account on that server; it can use <code>sudo</code></li>
+            <li>${inside ? 'a shell inside the container that runs PostgreSQL now; type <code>psql</code> to work with the database' : 'a login shell as the control plane\'s SSH account on that server; it can use <code>sudo</code>'}</li>
             <li>closes after ${esc(Math.round(((tm.sources.idle || 900)) / 60))} minutes without a keystroke, and when you sign out</li>
             <li>who opened it, where and for how long goes in Activity and the server log; what you type is not recorded</li>
           </ul>
@@ -139,7 +142,7 @@ function renderTerminalPage() {
   if (act) setTimeout(() => { try { act.fit.fit(); act.xterm.focus(); } catch (_) { /* hidden */ } }, 0);
 }
 
-function openTerminal(node, password) {
+function openTerminal(node, password, inside) {
   const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const el = document.createElement('div');
   el.className = 'term__screen';
@@ -147,7 +150,7 @@ function openTerminal(node, password) {
   const { x, fit } = newXterm(false);
   x.open(el);
   try { fit.fit(); } catch (_) { /* first paint */ }
-  const tab = { id, node, xterm: x, fit, ws: null, status: 'connecting', reason: '', el };
+  const tab = { id, node, inside, xterm: x, fit, ws: null, status: 'connecting', reason: '', el };
   tm.tabs.push(tab);
   tm.active = id;
   tm.opening = null;
@@ -159,7 +162,7 @@ function openTerminal(node, password) {
   tab.ws = ws;
   const enc = new TextEncoder();
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'open', csrf: state.csrf, node, password, cols: x.cols, rows: x.rows }));
+    ws.send(JSON.stringify({ type: 'open', csrf: state.csrf, node, inside: !!inside, password, cols: x.cols, rows: x.rows }));
     password = '';
   };
   ws.onmessage = (ev) => {
@@ -168,7 +171,7 @@ function openTerminal(node, password) {
     try { m = JSON.parse(ev.data); } catch (_) { return; }
     if (m.type === 'ready') {
       tab.status = 'open';
-      x.write(`\x1b[2mConnected as ${m.user}@${m.host}.\x1b[0m\r\n`);
+      x.write(`\x1b[2mConnected as ${m.user}@${m.host}${m.where || ''}.\x1b[0m\r\n`);
       renderTerminalPage();
     } else if (m.type === 'error') {
       tab.status = 'closed';
@@ -292,7 +295,8 @@ async function enterPage(name) {
   if (!tm.sources || !tm.started) { tm.started = true; await loadSources(); }
   const p = hashParams();
   if (name === 'terminal') {
-    if (p.node && !tm.tabs.some((t) => t.node === p.node && t.status !== 'closed')) tm.opening = p.node;
+    const inside = p.in === 'container';
+    if (p.node && !tm.tabs.some((t) => t.node === p.node && !!t.inside === inside && t.status !== 'closed')) tm.opening = { node: p.node, inside };
     renderTerminalPage();
   } else {
     renderLogsPage();
@@ -307,7 +311,7 @@ document.addEventListener('click', (ev) => {
   let b;
   if ((b = hit('[data-term-close]'))) { ev.stopPropagation(); closeTab(b.getAttribute('data-term-close')); return; }
   if ((b = hit('[data-term-tab]'))) { tm.active = b.getAttribute('data-term-tab'); renderTerminalPage(); return; }
-  if ((b = hit('[data-term-new]'))) { tm.opening = b.getAttribute('data-term-new'); renderTerminalPage(); return; }
+  if ((b = hit('[data-term-new]'))) { tm.opening = { node: b.getAttribute('data-term-new'), inside: b.hasAttribute('data-term-inside') }; renderTerminalPage(); return; }
   if (hit('[data-term-cancel]')) { tm.opening = null; renderTerminalPage(); return; }
   if ((b = hit('[data-log-src]'))) { followLog(b.getAttribute('data-log-node'), b.getAttribute('data-log-src')); return; }
   if (hit('[data-log-stop]')) { stopLog(); renderLogsPage(); return; }
@@ -329,7 +333,7 @@ document.addEventListener('submit', (ev) => {
   const pw = input.value;
   input.value = '';
   if (!pw || !tm.opening) return;
-  openTerminal(tm.opening, pw);
+  openTerminal(tm.opening.node, pw, tm.opening.inside);
 });
 
 window.addEventListener('resize', () => {

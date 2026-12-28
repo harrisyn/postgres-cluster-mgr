@@ -561,7 +561,9 @@ select.field__input { appearance: auto; }
 .server__name { font-size: 15px; font-weight: 600; color: var(--text); }
 .server__addr { font-family: var(--mono); font-size: 12px; color: var(--text-3); }
 .server__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 20px; border-top: 1px solid var(--border); padding-top: 12px; }
-.server__grid .kv { gap: 3px; }
+.server__grid .kv { gap: 3px; align-content: start; align-self: start; }
+.server__grid .kv--wrap .kv__v { white-space: normal; overflow-wrap: anywhere; }
+.server__go { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .server__reason { margin: 8px 0 0; font-size: 13px; color: var(--text-3); }
 
 .meter { display: block; height: 6px; border-radius: 500px; background: var(--grey-100); overflow: hidden; margin-top: 5px; }

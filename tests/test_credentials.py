@@ -172,11 +172,11 @@ class ServerSSH:
         if "meminfo" in flat:
             return t.SSHResult("16384000 8192000\n", "", 0)
         if "pgrep -x postgres" in flat:
-            return t.SSHResult("running\n", "", 0)
-        if "docker ps" in flat:
-            return t.SSHResult(f"{self.container or ''}\n", "", 0)
+            box = (f"d|docker\nc|{self.container}|my-postgres-replica|running|Up 2 days|"
+                   "postgres:17|\n" if self.container else "")
+            return t.SSHResult("p|running\n" + box, "", 0)
         if "docker logs" in flat:
-            return t.SSHResult("\n".join(self.LOG) + "\n", "", 0)
+            return t.SSHResult("\n" + "\n".join(self.LOG) + "\n", "", 0)
         if "journalctl" in flat or "tail -n" in flat:
             return t.SSHResult("\n".join(self.LOG) + "\n", "", 0)
         return t.SSHResult("", "", 0)

@@ -16,10 +16,12 @@ import json
 import time
 
 from . import config as cfg
+from . import runtimes
 from . import serveraccess as sa
 from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
+from . import transport as t
 from . import validate as _v
 from . import vault
 from . import auth as auth_mod
@@ -431,6 +433,18 @@ class AccessRoutes:
             ws.close(1008, "password")
             return
         msg.pop("password", None)
+        idle = int(settings_mod.number("HA_CONTROL_TERMINAL_IDLE", 900))
+        run, where = {}, ""
+        if msg.get("inside") is True:
+            try:
+                place = runtimes.look(node)
+            except t.SSHError as exc:
+                return refuse(f"{name} could not be reached: {exc}")
+            if not place["container"]:
+                return refuse(place["problem"] or
+                              f"PostgreSQL on {name} does not run in a container")
+            run = {"run": console.container_shell(place, idle)}
+            where = f" in the container {place['container']}"
         terms = self.server.terminals
         with self.server.terminal_lock:
             if len(terms) >= 8:
@@ -439,19 +453,19 @@ class AccessRoutes:
             terms[key] = (actor, name)
         try:
             argv, env = console.terminal_argv(node, msg.get("cols") or 80,
-                                              msg.get("rows") or 24)
+                                              msg.get("rows") or 24, **run)
             relay = console.Relay(
                 ws, argv, env, framed=True,
                 limits=console.Limits(
-                    idle=int(settings_mod.number("HA_CONTROL_TERMINAL_IDLE", 900)),
+                    idle=idle,
                     total=int(settings_mod.number("HA_CONTROL_TERMINAL_MAX", 7200))),
                 still_signed_in=self._ws_signed_in(sess),
                 resizer=console.resizer_for(node))
             self.server.activity.add(actor, f"terminal -> {name}", "opened",
-                                     f"as {node.ssh_user}@{node.host}")
+                                     f"as {node.ssh_user}@{node.host}{where}")
             print(f"audit: {actor} opened a terminal on {name} as "
-                  f"{node.ssh_user}@{node.host}", flush=True)
-            ws.send_text({"type": "ready", "node": name,
+                  f"{node.ssh_user}@{node.host}{where}", flush=True)
+            ws.send_text({"type": "ready", "node": name, "where": where,
                           "user": node.ssh_user, "host": node.host})
             relay.run()
             self.server.activity.add(
@@ -508,12 +522,14 @@ class AccessRoutes:
             nodes = cluster.nodes
         except Exception:  # noqa: BLE001
             cluster, nodes = None, []
+        nodes = [n for n in nodes if not name or n.name == name]
+        places = runtimes.places(nodes)
         for n in nodes:
-            if name and n.name != name:
-                continue
             for s in console.log_sources(cluster, n):
                 out.append({"node": n.name} | s)
         self._json(200, {"sources": out,
+                         "places": {k: {x: p[x] for x in ("kind", "service", "container")}
+                                    for k, p in places.items()},
                          "terminal": settings_mod.flag("HA_CONTROL_CONSOLE_TERMINAL", True)
                          and not self.server.read_only,
                          "idle": int(settings_mod.number("HA_CONTROL_TERMINAL_IDLE", 900))})
