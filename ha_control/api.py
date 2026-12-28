@@ -3280,8 +3280,12 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, CloudRoutes,
             return
         cluster = cfg.load()
         primary = cluster.primary_node
+        dbs, read = logical_mod.databases(primary)
         self._json(200, {"copies": logical_mod.status(cluster),
-                         "databases": list(primary.databases),
+                         **logical_mod.followers(cluster),
+                         "databases": dbs, "databases_read": read,
+                         "blocked": logical_mod.blocked(cluster),
+                         "adopted": bool(cluster.setup.get("adopted")),
                          "primary": primary.name,
                          "pg_version": cluster.pg_version})
 
