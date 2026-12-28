@@ -266,8 +266,8 @@ def test_a_failure_before_the_upgrade_says_nothing_changed(monkeypatch):
 def test_rollback_swaps_the_ports_and_restores_autostart():
     s = up.rollback_script(16, 18)
     assert s.index("pg_ctlcluster 18 main stop") < s.index("pg_ctlcluster 16 main start")
-    assert 'pg_conftool 18 main set port "$oldport"' in s
-    assert 'pg_conftool 16 main set port "$newport"' in s
+    assert 'set_port 18 main "$oldport"' in s
+    assert 'set_port 16 main "$newport"' in s
     assert "echo auto > /etc/postgresql/16/main/start.conf" in s
 
 

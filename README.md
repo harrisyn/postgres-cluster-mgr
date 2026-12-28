@@ -607,24 +607,35 @@ databases and WAL position as the primary.
 
 ## 14. Upgrading PostgreSQL
 
-Minor versions come from apt on the servers as usual. For a **major**
-upgrade of an adopted or existing primary, use Setup (upgrade side by side)
-or the CLI:
+Minor versions come from apt on the servers, or a newer image, as usual. For
+a **major** version use the **Upgrades** page. It works the same for
+PostgreSQL on a server, in a Docker container and in a Swarm service, and it
+never touches the old data:
+
+1. **Check.** Disk space, memory, load, extensions, the image, and everything
+   that could be in the way. Changes nothing.
+2. **Copy.** The new version starts next to the old one with the same
+   settings, gets a copy of every database, and follows every change while
+   your applications keep working.
+3. **Switch.** When you say so. Writes stop, the last changes arrive, the rows
+   are counted on both sides, and the new version takes over the same address
+   and port. In our tests with small databases writes waited 3 to 7 seconds.
+   If anything is not right, the old one carries on by itself.
+4. **Rebuild the standbys**, one button each.
+5. **Remove the old copy** after a few good days. Until then you can go back.
+
+On the command line:
 
 ```bash
-ha-control adopt --node db-1                       # where it stands
-ha-control upgrade --node db-1 --to 18             # the plan
-ha-control upgrade --node db-1 --to 18 --yes
-ha-control upgrade-rollback --node db-1 --from 16 --yes      # changed your mind
-ha-control upgrade-finalize --node db-1 --from 16 --confirm db-1   # drop the old one
+ha-control upgrade check --to 18
+ha-control upgrade prepare --to 18            # the plan; add --yes --confirm NAME
+ha-control upgrade switch
+ha-control upgrade standby db-2
+ha-control upgrade finish                     # or: back, cancel
 ```
 
-It uses `pg_upgradecluster` in copy mode (or `clone` on XFS/Btrfs, or
-`dump`). Link mode is refused, because it would leave no way back. The new
-cluster takes the original port, so clients don't change. Replicas can't
-follow a newer primary, so they are detached and rebuilt afterwards.
 [docs/operations.md](docs/operations.md#adopting-and-upgrading) has the full
-sequence.
+sequence, and what cannot be copied live.
 
 ---
 

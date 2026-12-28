@@ -233,10 +233,7 @@ file only as a read-only seed.
 ```bash
 ha-control adopt --node db-1                    # version, how far behind, databases, extensions
 ha-control adopt --node db-1 --maintain --yes   # keep it: new nodes get the same major
-ha-control upgrade --node db-1 --to 19          # or upgrade: the plan
-ha-control upgrade --node db-1 --to 19 --yes
-ha-control upgrade-rollback --node db-1 --from 16 --yes
-ha-control upgrade-finalize --node db-1 --from 16 --confirm db-1
+ha-control upgrade check --to 19                # or upgrade: is there room, what is in the way
 ```
 
 `adopt` compares the running version with PostgreSQL's release data
@@ -246,33 +243,69 @@ and whether it is still supported. *Maintaining* pins the cluster to
 that major, and provisioning then refuses any other major for a new
 node - streaming replicas have to match their primary.
 
-`upgrade` is side by side, with `pg_upgradecluster` from the PGDG
-packages:
+### Upgrading (the Upgrades page, `ha-control upgrade`)
 
-1. install the new major next to the old one (the old one keeps running);
-2. record the databases, roles and extensions;
-3. `pg_upgradecluster -m upgrade`: a new cluster on a spare port,
-   `pg_upgrade` in **copy** mode (it checks compatibility before it
-   changes anything, and never modifies the old data directory), then
-   the new cluster takes the original port and the old one is kept,
-   stopped and set to manual start, on the spare port;
-4. make sure the hardened configuration and `pg_hba.conf` came across;
-5. verify the new version answers on the original port, over TLS, with
-   every database, role and extension that was there before;
-6. `vacuumdb --analyze-in-stages`.
-
-| Option | |
+| Action | What it does |
 |---|---|
-| `--method upgrade` | copy mode (default): writes stop while it copies |
-| `--method clone` | reflinks on XFS/Btrfs: as safe as copy, nearly instant |
-| `--method dump` | pg_dumpall/restore: slowest, most tolerant; pause the pooler, writes during the dump are lost |
-| link mode | **refused** - the old cluster is unusable once the new one starts, so there would be no rollback |
-| `--detach-replicas` | required when the node has replicas: they cannot follow a newer primary and are rebuilt afterwards |
+| `check --to N` | reads only: versions, disk, memory, load, the image, extensions, large objects, tables without a key |
+| `prepare --to N` | saves settings, access rules and the container's description to `backup_dir`; starts the new version next to the old one; copies everything and keeps following |
+| `switch` | the new version takes over; seconds of waiting writes |
+| `back` | the old version again, as it was at the switch |
+| `standby NAME` | rebuilds one standby from the upgraded primary |
+| `finish` | removes the old copy, and with it the way back |
+| `cancel` | removes the new copy, before a switch or after going back |
+| `resume` | picks up after the console was restarted half way |
 
-**Rollback** stops the new cluster, swaps the ports back, starts the
-old one and restores its autostart. Writes made on the new version are
-not carried back. **Finalize** drops the old cluster - it refuses while
-the new one is not online, and asks for the node name to be typed.
+Every action prints its plan first and needs `--yes`; the ones that
+applications notice, or that delete something, also need
+`--confirm <primary>`.
+
+**Two ways to move the data.** `--method live`, the default where it is
+possible, uses logical replication, the way managed services do blue/green
+upgrades. The databases stay in use while they are copied. If
+`wal_level` is not `logical` yet, it starts with one restart. `--method pause`
+copies at the switch while writes wait: `pg_upgrade` in copy or clone mode on
+a server (never link mode, which leaves no way back), a parallel dump and
+restore for a container. It is there for what logical replication does not
+carry: large objects, TimescaleDB, Citus, pg_cron, pglogical, pgmq, a database
+that is itself a subscriber, and tables without a key that hold types that can
+not be compared.
+
+**The switch** is one script on the server, so it finishes, or puts everything
+back, even when the console or the connection goes away in the middle:
+
+1. refuses when a change has been running for more than a minute, or a
+   prepared transaction is open; fills the materialized views;
+2. makes the old one read-only, refuses new connections and ends the others;
+3. refuses when a table or function changed since the copy was made;
+4. waits for the last change, then copies sequences and unlogged tables;
+5. counts the rows on both sides, small tables first, for at most 10 seconds
+   (the result says how many tables were counted);
+6. stops both, and starts the new one on the old port, with the old settings
+   and access rules. When it does not answer, the old one is started again.
+
+**Containers.** The new container is made from `docker inspect` of the old
+one: ports, networks and aliases, limits, variables, extra mounts, command and
+restart policy stay. Its data goes to a new volume (`<volume>-pg18`), or a
+sibling of your folder. The old container is kept as `<name>-pg16-retired`,
+stopped, until `finish`. A Swarm service is updated in place. Folders of yours
+are never deleted; `finish` says which one is left. Refused: containers
+started with `--rm`, with a start script of their own, or with part of the
+data on a separate mount, and Swarm services that may start on another server.
+
+A Compose file, a stack or Dokploy still describes the old version. The page
+shows the lines to change. If it is deployed again without them, the old copy
+starts, but refuses writes.
+
+**What follows.** Standbys are stopped at the switch (they can not follow a
+newer version) and rebuilt with one action each. Read copies need a resync,
+and the backup settings have to be saved again. An automatic failover does not
+start during the switch, and the primary can not be moved while a copy of it
+is being made.
+
+An upgrade chosen in the Setup wizard still uses `pg_upgradecluster` with a
+pause (`ha-control upgrade-rollback`, `ha-control upgrade-finalize` go with
+that one).
 
 ## Replication: adding, switching, rejoining, in sync
 

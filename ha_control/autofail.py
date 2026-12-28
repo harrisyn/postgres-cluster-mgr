@@ -129,6 +129,10 @@ class AutoFailover:
 
     def observe(self, cluster: Cluster, sample) -> None:
         s = settings(cluster)
+        if (cluster.upgrade or {}).get("phase") == "switching":
+            # The primary is down on purpose, for a moment.
+            self.down_since = None
+            return
         primary_ok = (sample.nodes.get(cluster.primary) or {}).get("reachable")
         if primary_ok:
             if self.down_since is not None:

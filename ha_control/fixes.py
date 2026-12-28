@@ -58,6 +58,7 @@ _LINKS = (
     ("ssh-fencing", "#/architecture", "Fix the server's access"),
     ("unreachable-", "#/logs?node={node}&source=postgres", "Look at its log"),
     ("state-unknown-", "#/credentials", "Check the database login"),
+    ("eol", "#/upgrades", "Open Upgrades"),
     ("primary-mismatch", "#/replication", "Open Replication"),
     ("no-primary", "#/replication", "Open Replication"),
     ("pooler-", "#/architecture", "Open PgDog's settings"),

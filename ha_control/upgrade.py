@@ -247,8 +247,9 @@ def plan(cluster: Cluster, node_name: str, to_version: int,
     if method not in METHODS:
         raise UpgradeError(f"method must be one of {', '.join(METHODS)}")
     if node.service:
-        raise UpgradeError(f"{node.name} runs in a container ({node.service}); "
-                           "upgrade the image instead")
+        raise UpgradeError(f"{node.name} runs in a container ({node.service}). Keep "
+                           "it as it is for now, and use the Upgrades page afterwards: "
+                           "it makes a new container and moves the data")
     if node.pg_cluster != "main":
         raise UpgradeError(
             f"{node.name} is cluster {node.pg_cluster}, and the side-by-side "
@@ -393,9 +394,16 @@ def rollback_script(old: int, new: int, old_name: str = "main",
         "back to' >&2; exit 9; }",
         f"newport=$(pg_conftool -s {n} show port)",
         f"oldport=$(pg_conftool -s {o} show port)",
+        # A port in conf.d is read later and wins, so it changes there too.
+        "set_port() {",
+        '  for f in /etc/postgresql/"$1"/"$2"/conf.d/*.conf; do',
+        '    if [ -f "$f" ]; then sed -i -E "s/^[[:space:]]*port[[:space:]]*=.*/port = $3/" "$f"; fi',
+        "  done",
+        '  pg_conftool "$1" "$2" set port "$3"',
+        "}",
         f"pg_ctlcluster {n} stop || true",
-        f'pg_conftool {n} set port "$oldport"',
-        f'pg_conftool {o} set port "$newport"',
+        f'set_port {n} "$oldport"',
+        f'set_port {o} "$newport"',
         f"echo auto > /etc/postgresql/{old}/{old_name}/start.conf",
         f"echo manual > /etc/postgresql/{new}/{new_name}/start.conf",
         "if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi",

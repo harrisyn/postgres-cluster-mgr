@@ -239,8 +239,10 @@ def _conf_script(node: Node, s: dict) -> str:
         "install -d -m 0755 /etc/pgbackrest", "umask 077",
         f"tmp=$(mktemp {path}.XXXXXX)", 'cat > "$tmp"',
         'chown root:postgres "$tmp"; chmod 0640 "$tmp"', f'mv -f "$tmp" {path}',
-        # A replica cannot create the stanza the online way.
-        _br(node, "--no-online", "stanza-create"), 'echo "$msg"')
+        # A replica cannot create the stanza the online way. After a major
+        # upgrade it exists for the old version, and has to be moved on.
+        _br(node, "--no-online", "stanza-create") + " || "
+        + _br(node, "--no-online", "stanza-upgrade"), 'echo "$msg"')
 
 
 def plan_enable(cluster: Cluster, s: dict) -> pv.Plan:

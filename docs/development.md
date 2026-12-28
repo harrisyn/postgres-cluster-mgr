@@ -16,7 +16,11 @@ ha_control/              the application (Python 3.12, standard library + psql/s
   validate.py            allow-lists for anything that reaches a shell, a DSN or SQL
   onboarding.py          the Setup wizard (and `ha-control init`)
   provision.py           installing a PostgreSQL major on a server, hardened
-  upgrade.py             adopting an existing server; side-by-side upgrades
+  upgrade.py             adopting an existing server; the upgrade inside the setup
+  liveup.py              major upgrades: checks, plans and state (the Upgrades page)
+  liveup_sh.py           the shell those plans run on the server
+  recreate.py            describing a container so that a newer one can replace it
+  api_upgrade.py         the HTTP endpoints for upgrades
   versions.py            PostgreSQL release data, end-of-life dates
   pki.py                 the cluster CA and server certificates
   security.py            the audit; hardened roles and pg_hba
@@ -98,6 +102,12 @@ in lower or mixed case, a block whose `END` is missing, two blocks in
 one log, a block with other log lines inside it, and a block on a
 single long line. None of them may reach `/api/servers`.
 
+Major upgrades depend on what real servers and Docker do, which the suite does
+not cover. After changing `liveup*.py` or `recreate.py`, run one of each by
+hand: replace `transport.ssh_exec` with a function that runs the script in a
+local shell (or in a Debian container with two versions from PGDG), keep a
+client inserting rows all the time, and compare what it got confirmed with
+what is there after the switch.
 
 ## Continuous integration
 
