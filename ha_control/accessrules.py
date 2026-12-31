@@ -76,6 +76,23 @@ def script(node: Node) -> str:
         'echo "in place; the file as it was is kept as $bak"')
 
 
+def present(node: Node) -> bool | None:
+    """Is the block in this node's file? None when it can't be told."""
+    root = 'docker exec -i -u 0 "$c"' if node.is_service else "env"
+    look = pv._script(  # noqa: SLF001
+        *perf._local_psql(node, "postgres"),  # noqa: SLF001
+        "f=$(echo 'SHOW hba_file' | run_sql)",
+        f'n=$({root} grep -cxF {shlex.quote(BEGIN)} "$f" </dev/null) || [ "$n" = 0 ]',
+        'echo "blocks=$n"')
+    try:
+        out = t.ssh_exec(node.host, look, user=node.ssh_user,
+                         key=t._key_for(node), timeout=30).out  # noqa: SLF001
+    except t.SSHError:
+        return None
+    last = out.strip().rpartition("blocks=")[2]
+    return last != "0" if last.isdigit() else None
+
+
 def sync(cluster: Cluster, node: Node) -> str:
     """Bring the block on one server in line with the topology."""
     out = t.ssh_exec(node.host, script(node), user=node.ssh_user,

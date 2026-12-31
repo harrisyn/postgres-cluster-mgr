@@ -151,3 +151,30 @@ def test_the_console_is_let_in_as_the_server_sees_it(monkeypatch, seen, net):
 
 def test_the_list_needs_a_session(client):
     assert client.get("/api/adoption")[0] == 401
+
+
+def _in_place(monkeypatch, block=True):
+    from ha_control import runtimes
+    pki.CA().init()
+    monkeypatch.setattr(perf, "_ssh_ok", lambda n: True)
+    monkeypatch.setattr(runtimes, "find", lambda n: None)
+    monkeypatch.setattr(fixes, "_verifies", lambda n, root: None)
+    monkeypatch.setattr(adoption, "_wanted", lambda c: {})
+    monkeypatch.setattr(accessrules, "present", lambda n: block)
+    c = _cluster(tls_only=True, access=True)
+    c.sslmode = "verify-full"
+    return {r["id"]: r for r in adoption.checks(c)}
+
+
+def test_the_list_shows_what_was_just_put_in_place(env, monkeypatch):
+    assert {r["state"] for r in _in_place(monkeypatch).values()} == {"ok"}
+
+
+def test_a_block_that_was_taken_out_is_missing_again(env, monkeypatch):
+    monkeypatch.setattr(adoption, "plan_access", lambda c, f="": (None, None))
+    row = _in_place(monkeypatch, block=False)["access"]
+    assert row["state"] == "todo" and row["fix"]["label"] == "Put it back"
+
+
+def test_a_block_that_cannot_be_looked_for_is_not_called_missing(env, monkeypatch):
+    assert _in_place(monkeypatch, block=None)["access"]["state"] == "ok"

@@ -77,6 +77,27 @@ function busy(button, on) {
   button.disabled = !!on;
 }
 
+/* Something was changed on a server or in the topology. Every view that
+   could show it reads it again, so call this at the end of every job. */
+function changed(job) {
+  document.dispatchEvent(new CustomEvent('ha:changed', { detail: job || null }));
+}
+
+/* The newest answer wins: one that was asked for earlier can arrive later. */
+const asked = {};
+function newest(what) {
+  const n = asked[what] = (asked[what] || 0) + 1;
+  return () => asked[what] === n;
+}
+
+/* Is somebody typing or deciding? Then a refresh nobody asked for waits. */
+function handsOn() {
+  const el = document.activeElement;
+  return !!(state.plan || state.failover || state.replicaPlan || (state.rejoin || {}).plan
+    || (state.job && state.job.state === 'running')
+    || (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)));
+}
+
 /* ----------------------------------------------------------------- api -- */
 
 async function api(path, options) {
@@ -127,6 +148,7 @@ async function boot() {
     startActivityPoll();
     startAutofailPoll();
     startMonitorPoll();
+    startStatusPoll();
   } else {
     showLogin();
     renderLoginStatus(session.status);
@@ -263,11 +285,15 @@ function renderLoginStatus(status) {
 
 /* -------------------------------------------------------------- status -- */
 
-async function loadStatus(force) {
+/* quiet: the regular refresh, which says nothing and disturbs nobody. */
+async function loadStatus(force, quiet) {
   const stamp = $('#tb-updated');
-  if (stamp) stamp.textContent = 'reading…';
+  const last = newest('status');
+  if (stamp && !quiet) stamp.textContent = 'reading…';
   try {
     const data = await api(`/api/status${force ? '?refresh=1' : ''}`);
+    if (!last() || (quiet && handsOn())) return;
+    state.statusAt = Date.now();
     state.status = data;
     state.readOnly = !!data.read_only;
     renderTop(data);
@@ -281,9 +307,18 @@ async function loadStatus(force) {
     const t = new Date(data.generated_at);
     stamp.textContent = `updated ${isNaN(t.getTime()) ? '' : clock(data.generated_at)}`;
   } catch (err) {
+    if (!last()) return;
     stamp.textContent = 'unavailable';
-    toast(err.message, 'bad');
+    if (!quiet) toast(err.message, 'bad');
+    if (state.fixed && state.status) renderNotices(state.status);
   }
+}
+
+function startStatusPoll() {
+  if (state.statusPoll) return;
+  state.statusPoll = setInterval(() => {
+    if (!document.hidden && !$('#console').hidden && !handsOn()) loadStatus(false, true);
+  }, 20000);
 }
 
 function renderTop(d) {
@@ -421,9 +456,14 @@ function renderNotices(d) {
   const list = (d.assessments || []).slice();
   const panel = $('#panel-attention');
   // A fix that is open on screen is not redrawn under someone's hands.
-  if (state.fixing && document.querySelector('.notice__flow:not(:empty)')) return;
-  state.fixing = null;
-  if (!list.length) { panel.hidden = true; return; }
+  if (fixOpenIn('#notices')) return;
+  if (!list.length) {
+    $('#notices').innerHTML = '';
+    keepFixed('#notices');
+    panel.hidden = !$('#notices').innerHTML;
+    $('#attention-note').textContent = 'Nothing left to look at';
+    return;
+  }
   panel.hidden = false;
   const order = { blocked: 0, warning: 1 };
   list.sort((a, b) => (order[a.severity] ?? 2) - (order[b.severity] ?? 2));
@@ -447,7 +487,7 @@ function renderNotices(d) {
     const go = n.fix && !state.readOnly ? `<button type="button" class="btn btn--primary btn--sm" data-fix="${esc(n.id)}" data-fix-label="${esc(n.fix.label)}">${esc(n.fix.label)}</button>`
       : (n.link ? `<a class="btn btn--secondary btn--sm" href="${esc(n.link.href)}">${esc(n.link.label)}</a>` : '');
     return `
-      <div class="notice notice--${blocked ? 'blocked' : 'warning'}">
+      <div class="notice notice--${blocked ? 'blocked' : 'warning'}" data-fix-row="${esc(n.id)}">
         <div class="notice__icon">${icon}</div>
         <div class="notice__body">
           <div class="notice__row"><div>
@@ -462,19 +502,56 @@ function renderNotices(d) {
         </div>
       </div>`;
   }).join('');
+  keepFixed('#notices');
+}
+
+/* One fix at a time: `state.fixing` is the one that is open or running,
+   `state.fixed` the card of the one that ended. The lists around it are read
+   again as soon as it ends; the card stays until it is closed. */
+function fixOpenIn(list) {
+  return !!(state.fixing && $(list).contains(state.fixing.box));
+}
+
+function keepFixed(list) {
+  const f = state.fixed;
+  if (!f || f.list !== list) return;
+  const row = $(list).querySelector(`[data-fix-row="${CSS.escape(f.id)}"] .notice__flow`);
+  if (row) row.replaceWith(f.box); else $(list).prepend(f.box);
+}
+
+/* The other rows a fix touches, while it runs and while they are read again. */
+function markRows(list, id, word) {
+  $(list).querySelectorAll('[data-fix-row]').forEach((row) => {
+    if (row.dataset.fixRow !== id && !(id === 'adopt-all' && row.dataset.state === 'todo')) return;
+    const go = row.querySelector('.adopt__go, .notice__go');
+    if (go) go.innerHTML = `<span class="chip chip--info"><i class="spinner"></i>${esc(word)}</span>`;
+  });
 }
 
 function startFix(button) {
   const id = button.getAttribute('data-fix');
-  const box = button.closest('.notice, .adopt').querySelector('.notice__flow');
   if (state.fixing) { toast('finish or close the open one first', 'warn'); return; }
-  state.fixing = id;
+  if (state.fixed) { state.fixed.box.innerHTML = ''; state.fixed = null; }
+  const list = button.closest('#notices') ? '#notices' : '#adopt-body';
+  const box = button.closest('[data-fix-row]').querySelector('.notice__flow');
+  state.fixing = { id, box };
   button.hidden = true;
-  const redraw = () => { state.fixing = null; loadStatus(true); if (id.startsWith('adopt-') || id.startsWith('runtime-')) loadCopies(); };
   planFlow(box, {
     plan: '/api/fix/plan', run: '/api/fix/run', body: () => ({ id }),
     label: button.getAttribute('data-fix-label'),
-    onCancel: (ran) => { button.hidden = false; state.fixing = null; if (ran) redraw(); },
+    onRun: () => markRows(list, id, 'working'),
+    onDone: () => {
+      state.fixing = null;
+      state.fixed = { id, box, list };
+      markRows(list, id, 'checking');
+    },
+    onCancel: (ran) => {
+      button.hidden = false;
+      state.fixing = null;
+      if (!ran) return;
+      state.fixed = null;
+      renderNotices(state.status);
+    },
   });
 }
 
@@ -936,7 +1013,8 @@ function pollJob(jobId, kind) {
       } else {
         toast(job.error || 'the operation failed', 'bad');
       }
-      await Promise.all([loadStatus(true), loadActivity(), loadCredentials()]);
+      changed(job);
+      loadCredentials();
     }
   }, 1200);
 }
@@ -1132,7 +1210,6 @@ function renderNodeRemove(name) {
     plan: '/api/removal/plan', run: '/api/removal', body: () => ({ name }),
     label: `Remove ${name}`, danger: true,
     onCancel: () => { box.innerHTML = ''; },
-    onDone: () => { loadNodes(); loadStatus(true); loadServers(true); },
   });
   box.scrollIntoView({ block: 'nearest' });
 }
@@ -2911,7 +2988,7 @@ function pollSetup(jobId) {
       clearInterval(st.poll); st.poll = null;
       toast(job.state === 'ok' ? 'the cluster is set up' : (job.error || 'the setup stopped'),
         job.state === 'ok' ? 'ok' : 'bad');
-      await Promise.all([loadStatus(true), loadActivity(), loadNodes(), loadServers(true)]);
+      changed(job);
       const info = await api('/api/setup').catch(() => null);
       if (info) st.info = info;
     }
@@ -3098,15 +3175,26 @@ async function previewRejoin(name, method) {
 state.copies = { data: null, plan: null, form: { databases: [] }, counts: {}, action: null };
 
 async function loadCopies() {
+  const last = newest('copies');
+  // Both at once when it is known that both are wanted.
+  const adopting = !!(state.copies.data && state.copies.data.adopting);
+  if (adopting) loadAdoption();
+  let data;
   try {
-    state.copies.data = await api('/api/logical');
+    data = await api('/api/logical');
   } catch (err) {
-    if (err.status !== 401) toast(err.message, 'bad');
+    if (last() && err.status !== 401) toast(err.message, 'bad');
     return;
   }
-  renderCopies();
-  renderCopyAdd();
-  loadAdoption();
+  if (!last()) return;
+  state.copies.data = data;
+  if (!state.copies.action) renderCopies();
+  if (!state.copies.plan) {
+    // What was typed or ticked survives the redraw.
+    if (($('#copy-name') || {}).value || ($('#copy-host') || {}).value || $('[data-copy-db]:checked')) copyForm();
+    renderCopyAdd();
+  }
+  if (!adopting) loadAdoption();
   const bad = state.copies.data.copies.filter((c) => !c.in_sync).length;
   setBadge('copies', bad);
 }
@@ -3143,28 +3231,32 @@ function copyFollowers(d) {
 async function loadAdoption() {
   const panel = $('#panel-adopt');
   panel.hidden = !state.copies.data.adopting;
-  if (panel.hidden || (state.fixing && panel.querySelector('.notice__flow:not(:empty)'))) return;
+  if (panel.hidden || fixOpenIn('#adopt-body')) return;
+  const last = newest('adoption');
   const body = $('#adopt-body');
   if (!body.innerHTML) body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
   let d;
   try { d = await api('/api/adoption'); } catch (err) {
+    if (!last() || fixOpenIn('#adopt-body')) return;
     body.innerHTML = `<p class="saybox saybox--bad">We could not check the servers: ${esc(err.message)}</p>`;
+    keepFixed('#adopt-body');
     return;
   }
-  if (panel.querySelector('.notice__flow:not(:empty)') && state.fixing) return;
+  if (!last() || fixOpenIn('#adopt-body')) return;
   const left = d.checks.filter((c) => c.state !== 'ok').length;
   $('#adopt-note').textContent = d.done ? 'Everything is in place' : `${d.checks.length - left} of ${d.checks.length} in place`;
   const chip = { ok: ['ok', 'in place'], todo: ['warn', 'missing'], blocked: ['bad', 'needs you'] };
   const fix = (id, label, tone) => `<button type="button" class="btn btn--${tone} btn--sm" data-fix="${esc(id)}" data-fix-label="${esc(label)}">${esc(label)}</button>`;
   body.innerHTML = `
-    ${d.all && !state.readOnly ? `<div class="adopt adopt--all"><div class="adopt__row"><p class="hint" style="margin:0">Your replica keeps streaming and your own access rules stay. ${d.checks.some((c) => c.restart && c.state !== 'ok') ? `Each server restarts once, ${esc(d.primary)} last: a few seconds without the database.` : 'Nothing restarts.'}</p>${fix(d.all, 'Do all of it', 'primary')}</div><div class="notice__flow"></div></div>` : ''}
+    ${d.all && !state.readOnly ? `<div class="adopt adopt--all" data-fix-row="${esc(d.all)}"><div class="adopt__row"><p class="hint" style="margin:0">Your replica keeps streaming and your own access rules stay. ${d.checks.some((c) => c.restart && c.state !== 'ok') ? `Each server restarts once, ${esc(d.primary)} last: a few seconds without the database.` : 'Nothing restarts.'}</p>${fix(d.all, 'Do all of it', 'primary')}</div><div class="notice__flow"></div></div>` : ''}
     <div class="srvlist">${d.checks.map((c) => `
-      <div class="adopt srv srv--check"><div class="srv__id"><b>${esc(c.title)}</b></div>
+      <div class="adopt srv srv--check" data-fix-row="${esc(c.fix ? c.fix.id : '')}" data-state="${esc(c.state)}"><div class="srv__id"><b>${esc(c.title)}</b></div>
         <div class="srv__what">${esc(c.detail)}${c.restart && c.state === 'todo' ? ' <b>Needs a restart.</b>' : ''}</div>
         <div class="adopt__go"><span class="chip chip--${chip[c.state][0]}"><i class="chip__dot"></i>${chip[c.state][1]}</span>
           ${c.fix && !state.readOnly ? fix(c.fix.id, c.fix.label, 'secondary') : ''}
           ${c.link ? `<a class="btn btn--secondary btn--sm" href="${esc(c.link.href)}">${esc(c.link.label)}</a>` : ''}</div>
         <div class="notice__flow"></div></div>`).join('')}</div>`;
+  keepFixed('#adopt-body');
 }
 
 function renderCopies() {
@@ -3321,7 +3413,7 @@ async function copyJob(path, payload, action) {
       if (state.job.state !== 'running') {
         clearInterval(state.poll); state.poll = null;
         toast(state.job.state === 'ok' ? `${job.target}: done` : (state.job.error || 'the operation failed'), state.job.state === 'ok' ? 'ok' : 'bad');
-        loadActivity();
+        changed(state.job);
       }
     }, 1500);
   } catch (err) {
@@ -3330,6 +3422,29 @@ async function copyJob(path, payload, action) {
 }
 
 /* -------------------------------------------------------------- events -- */
+
+document.addEventListener('ha:changed', () => {
+  loadStatus(true);
+  loadCopies();
+  loadNodes();
+  loadServers();
+  loadSync();
+  loadActivity();
+  loadTopology(false, true);
+});
+
+// These are read once at the start, so on opening one it is read again.
+document.addEventListener('ha:page', (ev) => {
+  if ($('#console').hidden || !state.status) return;
+  if (ev.detail === 'copies') loadCopies();
+  if (ev.detail === 'servers') loadServers();
+  if (ev.detail === 'replication') loadSync();
+  if (Date.now() - (state.statusAt || 0) > 10000 && !handsOn()) loadStatus(false, true);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.status && !$('#console').hidden && !handsOn()) loadStatus(false, true);
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   $('#login-form').addEventListener('submit', async (ev) => {
@@ -3356,6 +3471,7 @@ document.addEventListener('DOMContentLoaded', () => {
       startActivityPoll();
     startAutofailPoll();
       startMonitorPoll();
+      startStatusPoll();
     } catch (err) {
       error.textContent = err.message;
       error.hidden = false;
@@ -3516,7 +3632,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (state.job.state !== 'running') {
               clearInterval(state.poll); state.poll = null;
               toast(state.job.state === 'ok' ? 'the servers talk over the private network' : (state.job.error || 'it stopped'), state.job.state === 'ok' ? 'ok' : 'bad');
-              loadActivity();
+              changed(state.job);
             }
           }, 1500);
         })
@@ -3560,7 +3676,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (state.job.state !== 'running') {
               clearInterval(state.poll); state.poll = null;
               toast(state.job.state === 'ok' ? `${role}: new password in use` : (state.job.error || 'the rotation failed'), state.job.state === 'ok' ? 'ok' : 'bad');
-              loadActivity(); loadDbCreds();
+              changed(state.job); loadDbCreds();
             }
           }, 1500);
         })

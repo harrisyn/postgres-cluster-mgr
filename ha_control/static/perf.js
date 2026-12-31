@@ -623,7 +623,7 @@ function perfPoll(jobId) {
     clearInterval(pf.poll); pf.poll = null;
     const v = jobVerdict(pf.job);
     toast(v.toast, v.kind);
-    loadActivity();
+    changed(pf.job);
     loadPerf(true);
   }, 1200);
 }
