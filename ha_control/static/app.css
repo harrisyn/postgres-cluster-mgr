@@ -1617,6 +1617,17 @@ a.btn { text-decoration: none; }
 .pf__versions span { color: var(--text-2); white-space: nowrap; }
 @media (hover: none) { .pf__mouse { display: none; } }
 
+/* Which cluster a drawer is about, and its name. */
+.clusterbox { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 11px 14px; margin-bottom: 16px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--grey-50); }
+.clusterbox__what { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.clusterbox__what .hint { margin: 0; }
+.clusterbox__edit { flex: 1 1 200px; }
+.clusterbox > .hint { flex-basis: 100%; margin: 0; }
+.fchips--servers code { margin-left: 8px; color: var(--text-muted, var(--grey-500)); font-size: 12px; }
+.srv__go { grid-column: 1 / -1; }
+.pick:disabled { opacity: .6; cursor: not-allowed; }
+[data-repl-tab]:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: inherit; }
+
 /* Last in the file, so these win over the wide layouts above. */
 
 @media (max-width: 640px) {

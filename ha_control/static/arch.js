@@ -86,7 +86,7 @@ async function loadTopology(force, quiet) {
     return;
   }
   renderArch();
-  if (arch.drawer && !(quiet && $('#arch-drawer form, #arch-drawer input'))) renderDrawer();
+  if (arch.drawer && !(quiet && $('#arch-drawer form, #arch-drawer input'))) redrawKept();
   if (!quiet) pollTraffic();
 }
 
@@ -401,7 +401,6 @@ function focusWires(root, id) {
 
 function openDrawer(kind, name, tab) {
   arch.drawer = { kind, name: name || null, tab: tab || null };
-  if (kind === 'add' && !arch.add) arch.add = { step: 'address', host: '', ssh_user: 'root', conn: 'shared', mode: 'service' };
   renderDrawer();
   const dr = $('#arch-drawer');
   dr.hidden = false;
@@ -419,6 +418,8 @@ function closeDrawer() {
   $('#arch-scrim').hidden = true;
   arch.drawer = null;
   arch.pwOpen = undefined;
+  arch.naming = undefined;
+  arch.drawn = null;
   if (typeof dbpwForget === 'function') dbpwForget();
   if (arch.add) arch.add.password = null;
   arch.add = null;
@@ -463,7 +464,7 @@ function renderDrawer() {
     crumbs = 'Read copy';
     title = c.name;
     body = `${connectionView(c.connection)}
-      <p class="hint">Copies ${esc((c.databases || []).join(', '))} from ${esc(c.source)} by logical replication. Manage it on <a href="#/copies" data-arch-close>Read copies</a>.</p>`;
+      <p class="hint">Copies ${esc((c.databases || []).join(', '))} from ${esc(c.source)} by logical replication. Look after it on <a href="#/replication/copies" data-arch-close>Read copies</a>.</p>`;
   } else if (st.kind === 'pooler') {
     const p = d.pooler;
     if (!p) { st.kind = 'pool-setup'; renderDrawer(); return; }
@@ -485,7 +486,7 @@ function renderDrawer() {
     title = (d.control_plane || {}).name || 'HA Control';
     body = cpView(d);
   } else if (st.kind === 'add') {
-    crumbs = 'Topology';
+    crumbs = theCluster().name || 'New cluster';
     title = 'Add a node';
     body = addView();
   }
@@ -499,6 +500,9 @@ function renderDrawer() {
   const same = logs && dlog.key === drawerLogKey(st) && $('#arch-log-screen');
   if (!logs) stopDrawerLog();
   if (!same) dr.querySelector('.drawer__body').innerHTML = body;
+  // The next step starts at its top, not where the last one was scrolled to.
+  const step = `${st.kind}:${st.name || ''}:${(arch.add || {}).step || ''}`;
+  if (arch.drawn !== step) { arch.drawn = step; dr.scrollTop = 0; dr.querySelector('.drawer__body').scrollTop = 0; }
   if (logs) mountDrawerLog(st);
 }
 
@@ -674,7 +678,7 @@ function poolerSettings(p) {
 function cpView(d) {
   const cp = d.control_plane || {};
   const m = d.mesh || {};
-  return `
+  return `${clusterBox()}
     <div class="dl">
       <div class="dl__row"><span class="dl__k">Revision</span><span class="dl__v"><code>${esc(cp.revision || 'unknown')}</code></span></div>
       <div class="dl__row"><span class="dl__k">TLS to the databases</span><span class="dl__v"><code>${esc(cp.sslmode)}</code></span></div>
@@ -686,7 +690,7 @@ function cpView(d) {
     </div>
     <p class="hint">The control plane watches every server, fences an old primary before promoting a new one, keeps PgDog's configuration in step, and holds the credentials. It never sits in the data path: applications talk to PgDog, and PgDog to the databases.</p>
     <div class="actions">
-      <a class="btn btn--ghost btn--sm" href="#/replication" data-arch-close>Failover settings</a>
+      <a class="btn btn--ghost btn--sm" href="#/replication/switch" data-arch-close>Failover settings</a>
       <a class="btn btn--ghost btn--sm" href="#/network" data-arch-close>Network</a>
       <a class="btn btn--ghost btn--sm" href="#/credentials" data-arch-close>Credentials</a>
     </div>`;
@@ -746,7 +750,7 @@ function nodeEditor(n) {
           <input class="field__input" name="public_host" value="${esc((sug && sug.addresses.public && !n.public_host) ? sug.addresses.public : (n.public_host || ''))}" spellcheck="false" placeholder="none"></label>
         <label class="field"><span class="field__label">Tailnet address</span>
           <input class="field__input" name="mesh_ip" value="${esc(n.mesh_ip || (sug && sug.addresses.tailnet) || '')}" spellcheck="false" placeholder="100.x.y.z"></label>
-        <label class="field"><span class="field__label">Cluster name</span>
+        <label class="field"><span class="field__label">PostgreSQL instance name</span>
           <input class="field__input" name="pg_cluster" value="${esc(n.pg_cluster || 'main')}" spellcheck="false"></label>
         <label class="field"><span class="field__label">SSH user</span>
           <input class="field__input" name="ssh_user" value="${esc(full.ssh_user || 'root')}" spellcheck="false"></label>
@@ -832,14 +836,90 @@ async function discoverNode(name, btn) {
 
 /* ----------------------------------------------------- adding a node -- */
 
+/* One way in for every kind of node: a replica, a read copy, or a server
+   that already runs PostgreSQL. The pages that offer one of them open this
+   drawer with that answer already picked (`want`). */
+const NODE_KINDS = ['replica', 'copy', 'register'];
+
+function openAdd(want) {
+  arch.add = { step: 'address', host: '', ssh_user: 'root', conn: 'shared', mode: 'service',
+    want: NODE_KINDS.includes(want) ? want : null, touched: {} };
+  openDrawer('add');
+  const draw = () => { if (arch.drawer && arch.drawer.kind === 'add') redrawKept(); };
+  if (!arch.data) loadTopology(false);
+  Promise.all([loadAccess(), arch.nodes ? null : loadArchNodes()]).then(draw);
+}
+
+// What was typed survives a redraw nobody asked for. A password or a key is
+// never kept in memory, so with one in the form there is no redraw at all.
+function keepAddress(fn) { if ($('#arch-add-addr')) addrFields(); fn(); }
+
+function redrawKept() {
+  if (arch.drawer.kind === 'add') {
+    if ($$('#arch-drawer input[type="password"], #arch-drawer input[type="file"], #arch-drawer textarea').some((x) => x.value)
+      || $('#arch-cluster-name') || $('#arch-build-confirm')) return;
+    keepAddress(keepForm);
+  }
+  renderDrawer();
+}
+
 function addView() {
   const a = arch.add;
-  if (a.step === 'job') return jobView();
-  if (a.step === 'plan') return replicaPlanView();
-  if (a.step === 'access-job') return jobView() + (arch.job && arch.job.state === 'ok' ? '' : '');
-  const first = connectView(a);
-  if (a.step === 'address') return first;
-  return first + foundView() + addDetails();
+  if (a.step === 'job' || a.step === 'access-job') return jobView();
+  if (a.step === 'plan') return addPlanView();
+  if (a.step === 'address') return clusterBox() + knownServers() + connectView(a);
+  return clusterBox() + serverLine(a) + foundView() + addDetails();
+}
+
+const theCluster = () => (arch.data || {}).cluster || {};
+const isBuilding = () => !!(state.setup && state.setup.info && !state.setup.info.configured);
+
+/* Which cluster this is about, and its name, which can be changed here. */
+function clusterBox() {
+  const c = theCluster();
+  const ro = !!(((arch.data || {}).control_plane || {}).read_only) || !(arch.data || {}).editable;
+  const joining = arch.drawer && arch.drawer.kind === 'add';
+  if (arch.naming !== undefined) {
+    return `<div class="clusterbox"><label class="field clusterbox__edit"><span class="field__label">Cluster name</span>
+      <input class="field__input" id="arch-cluster-name" maxlength="60" value="${esc(arch.naming)}" placeholder="${esc(c.name || 'Production')}" spellcheck="false" autocomplete="off"></label>
+      <div class="actions"><button type="button" class="btn btn--primary btn--sm" data-cluster-save>Save the name</button>
+        <button type="button" class="btn btn--ghost btn--sm" data-cluster-cancel>Cancel</button></div>
+      <p class="hint">Only what it is called here. Leave it empty to have it worked out from the server names.</p></div>`;
+  }
+  const facts = [c.primary && `primary ${c.primary}`, c.servers && `${c.servers} server${c.servers === 1 ? '' : 's'}`, c.pg_version && `PostgreSQL ${c.pg_version}`].filter(Boolean).join(' · ');
+  return `<div class="clusterbox"><div class="clusterbox__what">
+      <span class="field__label">${!joining ? 'Cluster' : c.servers ? 'Adding to' : 'Starting a new cluster'}</span>
+      <b>${esc(c.name || 'No name yet')}</b>${facts ? `<span class="hint">${esc(facts)}</span>` : ''}</div>
+    ${ro ? '' : `<button type="button" class="btn btn--ghost btn--sm" data-cluster-name>${c.name ? 'Rename' : 'Name it'}</button>`}</div>`;
+}
+
+async function saveClusterName(btn) {
+  busy(btn, true);
+  try {
+    const c = await jpost('/api/cluster/name', { name: $('#arch-cluster-name').value });
+    if (arch.data) arch.data.cluster = c;
+    arch.naming = undefined;
+    if (state.status) { state.status.cluster = c; renderTop(state.status); }
+    toast(c.name ? `The cluster is called ${c.name}` : 'The name was cleared', 'ok');
+    keepForm();
+    renderDrawer();
+  } catch (err) { toast(err.message, 'bad'); busy(btn, false); }
+}
+
+/* Servers that are already here need no address and no key: a second
+   PostgreSQL can go next to the first one. */
+function knownServers() {
+  const seen = new Set();
+  const list = (((arch.nodes || {}).nodes) || []).filter((n) => !seen.has(n.host) && seen.add(n.host));
+  if (!list.length || isBuilding()) return '';
+  return `<div class="field"><span class="field__label">Use a server that is already here</span>
+    <div class="fchips fchips--servers">${list.map((n) => `<button type="button" class="fchip" data-arch-known="${esc(n.host)}" data-user="${esc(n.ssh_user || 'root')}">${esc(n.name)}<code>${esc(n.host)}</code></button>`).join('')}</div></div>
+    <p class="micro" style="margin:16px 0 8px">Or another server</p>`;
+}
+
+function serverLine(a) {
+  return `<div class="actions actions--start"><span class="hint">Server <code>${esc(a.ssh_user)}@${esc(a.host)}</code></span>
+    <button type="button" class="btn btn--ghost btn--sm" data-arch-back="address">Use another server</button></div>`;
 }
 
 /* ----------------------------------------- getting onto a new server -- */
@@ -1049,8 +1129,12 @@ async function readServer() {
   const a = arch.add;
   const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
   Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
-    network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
+    network: r.suggested.network, ...FRESH, touched: {} });
 }
+
+// Everything that depends on which server was read.
+const FRESH = { kind: null, name: null, port: null, pg_cluster: null, public_host: undefined, mesh_ip: undefined,
+  runtime: null, service: undefined, picked: undefined, byHand: false, planError: null };
 
 async function loadPlan() {
   const a = arch.add;
@@ -1075,9 +1159,7 @@ async function installKey(btn) {
       a.checked = null; a.plan = null;
       await loadAccess();
       try {
-        const r = await jpost('/api/discover', { host: a.host, ssh_user: a.ssh_user });
-        Object.assign(a, { facts: r.facts, suggested: r.suggested, step: 'details', manual: false,
-          network: r.suggested.network, kind: null, name: null, port: null, public_host: undefined, mesh_ip: undefined, runtime: null, service: undefined });
+        await readServer();
       } catch (err) {
         a.step = 'address'; a.error = `the key is installed, but the server could not be read: ${err.message}`;
       }
@@ -1159,62 +1241,190 @@ function dockerPicks(a) {
     ${rest.length ? `<button type="button" class="btn btn--ghost btn--sm" data-docker-all>${a.showAll ? 'Show only PostgreSQL' : `Show all ${list.length} ${what}s`}</button>` : ''}</div>`;
 }
 
+/* Every PostgreSQL found on the server, on the host or in Docker, and
+   whether it is a copy of our primary (its system identifier says so). */
+function foundInstances(a) {
+  const f = a.facts;
+  if (!f) return [];
+  const out = (f.postgres || []).map((p) => ({ title: `${p.version}/${p.cluster}`, desc: 'On the server itself', runtime: 'host',
+    service: '', pg_cluster: p.cluster, port: p.port, up: /^online/.test(p.status), belongs: p.belongs, node: p.node }));
+  const seen = new Set();
+  (f.docker_containers || []).filter((c) => c.kind === 'postgres').forEach((c) => {
+    const name = c.swarm_service || c.name;
+    if (seen.has(name)) return;
+    seen.add(name);
+    out.push({ title: name, desc: c.image, runtime: c.swarm_service ? 'swarm' : 'container', service: name, port: c.port, up: c.running, belongs: c.belongs, node: c.node });
+  });
+  (f.swarm_services || []).filter((x) => x.kind === 'postgres' && !seen.has(x.name)).forEach((x) => {
+    out.push({ title: x.name, desc: x.image, runtime: 'swarm', service: x.name, port: x.port, up: x.running });
+  });
+  return out;
+}
+
+const canPick = (x) => !x.node && x.belongs !== false;
+
+function pickInstance(a, i) {
+  const x = foundInstances(a)[i];
+  if (!x || !canPick(x)) return;
+  Object.assign(a, { picked: i, byHand: false, runtime: x.runtime, service: x.service, pg_cluster: x.pg_cluster || null });
+  if (x.port) a.port = x.port;
+  a.touched.port = !!x.port;
+  a.touched.pg_cluster = !!x.pg_cluster;
+}
+
+function instancePicks(a, list) {
+  const main = theCluster().primary;
+  return `<div class="field"><span class="field__label">Which PostgreSQL on this server?</span>
+    <div class="pickgrid">${list.map((x, i) => {
+    const say = x.node ? ['', `already here as ${x.node}`] : x.belongs === true ? ['chip--ok', `a copy of ${main}`]
+      : x.belongs === false ? ['chip--warn', `separate, not a copy of ${main}`] : ['', x.up ? 'running' : 'stopped'];
+    return `<button type="button" class="pick${a.picked === i ? ' is-on' : ''}${x.up ? '' : ' is-stopped'}" data-pg-pick="${i}"${canPick(x) ? '' : ' disabled'}>
+      <span class="pick__title">${esc(x.title)}</span>
+      <span class="pick__desc">${esc(x.desc)}${x.port ? ` · port ${esc(x.port)}` : ''}</span>
+      <span class="pick__desc"><span class="chip chip--sm ${say[0]}">${esc(say[1])}</span></span></button>`;
+  }).join('')}</div>
+    <div class="actions actions--start"><button type="button" class="btn btn--ghost btn--sm" data-pg-byhand>It is not in this list</button></div></div>`;
+}
+
+const topoOn = (host) => (((arch.nodes || {}).nodes) || []).filter((n) => n.host === host)
+  .concat(((arch.data || {}).copies || []).filter((c) => c.host === host));
+
+/* A new PostgreSQL gets a port and a name nothing on the server uses. */
+function freePort(a) {
+  const f = a.facts || {};
+  const used = new Set([...(f.listening || []), ...(f.postgres || []).map((p) => p.port), ...topoOn(a.host).map((n) => n.port)]);
+  let p = 5432;
+  while (used.has(p)) p += 1;
+  return p;
+}
+
+function freeInstance(a, name) {
+  const taken = new Set([...((a.facts || {}).postgres || []).map((p) => p.cluster), ...topoOn(a.host).map((n) => n.pg_cluster).filter(Boolean)]);
+  if (!taken.has('main')) return 'main';
+  const base = `${a.kind === 'copy' ? 'c' : 'r'}_${String(name || 'new').toLowerCase().replace(/[^a-z0-9]/g, '_')}`.slice(0, 28);
+  let out = base;
+  for (let i = 2; taken.has(out); i += 1) out = `${base}_${i}`;
+  return out;
+}
+
+/* Values typed so far, kept over a redraw. What nobody touched is worked
+   out again, so a changed answer brings its own port and name. */
+function keepForm() {
+  const form = $('#arch-add-form');
+  if (!form || !arch.add) return;
+  const p = addPayload(form);
+  ['name', 'port', 'pg_cluster'].forEach((k) => { if (arch.add.touched[k]) arch.add[k] = p[k]; });
+  ['public_host', 'mesh_ip', 'service', 'databases'].forEach((k) => {
+    if (form.elements[k]) arch.add[k] = k === 'databases' ? p.databases.join(', ') : p[k] || '';
+  });
+  if (form.elements['arch-add-net']) arch.add.network = p.network;
+  if ($('[data-add-db]')) arch.add.copyDbs = $$('[data-add-db]').filter((x) => x.checked).map((x) => x.dataset.addDb);
+  if (form.elements.readers) arch.add.readers = form.elements.readers.value.trim();
+  if (form.elements.restart_ok) arch.add.restart_ok = form.elements.restart_ok.checked;
+}
+
+function kindCards(a, main) {
+  const c = theCluster();
+  const own = c.adopting && !c.networks_saved;
+  const card = (k, title, desc, off) => (off ? `<div class="netcard is-off"><span class="netcard__title">${esc(title)}</span><span class="netcard__desc">${esc(off)}</span></div>` : `
+    <label class="netcard${a.kind === k ? ' is-on' : ''}"><input type="radio" name="arch-add-kind" value="${k}" ${a.kind === k ? 'checked' : ''}>
+      <span class="netcard__title">${esc(title)}</span><span class="netcard__desc">${esc(desc)}</span></label>`);
+  return `<div class="field"><span class="field__label">What should it be in ${esc(c.name || 'the cluster')}?</span>
+    <div class="netcards">
+      ${card('replica', 'A new replica', `A live copy of everything on ${main}. It can take over if ${main} fails.`,
+    own && `Not possible here yet. Building one rewrites the access file on ${main}, and this cluster was taken on with its own. A replica you already run can be added.`)}
+      ${card('copy', 'A new read copy', 'Only the databases you choose, for reports and reading. It never takes over.')}
+      ${card('register', 'It already runs PostgreSQL', `Add a server that already copies ${main}. Nothing on it changes.`)}
+    </div></div>`;
+}
+
 function addDetails() {
   const a = arch.add;
   const s = a.suggested || { available: { lan: true, tailnet: false, public: true }, addresses: {} };
-  const hasPg = !!(a.facts && ((a.facts.postgres || []).length || (a.facts.containers || []).length));
-  if (!a.runtime) a.runtime = s.runtime || 'host';
-  if (a.service === undefined) a.service = s.service || '';
-  if (!a.kind) a.kind = hasPg ? 'register' : 'replica';
-  // New replicas are built on the host only (PGDG packages, Debian layout).
-  if (a.runtime !== 'host') a.kind = 'register';
-  // A fresh install: the first server is the primary; there is nothing
-  // to clone yet.
+  const c = theCluster();
   const firstServer = !((arch.data || {}).nodes || []).length;
   // While the cluster is being built, servers are only added here; the
   // guided setup installs and copies PostgreSQL once they are all in.
-  const building = !!(state.setup && state.setup.info && !state.setup.info.configured);
-  if (firstServer || building) a.kind = 'register';
+  const plain = firstServer || isBuilding();
+  const found = foundInstances(a);
+  const ours = found.findIndex((x) => x.belongs === true && !x.node);
+  if (plain) a.kind = 'register';
+  if (!a.kind) {
+    a.kind = a.want || (ours >= 0 || found.some(canPick) ? 'register' : 'replica');
+  }
+  const noReplica = c.adopting && !c.networks_saved;
+  if (a.kind === 'replica' && noReplica && !plain) a.kind = found.some(canPick) ? 'register' : 'copy';
   if (!a.network) a.network = s.network || 'lan';
-  const kindCard = (k, title, desc) => `
-    <label class="netcard${a.kind === k ? ' is-on' : ''}"><input type="radio" name="arch-add-kind" value="${k}" ${a.kind === k ? 'checked' : ''}>
-      <span class="netcard__title">${esc(title)}</span><span class="netcard__desc">${esc(desc)}</span></label>`;
-  const pgVer = (state.setup && state.setup.info && state.setup.info.pg_version) || ((arch.data || {}).control_plane || {}).pg_version;
+  const reg = a.kind === 'register';
+  if (reg && a.picked === undefined && !a.byHand && found.length) {
+    const open = found.map((x, i) => i).filter((i) => canPick(found[i]));
+    const same = open.find((i) => found[i].runtime === s.runtime && found[i].service === (s.service || '') && found[i].port === s.port);
+    const i = ours >= 0 ? ours : open.length === 1 ? open[0] : same;
+    if (i !== undefined) pickInstance(a, i);
+  }
+  const byHand = reg && (a.byHand || !found.length);
+  if (byHand && !a.runtime) a.runtime = s.runtime || 'host';
+  if (byHand && a.service === undefined) a.service = s.service || '';
+  const stuck = reg && !byHand && !found.some(canPick);
+  const name = a.touched.name ? a.name : (s.name || '');
+  const port = a.touched.port ? a.port : (reg ? (s.port || 5432) : freePort(a));
+  const inst = a.touched.pg_cluster ? a.pg_cluster : (reg ? (s.pg_cluster || '') : freeInstance(a, name));
+  const input = (label, key, value, more, hint) => `<label class="field"><span class="field__label">${label}${hint ? ` <span class="hint">${hint}</span>` : ''}</span>
+          <input class="field__input" name="${key}" value="${esc(value)}" spellcheck="false" ${more || ''}></label>`;
   return `
     <form class="formgrid" id="arch-add-form" autocomplete="off">
-      <div class="field"><span class="field__label">How does it talk to the other servers?</span>
-        ${netCards('arch-add-net', a.network, s.available, s.addresses, s.network, s.reason)}</div>
+      ${plain ? `<p class="saybox">${firstServer ? 'This is the first server of the cluster. It is added as it is; next we look at what is on it, and the setup installs PostgreSQL if it is not there yet.' : 'It is added as it is. The setup then makes it a standby copy, or uses the database already on it.'}</p>` : kindCards(a, c.primary)}
+      ${!reg && ours >= 0 ? `<p class="saybox">This server already runs a copy of ${esc(c.primary)} (${esc(found[ours].title)}). <button type="button" class="btn btn--secondary btn--sm" data-add-ours>Add that one instead</button></p>` : ''}
+      ${reg && found.length && !a.byHand ? instancePicks(a, found) : ''}
+      ${byHand && !plain && a.facts && !found.length ? '<p class="hint">We found no PostgreSQL on this server. If it is there, say how it runs.</p>' : ''}
+      ${byHand ? `
       <div class="field"><span class="field__label">How does PostgreSQL run there?</span>
         ${runtimeCards('arch-add-runtime', a.runtime)}</div>
-      <div class="field"><span class="field__label">What should it be?</span>
-        <div class="netcards netcards--two">
-          ${firstServer ? kindCard('register', 'The first server', 'Added as it is. Next we look at what is on it; if PostgreSQL is not there yet, the setup installs it.') : building ? kindCard('register', 'Part of the cluster', 'Added as it is. The setup then makes it a standby copy, or uses the database already on it.') : a.runtime === 'host' ? kindCard('replica', 'A new replica', `Install PostgreSQL ${pgVer || ''} and clone the primary onto it over verify-full TLS.`) : `<div class="netcard is-off"><span class="netcard__title">A new replica</span><span class="netcard__desc">Built on bare metal only. Start the container as a replica yourself, then register it here.</span></div>`}
-          ${firstServer || building ? '' : kindCard('register', 'A server that already runs PostgreSQL', 'Add it to the topology as it is. Nothing is changed on it.')}
-        </div></div>
-      <div class="formgrid formgrid--two">
-        ${a.runtime !== 'host' ? `
-        ${dockerPicks(a)}
+      ${found.length ? '<div class="actions actions--start"><button type="button" class="btn btn--ghost btn--sm" data-pg-list>Back to what was found</button></div>' : ''}
+      ${a.runtime !== 'host' ? `<div class="formgrid formgrid--two">${dockerPicks(a)}
         <label class="field field--wide"><span class="field__label">Container or service name</span>
           <input class="field__input" name="service" value="${esc(a.service || '')}" list="arch-containers" spellcheck="false" placeholder="postgres" required></label>
-        ${containerList(a.facts)}` : (((a.facts || {}).containers || []).length ? `<p class="hint field--wide">This server also has ${a.facts.containers.length} PostgreSQL container${a.facts.containers.length === 1 ? '' : 's'}. Choose Docker container or Swarm service above to pick one.</p>` : '')}
-        <label class="field"><span class="field__label">Node name</span>
-          <input class="field__input" name="name" value="${esc(a.name || s.name || '')}" placeholder="db-3" spellcheck="false" required></label>
-        <label class="field"><span class="field__label">Port</span>
-          <input class="field__input" name="port" value="${esc(a.port || s.port || 5432)}" inputmode="numeric"></label>
-        <label class="field"><span class="field__label">Public address <span class="hint">(optional)</span></span>
-          <input class="field__input" name="public_host" value="${esc(a.public_host !== undefined ? a.public_host : (s.addresses.public || ''))}" spellcheck="false"></label>
-        <label class="field"><span class="field__label">Tailnet address <span class="hint">(optional)</span></span>
-          <input class="field__input" name="mesh_ip" value="${esc(a.mesh_ip !== undefined ? a.mesh_ip : (s.addresses.tailnet || ''))}" spellcheck="false"></label>
-        ${a.runtime === 'host' ? `<label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
-          <input class="field__input" name="pg_cluster" value="${esc(a.pg_cluster || s.pg_cluster || '')}" placeholder="automatic" spellcheck="false"></label>` : ''}
-        ${a.kind === 'register' ? `
-        <label class="field"><span class="field__label">Databases PgDog routes to it</span>
-          <input class="field__input" name="databases" value="${esc(a.databases || primaryDbs().join(', '))}" spellcheck="false"></label>` : ''}
+        ${containerList(a.facts)}</div>` : ''}` : ''}
+      ${stuck ? `<p class="saybox">Nothing on this server can be added as it is. To put a copy of ${esc(c.primary)} here, choose ${noReplica ? '' : 'a new replica or '}a new read copy above.</p>` : `
+      ${a.kind === 'copy' ? copyFields(a) : `<div class="field"><span class="field__label">How does it talk to the other servers?</span>
+        ${netCards('arch-add-net', a.network, s.available, s.addresses, s.network, s.reason)}</div>`}
+      <div class="formgrid formgrid--two">
+        ${input('Node name', 'name', name, 'placeholder="db-3" required')}
+        ${input('Port', 'port', port, 'inputmode="numeric"')}
+        ${a.kind === 'copy' ? '' : `
+        ${input('Public address', 'public_host', a.public_host !== undefined ? a.public_host : (s.addresses.public || ''), '', '(optional)')}
+        ${input('Tailnet address', 'mesh_ip', a.mesh_ip !== undefined ? a.mesh_ip : (s.addresses.tailnet || ''), '', '(optional)')}`}
+        ${!reg || (byHand && a.runtime === 'host') ? input('PostgreSQL instance name', 'pg_cluster', inst, 'placeholder="main"', reg ? '(main unless you changed it)' : '(its folder on the server)') : ''}
+        ${reg ? input('Databases PgDog routes to it', 'databases', a.databases !== undefined ? a.databases : primaryDbs().join(', ')) : ''}
       </div>
+      ${a.planError ? `<div class="blocked"><div class="blocked__head"><span class="blocked__icon">✕</span><h3 class="blocked__title">It can't be built yet</h3></div><p class="blocked__msg">${esc(a.planError)}</p></div>` : ''}
       <div class="actions">
-        <button type="submit" class="btn btn--primary btn--sm">${a.kind === 'register' ? 'Add to the topology' : 'Preview the replica'}</button>
-      </div>
+        <button type="submit" class="btn btn--primary btn--sm"${a.kind === 'copy' && (state.copies.data || {}).blocked ? ' disabled' : ''}>${reg ? `Add to ${esc(c.name || 'the cluster')}` : 'Preview every step'}</button>
+      </div>`}
     </form>`;
+}
+
+/* What only a read copy asks: which databases, and who reads them. */
+function copyFields(a) {
+  const d = state.copies.data;
+  if (!d) {
+    loadCopies().then(() => { if (state.copies.data && $('#arch-add-form')) { keepForm(); renderDrawer(); } });
+    return '<div class="skeleton" style="height:90px"></div>';
+  }
+  if (!a.copyDbs) a.copyDbs = [];
+  const none = d.databases_read ? `${esc(d.primary)} holds no databases besides postgres.`
+    : `${esc(d.primary)} did not answer, so its databases can't be listed. Check its login on <a href="#/credentials" data-arch-close>Credentials</a>.`;
+  return `
+    ${d.blocked ? `<p class="saybox">A read copy can't be made yet: ${esc(d.blocked)}. ${d.adopting ? '<a href="#/replication/copies" data-arch-close>See what is missing</a>' : ''}</p>` : ''}
+    <div class="field"><span class="field__label">Databases to copy</span>
+      <div class="checkrow" style="flex-wrap:wrap">${(d.databases || []).map((db) => `
+        <label class="check"><input type="checkbox" data-add-db="${esc(db)}" ${a.copyDbs.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || `<span class="hint">${none}</span>`}</div></div>
+    ${d.asks_readers ? `<label class="field"><span class="field__label">Who may read it</span>
+      <input class="field__input" name="readers" placeholder="10.0.0.8, 10.0.1.0/24" spellcheck="false" value="${esc(a.readers === undefined ? (d.clients || []).join(', ') : a.readers)}">
+      <span class="hint">Addresses or networks.${(d.clients || []).length ? ` Filled in with who is connected to ${esc(d.primary)} now.` : ''}</span></label>` : ''}
+    ${d.adopting ? '' : `<label class="check"><input type="checkbox" name="restart_ok" ${a.restart_ok ? 'checked' : ''}>
+      If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>`}
+    <p class="hint">After a change to the tables themselves, resync the copy: only the rows are kept current.</p>`;
 }
 
 function containerList(facts) {
@@ -1231,35 +1441,56 @@ function primaryDbs() {
 function addPayload(form) {
   const f = new FormData(form);
   const a = arch.add;
+  const reg = a.kind === 'register';
   const out = {
     name: String(f.get('name') || '').trim(),
     host: a.host,
     ssh_user: a.ssh_user || 'root',
     port: Number(f.get('port')) || 5432,
-    public_host: String(f.get('public_host') || '').trim(),
-    mesh_ip: String(f.get('mesh_ip') || '').trim(),
-    network: String(f.get('arch-add-net') || a.network || 'lan'),
-    runtime: String(f.get('arch-add-runtime') || a.runtime || 'host'),
   };
-  if (out.runtime !== 'host') out.service = String(f.get('service') || '').trim();
-  const pgc = String(f.get('pg_cluster') || '').trim();
+  const pgc = String(f.has('pg_cluster') ? f.get('pg_cluster') : (reg && a.pg_cluster) || '').trim();
   if (pgc) out.pg_cluster = pgc;
+  if (a.kind === 'copy') {
+    out.databases = $$('[data-add-db]').filter((x) => x.checked).map((x) => x.dataset.addDb);
+    out.restart_ok = !!f.get('restart_ok');
+    if (f.has('readers')) out.app_cidrs = String(f.get('readers')).trim();
+    return out;
+  }
+  out.public_host = String(f.get('public_host') || '').trim();
+  out.mesh_ip = String(f.get('mesh_ip') || '').trim();
+  out.network = String(f.get('arch-add-net') || a.network || 'lan');
+  if (reg) {
+    out.runtime = String(f.get('arch-add-runtime') || a.runtime || 'host');
+    if (out.runtime !== 'host') out.service = String(f.has('service') ? f.get('service') : a.service || '').trim();
+    out.databases = String(f.get('databases') || '').split(',').map((x) => x.trim()).filter(Boolean);
+  }
   // The control plane keeps the address it reached the server on;
   // the chosen network decides what the other servers use.
   if (out.network === 'lan' && a.suggested && a.suggested.addresses.lan && !a.manual) {
     const t = a.suggested.addresses;
     if (a.host !== t.lan && a.host === t.public) out.public_host = out.public_host || a.host;
   }
-  if (f.has('databases')) {
-    out.databases = String(f.get('databases') || '').split(',').map((x) => x.trim()).filter(Boolean);
-  }
   return out;
 }
 
+const PLAN_PATH = { replica: '/api/replicas', copy: '/api/logical' };
+
 async function addSubmit(form) {
   const a = arch.add;
+  if (a.kind === 'register' && a.picked === undefined && !a.byHand && foundInstances(a).length) {
+    toast('pick which PostgreSQL on this server it is', 'warn');
+    return;
+  }
   const p = addPayload(form);
-  Object.assign(a, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster, runtime: p.runtime, service: p.service });
+  if (a.kind === 'copy' && !p.databases.length) { toast('choose at least one database to copy', 'warn'); return; }
+  if (a.kind !== 'register' && ((a.facts || {}).listening || []).includes(p.port)) {
+    toast(`something on ${a.host} already uses port ${p.port}; ${freePort(a)} is free`, 'warn');
+    return;
+  }
+  // The preview comes back to exactly this form.
+  a.touched = { name: true, port: true, pg_cluster: !!p.pg_cluster };
+  keepForm();
+  a.planError = null;
   const btn = form.querySelector('[type="submit"]');
   busy(btn, true);
   try {
@@ -1271,46 +1502,49 @@ async function addSubmit(form) {
       if (!body.pg_cluster || body.runtime !== 'host') delete body.pg_cluster;
       await jpost('/api/nodes', body);
       const wasFirst = !((arch.data || {}).nodes || []).length;
-      const building = !!(state.setup && state.setup.info && !state.setup.info.configured);
-      toast(building ? `${p.name} is added - now we look at what is on it` : `${p.name} is in the topology`, 'ok');
+      const building = isBuilding();
+      toast(building ? `${p.name} is added - now we look at what is on it` : `${p.name} is in ${theCluster().name || 'the cluster'}`, 'ok');
       closeDrawer();
       if (wasFirst || building) location.hash = '#/setup';
       await refreshAll();
+      if (!building) loadSync();
     } else {
-      const { runtime, service, ...rp } = p;
-      a.plan = await jpost('/api/replicas/plan', rp);
-      a.payload = rp;
+      a.plan = await jpost(`${PLAN_PATH[a.kind]}/plan`, p);
+      a.payload = p;
       a.step = 'plan';
       renderDrawer();
     }
   } catch (err) {
-    toast(err.message, 'bad');
-    busy(btn, false);
+    if (a.kind === 'register') { toast(err.message, 'bad'); busy(btn, false); return; }
+    a.planError = err.message;
+    renderDrawer();
   }
 }
 
-function replicaPlanView() {
+function addPlanView() {
   const a = arch.add;
   const plan = a.plan;
-  const steps = (plan.steps || []).map((s) => `<li class="plan__step"><div><div class="plan__name">${esc(s.name)}</div><p class="plan__desc">${esc(s.description)}</p></div></li>`).join('');
+  const copy = a.kind === 'copy';
   const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
-  return `
+  return `${clusterBox()}
     <div class="plan">
       <div class="plan__head">
         <span class="plan__title">${esc(plan.name)}</span>
-        <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
+        <span class="chip chip--info"><i class="chip__dot"></i>${copy ? 'new read copy' : 'new replica'}, nothing done yet</span>
         <span class="chip">${esc(plan.host)}:${esc(plan.port)}</span>
         <span class="chip">${esc(plan.version)}/${esc(plan.pg_cluster)}</span>
-        <span class="chip">${esc(NET_LABEL[plan.network] || plan.network)}</span>
+        ${copy ? `<span class="chip">${esc(plan.databases.join(', '))}</span>` : `<span class="chip">${esc(NET_LABEL[plan.network] || plan.network)}</span>`}
+        ${plan.restart ? '<span class="chip chip--warn"><i class="chip__dot"></i>restarts every node once</span>' : ''}
+        ${plan.same_server ? '<span class="chip chip--warn"><i class="chip__dot"></i>shares a server</span>' : ''}
       </div>
-      <ol class="plan__steps">${steps}</ol>
+      <ol class="plan__steps">${stepList(plan.steps)}</ol>
       ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
     </div>
     <div class="confirm">
-      <label class="confirm__label" for="arch-replica-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
+      <label class="confirm__label" for="arch-build-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
       <div class="confirm__row">
-        <input class="field__input" id="arch-replica-confirm" data-want="${esc(plan.name)}" autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
-        <button type="button" class="btn btn--danger" id="btn-arch-replica-go" disabled>Build the replica</button>
+        <input class="field__input" id="arch-build-confirm" data-want="${esc(plan.name)}" autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
+        <button type="button" class="btn btn--primary" id="btn-arch-build" disabled>${copy ? 'Create the read copy' : 'Build the replica'}</button>
       </div>
     </div>
     <div class="actions"><button type="button" class="btn btn--ghost btn--sm" data-arch-back="details">Back</button></div>`;
@@ -1435,12 +1669,26 @@ function archClick(ev) {
     openDrawer(kind, b.getAttribute('data-name'));
     return true;
   }
-  if (hit('[data-arch-add]') || hit('#arch-add') || hit('#btn-node-add')) {
-    arch.add = null;
-    openDrawer('add');
-    loadAccess().then(() => { if (arch.drawer && arch.drawer.kind === 'add') renderDrawer(); });
+  if ((b = hit('[data-arch-add], #arch-add, #btn-node-add'))) { openAdd(b.getAttribute('data-arch-add')); return true; }
+  if (hit('[data-cluster-name]')) {
+    keepAddress(keepForm);
+    arch.naming = theCluster().chosen ? theCluster().name : '';
+    renderDrawer();
+    $('#arch-cluster-name').focus();
     return true;
   }
+  if (hit('[data-cluster-cancel]')) { keepAddress(keepForm); arch.naming = undefined; renderDrawer(); return true; }
+  if ((b = hit('[data-cluster-save]'))) { keepAddress(() => {}); saveClusterName(b); return true; }
+  if ((b = hit('[data-arch-known]'))) {
+    Object.assign(arch.add, { host: b.dataset.archKnown, ssh_user: b.dataset.user, conn: 'shared', error: null, checked: null });
+    busy(b, true);
+    readServer().catch((err) => { arch.add.error = err.message; }).finally(() => { if (arch.add) renderDrawer(); });
+    return true;
+  }
+  if ((b = hit('[data-pg-pick]'))) { keepForm(); pickInstance(arch.add, Number(b.dataset.pgPick)); renderDrawer(); return true; }
+  if (hit('[data-pg-byhand]')) { keepForm(); Object.assign(arch.add, { byHand: true, picked: undefined, runtime: null, service: undefined }); renderDrawer(); return true; }
+  if (hit('[data-pg-list]')) { keepForm(); Object.assign(arch.add, { byHand: false, picked: undefined }); renderDrawer(); return true; }
+  if (hit('[data-add-ours]')) { keepForm(); Object.assign(arch.add, { kind: 'register', picked: undefined, byHand: false }); renderDrawer(); return true; }
   if ((b = hit('[data-node-edit]'))) {
     // The Servers page edits through the same editor as the tree.
     openDrawer('node', b.getAttribute('data-node-edit'), 'edit');
@@ -1465,7 +1713,7 @@ function archClick(ev) {
   if ((b = hit('[data-arch-switch]'))) {
     const name = b.getAttribute('data-arch-switch');
     closeDrawer();
-    location.hash = '#/replication';
+    location.hash = '#/replication/switch';
     if (typeof previewSwitch === 'function') previewSwitch(name);
     return true;
   }
@@ -1473,7 +1721,7 @@ function archClick(ev) {
     const form = $('#arch-add-addr');
     const host = form ? String(new FormData(form).get('host') || '').trim() : '';
     if (!host) { toast('the server address is needed', 'warn'); return true; }
-    Object.assign(arch.add, { host, ssh_user: String(new FormData(form).get('ssh_user') || 'root').trim(), step: 'details', manual: true, facts: null, suggested: null, error: null });
+    Object.assign(arch.add, { host, ssh_user: String(new FormData(form).get('ssh_user') || 'root').trim(), step: 'details', manual: true, facts: null, suggested: null, error: null, ...FRESH, touched: {} });
     renderDrawer();
     return true;
   }
@@ -1486,12 +1734,12 @@ function archClick(ev) {
     return true;
   }
   if ((b = hit('#btn-arch-access-go'))) { installKey(b); return true; }
-  if (hit('#btn-arch-replica-go')) {
+  if ((b = hit('#btn-arch-build'))) {
     const a = arch.add;
-    const confirm = (($('#arch-replica-confirm') || {}).value || '').trim();
-    busy(hit('#btn-arch-replica-go'), true);
-    jpost('/api/replicas', { ...a.payload, confirm })
-      .then((job) => { a.step = 'job'; renderDrawer(); watchJob(job); })
+    const confirm = (($('#arch-build-confirm') || {}).value || '').trim();
+    busy(b, true);
+    jpost(PLAN_PATH[a.kind], { ...a.payload, confirm })
+      .then((job) => { a.step = 'job'; renderDrawer(); watchJob(job, () => { loadCopies(); loadSync(); }); })
       .catch((err) => { toast(err.message, 'bad'); renderDrawer(); });
     return true;
   }
@@ -1532,17 +1780,15 @@ function archClick(ev) {
     return true;
   }
   if ((b = hit('[data-docker-pick]')) && arch.add) {
-    const form = $('#arch-add-form');
-    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster }); }
+    keepForm();
     arch.add.service = b.getAttribute('data-docker-pick');
     const port = Number(b.getAttribute('data-docker-port'));
-    if (port) arch.add.port = port;
+    if (port) { arch.add.port = port; arch.add.touched.port = true; }
     renderDrawer();
     return true;
   }
   if (hit('[data-docker-all]') && arch.add) {
-    const form = $('#arch-add-form');
-    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, service: p.service }); }
+    keepForm();
     arch.add.showAll = !arch.add.showAll;
     renderDrawer();
     return true;
@@ -1660,14 +1906,15 @@ function archChange(ev) {
     return;
   }
   if (t.name === 'arch-add-kind' && arch.add) {
-    const form = $('#arch-add-form');
-    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster }); }
-    arch.add.kind = t.value;
+    // Its port and name fit what it was; the new answer brings its own.
+    keepForm();
+    Object.assign(arch.add, { kind: t.value, picked: undefined, planError: null });
+    arch.add.touched = { name: arch.add.touched.name };
     renderDrawer();
+    return;
   }
   if (t.name === 'arch-add-runtime' && arch.add) {
-    const form = $('#arch-add-form');
-    if (form) { const p = addPayload(form); Object.assign(arch.add, { name: p.name, port: p.port, public_host: p.public_host, mesh_ip: p.mesh_ip, network: p.network, pg_cluster: p.pg_cluster, service: p.service }); }
+    keepForm();
     arch.add.runtime = t.value;
     renderDrawer();
     return;
@@ -1685,15 +1932,20 @@ function archChange(ev) {
 
 function archInput(ev) {
   const t = ev.target;
+  if (arch.add && t.form && t.form.id === 'arch-add-form' && ['name', 'port', 'pg_cluster'].includes(t.name)) {
+    arch.add.touched[t.name] = true;
+    const inst = t.form.elements.pg_cluster;
+    if (t.name === 'name' && inst && arch.add.kind !== 'register' && !arch.add.touched.pg_cluster) inst.value = freeInstance(arch.add, t.value.trim());
+  }
   const want = t.getAttribute && t.getAttribute('data-want');
   if (!want) return;
-  const go = { 'arch-access-confirm': '#btn-arch-access-go', 'arch-remove-confirm': '#btn-arch-remove', 'arch-replica-confirm': '#btn-arch-replica-go', 'arch-pool-confirm': '#btn-arch-pool-go' }[t.id];
+  const go = { 'arch-access-confirm': '#btn-arch-access-go', 'arch-remove-confirm': '#btn-arch-remove', 'arch-build-confirm': '#btn-arch-build', 'arch-pool-confirm': '#btn-arch-pool-go' }[t.id];
   if (go && $(go)) $(go).disabled = t.value.trim() !== want;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click', (ev) => {
-    if (ev.target.closest('#arch-drawer, [data-arch-mount], #arch-scrim, .arch-toolbar, #btn-node-add, [data-node-edit]')) {
+    if (ev.target.closest('#arch-drawer, [data-arch-mount], #arch-scrim, .arch-toolbar, #btn-node-add, [data-arch-add], [data-node-edit]')) {
       if (archClick(ev)) { ev.preventDefault(); ev.stopPropagation(); }
     }
   }, true);
@@ -1708,6 +1960,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && arch.drawer) closeDrawer();
+    if (ev.key === 'Enter' && ev.target.id === 'arch-cluster-name') { ev.preventDefault(); $('[data-cluster-save]').click(); }
   });
   document.addEventListener('mouseover', (ev) => {
     const card = ev.target.closest('[data-arch-id]');

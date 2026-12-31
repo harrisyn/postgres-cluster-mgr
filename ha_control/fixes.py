@@ -60,14 +60,14 @@ _FIXES = (
 
 # (what the id starts with, where to go, what the link says)
 _LINKS = (
-    ("adopting", "#/copies", "See what is missing"),
+    ("adopting", "#/replication/copies", "See what is missing"),
     ("no-servers", "#/setup", "Start the setup"),
     ("ssh-fencing", "#/architecture", "Fix the server's access"),
     ("unreachable-", "#/logs?node={node}&source=postgres", "Look at its log"),
     ("state-unknown-", "#/credentials", "Check the database login"),
     ("eol", "#/upgrades", "Open Upgrades"),
-    ("primary-mismatch", "#/replication", "Open Replication"),
-    ("no-primary", "#/replication", "Open Replication"),
+    ("primary-mismatch", "#/replication/switch", "Open Replication"),
+    ("no-primary", "#/replication/switch", "Open Replication"),
     ("pooler-", "#/architecture", "Open PgDog's settings"),
     ("security-hba-", "#/terminal?node={node}", "Open a terminal on {node}"),
 )

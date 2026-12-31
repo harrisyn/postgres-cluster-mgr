@@ -386,6 +386,7 @@ class Store:
             setup=json.loads(meta.get("setup") or "{}"),
             upgrade=json.loads(meta.get("upgrade") or "{}"),
             cloud=json.loads(meta.get("cloud") or "{}"),
+            name=meta.get("cluster_name") or "",
         )
 
     def _write_cluster(self, conn: sqlite3.Connection,
@@ -414,6 +415,7 @@ class Store:
                 ("setup", json.dumps(cluster.setup or {})),
                 ("upgrade", json.dumps(cluster.upgrade or {})),
                 ("cloud", json.dumps(cluster.cloud or {})),
+                ("cluster_name", cluster.name or ""),
                 ("updated_at", time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                              time.gmtime())),
             ],
