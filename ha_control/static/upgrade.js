@@ -168,7 +168,7 @@ function upFollow(job) {
     let j;
     try { j = await api(`/api/jobs/${job.id}`); } catch (_) { return; }
     draw(j);
-    if (j.state !== 'running') { clearInterval(timer); upDone(j); }
+    if (j.state !== 'running') { clearInterval(timer); upDone(j); changed(j); }
   }, 1200);
 }
 

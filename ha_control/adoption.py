@@ -13,6 +13,7 @@ somebody else set up keeps streaming.
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import accessrules
 from . import fixes
@@ -62,12 +63,6 @@ _WHY = {
 }
 
 
-def _uncertified(cluster: Cluster) -> list[str]:
-    root = str(pki.CA().cert_path)
-    return [n.name for n in fixes._nodes(cluster)  # noqa: SLF001
-            if fixes._verifies(n, root) is not None]  # noqa: SLF001
-
-
 def missing(cluster: Cluster) -> list[str]:
     """What still stands in the way of a read copy, in a few words each."""
     out = []
@@ -81,26 +76,50 @@ def missing(cluster: Cluster) -> list[str]:
 
 
 def checks(cluster: Cluster) -> list[dict]:
-    """Every part of a full adoption, and whether it is there."""
+    """Every part of a full adoption, and whether it is there.
+
+    Asked of the servers each time, never remembered: the page reads this
+    right after a fix, and has to see what the fix did. The servers are
+    asked all at once, so that it does not have to wait for it either.
+    """
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        return _checks(cluster, pool)
+
+
+def _checks(cluster: Cluster, pool: ThreadPoolExecutor) -> list[dict]:
     out: list[dict] = []
+    wanted: list[tuple[dict, str, str]] = []
 
     def add(cid: str, title: str, ok: bool, detail: str, fix: str | None = None,
             label: str = "", restart: bool = False, link: dict | None = None) -> None:
         row = {"id": cid, "title": title, "state": "ok" if ok else "todo",
                "detail": detail, "restart": restart}
         if not ok and fix:
-            try:
-                fixes.plan(cluster, fix)
-                row["fix"] = {"id": fix, "label": label}
-            except (fixes.FixError, t.SQLError, t.SSHError, pki.PKIError) as exc:
-                row |= {"state": "blocked", "detail": f"{detail} It can't be done yet: {exc}."}
+            wanted.append((row, fix, label))
         if not ok and link:
             row["link"] = link
         out.append(row)
 
+    def offer(job: tuple[dict, str, str]) -> None:
+        row, fix, label = job
+        try:
+            fixes.plan(cluster, fix)
+            row["fix"] = {"id": fix, "label": label}
+        except (fixes.FixError, t.SQLError, t.SSHError, pki.PKIError) as exc:
+            row |= {"state": "blocked",
+                    "detail": f"{row['detail']} It can't be done yet: {exc}."}
+
     nodes = fixes._nodes(cluster)  # noqa: SLF001
     names = " and ".join(n.name for n in nodes)
-    shut = [n.name for n in nodes if not perf._ssh_ok(n)]  # noqa: SLF001
+    ca = pki.CA()
+    allowed = accessrules.allowed(cluster)
+    ssh = {n.name: pool.submit(perf._ssh_ok, n) for n in nodes}  # noqa: SLF001
+    runs = {n.name: pool.submit(runtimes.find, n) for n in nodes}
+    proven = {n.name: pool.submit(fixes._verifies, n, str(ca.cert_path))  # noqa: SLF001
+              for n in nodes} if ca.exists() else {}
+    block = pool.submit(accessrules.present, cluster.primary_node) if allowed else None
+    settings = pool.submit(_wanted, cluster)
+    shut = [name for name, f in ssh.items() if not f.result()]
     add("servers", "Access to the servers", not shut,
         f"This console can sign in to {names}." if not shut else
         f"This console cannot sign in to {' and '.join(shut)} over SSH, which every "
@@ -108,14 +127,14 @@ def checks(cluster: Cluster) -> list[dict]:
         link={"href": "#/architecture", "label": "Connect it"})
 
     for n in nodes:
-        found = None if n.name in shut else runtimes.find(n)
+        found = None if n.name in shut else runs[n.name].result()
         if found:
             add(f"runtime-{n.name}", f"How PostgreSQL runs on {n.name}", False,
                 f"It runs in {runtimes.words(found)}, which is not recorded here yet.",
                 f"runtime-{n.name}", "Correct it")
 
-    ca = pki.CA()
-    left = _uncertified(cluster) if ca.exists() else [n.name for n in nodes]
+    left = [n.name for n in nodes
+            if n.name not in proven or proven[n.name].result() is not None]
     done = cluster.sslmode == "verify-full" and not left
     add("certificates", "Certificates that can be checked", done,
         "Every server proves who it is, and this console checks it." if done else
@@ -125,20 +144,25 @@ def checks(cluster: Cluster) -> list[dict]:
         + "It is swapped with a reload, and taken back if it does not work.",
         "adopt-certificates", "Set up certificates")
 
-    done = accessrules.allowed(cluster)
+    # What was allowed once can be gone: a file is easily replaced by hand.
+    gone = block is not None and cluster.primary not in shut and block.result() is False
+    done = allowed and not gone
     add("access", "Rules of our own in pg_hba.conf", done,
         "Your rules stay as they are. Ours are in one marked block at the top."
         if done else
+        f"Our marked block is no longer in the file on {cluster.primary}. It can be "
+        "put back at the top; every rule you have stays." if gone else
         "To let a read copy in, a rule has to be added. It goes in one marked block "
         "at the top; every rule you have stays.",
-        "adopt-access", "Allow it")
+        "adopt-access", "Put it back" if gone else "Allow it")
 
     primary = cluster.primary_node
     try:
-        want = _wanted(cluster)
+        want = settings.result()
     except t.SQLError as exc:
         add("settings", "Settings for copies", False,
             f"{primary.name} did not say how it is set up: {exc}")
+        list(pool.map(offer, wanted))
         return out
     add("settings", "Settings for copies", not want,
         "Logical decoding is on, a server can rejoin quickly after a switch, and "
@@ -146,6 +170,7 @@ def checks(cluster: Cluster) -> list[dict]:
         f"{primary.name} still needs "
         + "; ".join(f"{k} = {x} ({_WHY[k]})" for k, x in want.items()) + ".",
         "adopt-settings", "Turn them on", restart=True)
+    list(pool.map(offer, wanted))
     return out
 
 

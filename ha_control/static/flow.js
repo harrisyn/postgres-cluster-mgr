@@ -7,7 +7,7 @@
    ========================================================================== */
 'use strict';
 
-/* opts: { plan, run, body(), label, danger, onDone(job), onCancel() } */
+/* opts: { plan, run, body(), label, danger, onRun(job), onDone(job), onCancel() } */
 function planFlow(box, opts) {
   const send = (path, extra) => api(path, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -44,6 +44,7 @@ function planFlow(box, opts) {
   function watch(job) {
     ran = true;
     progress(job);
+    if (opts.onRun) opts.onRun(job);
     const timer = setInterval(async () => {
       let j;
       try { j = await api(`/api/jobs/${job.id}`); } catch (_) { return; }
@@ -52,8 +53,8 @@ function planFlow(box, opts) {
       clearInterval(timer);
       const v = jobVerdict(j);
       toast(v.toast, v.kind);
-      loadActivity();
       if (opts.onDone) opts.onDone(j);
+      changed(j);
     }, 1200);
   }
 

@@ -1538,6 +1538,7 @@ a.btn { text-decoration: none; }
 .notice__go:empty { display: none; }
 .notice__flow:not(:empty) { margin-top: 12px; }
 .notice__flow .plan, .notice__flow .confirm { background: #fff; }
+#adopt-body > .notice__flow:not(:empty), #notices > .notice__flow:not(:empty) { margin: 0 0 15px; }
 /* "Finish adopting": one row per thing that is there or missing. */
 .adopt--all { margin-bottom: 15px; }
 .adopt__row { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }

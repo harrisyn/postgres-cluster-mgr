@@ -27,6 +27,7 @@ from .config import VERIFYING_SSLMODES, Cluster, Node
 
 AUDIT_TTL = 300
 _CACHE: dict = {}
+_changes = 0
 
 _LOCAL_ADDRS = {"127.0.0.1/32", "::1/128", "samehost"}
 
@@ -157,7 +158,10 @@ def audit_node(node: Node) -> list[dict]:
 
 
 def forget() -> None:
-    """Something was fixed: the next audit looks again."""
+    """Something was changed: the next audit looks again. One that is
+    under way saw the servers before the change, so it is not kept."""
+    global _changes
+    _changes += 1
     _CACHE.clear()
 
 
@@ -171,12 +175,14 @@ def audit(cluster: Cluster, reachable: set[str] | None = None,
     hit = _CACHE.get("audit")
     if hit and hit[0] == key and now - hit[1] < AUDIT_TTL:
         return hit[2]
+    seen = _changes
     out = client_tls_findings(cluster)
     for n in cluster.nodes:
         if reachable is not None and n.name not in reachable:
             continue
         out += audit_node(n)
-    _CACHE["audit"] = (key, now, out)
+    if seen == _changes:
+        _CACHE["audit"] = (key, now, out)
     return out
 
 

@@ -1420,7 +1420,10 @@ function watchJob(job, done) {
       arch.jobTimer = null;
       toast(arch.job.state === 'ok' ? `${job.target}: done` : (arch.job.error || 'it stopped'), arch.job.state === 'ok' ? 'ok' : 'bad');
       if (done) done(arch.job);
-      refreshAll();
+      changed(arch.job);
+      loadArchNodes();
+      // The guided setup follows every change to the servers.
+      if (typeof setupReloadAndScan === 'function') setupReloadAndScan();
     }
   }, 1500);
 }
