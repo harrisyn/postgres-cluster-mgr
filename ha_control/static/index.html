@@ -276,10 +276,33 @@
       <section class="panel" id="panel-monitor">
         <div class="panel__head">
           <h2 class="panel__title">Alerts</h2>
-          <p class="panel__note" id="monitor-note">Sampled in the background; alerts fire after two bad samples in a row</p>
-          <button class="btn btn--secondary btn--sm" id="btn-monitor-window" type="button">24 hours</button>
+          <p class="panel__note" id="monitor-note"></p>
+          <button class="btn btn--ghost btn--sm" id="btn-monitor-test" type="button" hidden>Send a test notification</button>
         </div>
         <div class="panel__body" id="monitor-body"></div>
+      </section>
+      <div class="mon__servers" id="monitor-servers"></div>
+      <section class="panel" id="panel-trends">
+        <div class="panel__head">
+          <h2 class="panel__title">Over time</h2>
+          <div class="mon__ranges" id="monitor-ranges"></div>
+        </div>
+        <div class="panel__body"><div id="monitor-main"></div><div class="mon__tiles" id="monitor-tiles"></div></div>
+      </section>
+      <section class="panel">
+        <div class="panel__head">
+          <h2 class="panel__title">What is being watched</h2>
+          <p class="panel__note">You get an alert when one of these goes wrong</p>
+          <a class="btn btn--ghost btn--sm" href="#/settings/monitoring">Change the limits</a>
+        </div>
+        <div class="panel__body" id="monitor-checks"></div>
+      </section>
+      <section class="panel">
+        <div class="panel__head">
+          <h2 class="panel__title">Recent alerts</h2>
+          <a class="btn btn--ghost btn--sm" id="monitor-past-more" href="#/activity">All activity</a>
+        </div>
+        <div class="panel__body" id="monitor-events"></div>
       </section>
     </div>
 
@@ -518,6 +541,7 @@
 <script src="/static/access.js"></script>
 <script src="/static/flow.js"></script>
 <script src="/static/chart.js"></script>
+<script src="/static/monitor.js"></script>
 <script src="/static/perf.js"></script>
 <script src="/static/backup.js"></script>
 <script src="/static/upgrade.js"></script>

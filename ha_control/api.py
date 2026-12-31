@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
@@ -74,6 +75,7 @@ from . import settings as settings_mod
 from . import sshkeys
 from . import store as store_mod
 from . import transport as transport_mod
+from . import trends as trends_mod
 from . import upgrade as upgrade_mod
 from . import validate as _v
 from .auth import AuthError, CsrfError, NotAuthenticated, NotConfigured
@@ -815,6 +817,7 @@ class Server(ThreadingHTTPServer):
         self.jobs = JobRegistry()
         self.activity = ActivityLog()
         self.monitor: monitor_mod.Monitor | None = None
+        self.trends: trends_mod.Trends | None = None
         self.perf: perf_mod.Collector | None = None
         self.backups: backup_mod.Scheduler | None = None
         self.read_only = os.environ.get(
@@ -1173,6 +1176,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             return
         if path == "/api/monitor":
             self._api_monitor(query)
+            return
+        if path == "/api/monitor/trends":
+            self._api_monitor_trends(query)
             return
         if path == "/api/perf":
             self._api_perf(query)
@@ -2472,6 +2478,33 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
                     pass
         self._json(200, mon.view(window=window))
 
+    def _api_monitor_trends(self, query: str) -> None:
+        """The graphs of one period, from what was recorded: no server is
+        asked, so changing the period is instant."""
+        self._require_session()
+        if self.server.trends is None:
+            self._error(409, "monitoring is turned off in Settings", code="blocked")
+            return
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+        now = time.time()
+        try:
+            if q.get("range"):
+                start, end = now - trends_mod.RANGES[q["range"]], now
+            else:
+                start, end = float(q["from"]), float(q["to"])
+            if not (math.isfinite(start) and math.isfinite(end)):
+                raise ValueError
+        except (KeyError, ValueError):
+            self._error(400, "choose 1h, 6h, 24h, 7d or 30d, or a from and a to")
+            return
+        cluster = cfg.load()
+        try:
+            out = self.server.trends.view(start, end, cluster, now)
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        self._json(200, out)
+
     def _metrics(self) -> None:
         """Prometheus exposition, behind its own bearer token.
 
@@ -3553,6 +3586,12 @@ def serve() -> None:
             activity=srv.activity.add, guard=guard, on_sample=on_sample,
             enrich=enrich)
         srv.monitor.start()
+        try:
+            srv.trends = trends_mod.Trends(cfg.load, srv.monitor)
+            srv.trends.start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"ha-control: the monitoring graphs are off: {redact(str(exc))}",
+                  flush=True)
         print(f"ha-control: monitoring every {interval:g}s"
               + (", alerts are sent on" if notifier else ""), flush=True)
     if not srv.read_only and vault_mod.available():

@@ -262,10 +262,9 @@ On the database servers, a planned switch first dumps every database on the
 old primary into `/var/backups/ha-control/<time>-<node>/`. An upgrade keeps
 the old cluster, stopped, until you finalize it.
 
-Monitoring history (24 hours), alert state and console sessions live
-**in memory**, so a restart clears them. The Activity log and the query
-history are kept, encrypted, next to the store (`audit.db.enc`,
-`history.db.enc`; `backups.db.enc` remembers the restore tests). Commands run
+Alert state and console sessions live **in memory**, so a restart clears
+them. The Activity log, the query history and the monitoring graphs are kept,
+encrypted, next to the store (`audit.db.enc`, `history.db.enc`, `trends.db.enc`; `backups.db.enc` remembers the restore tests). Commands run
 from the console are also written to the container log.
 
 A simple backup, run on the control-plane host:
@@ -523,8 +522,9 @@ server's own address.
 ## 12. Monitoring and alerts
 
 The app samples the cluster every `HA_CONTROL_MONITOR_INTERVAL` seconds and
-keeps 24 hours of history in memory. **Monitoring** shows what is firing and
-each replica's lag over time. **Servers** shows disk, memory, PostgreSQL state
+keeps 30 days of graphs. **Monitoring** shows what is firing, how busy each
+server is, and a large graph of traffic, connections, processor, memory, disk,
+replication lag and more. **Servers** shows disk, memory, PostgreSQL state
 and the last lines of each server's log, with credentials redacted.
 
 Built-in alerts: `primary-down`, `split-brain`, `node-down`,

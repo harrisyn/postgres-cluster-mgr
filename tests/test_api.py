@@ -583,6 +583,20 @@ def test_monitor_reports_firing_alerts(monitored):
     assert body["firing"][0]["alert"]["id"] == "node-down:db-2"
 
 
+def test_the_graphs_need_a_session_and_a_sane_period(monitored, monkeypatch):
+    from ha_control import config, trends
+    client, httpd = monitored
+    monkeypatch.setattr(config, "load", httpd.monitor.load)
+    assert client.get("/api/monitor/trends?range=1h")[0] == 401
+    client.login()
+    assert client.get("/api/monitor/trends?range=1h")[0] == 409
+    httpd.trends = trends.Trends(httpd.monitor.load, query=None, host=None)
+    status, body = client.get("/api/monitor/trends?range=1h")
+    assert status == 200 and body["at"] == []
+    for q in ("", "range=5y", "from=nan&to=1", "from=1&to=2", "from=x&to=y"):
+        assert client.get(f"/api/monitor/trends?{q}")[0] == 400, q
+
+
 def test_metrics_do_not_exist_without_a_token(monitored, monkeypatch):
     client, _ = monitored
     monkeypatch.delenv("HA_CONTROL_METRICS_TOKEN", raising=False)
