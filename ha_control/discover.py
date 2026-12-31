@@ -41,6 +41,11 @@ if command -v tailscale >/dev/null 2>&1; then
 fi
 if command -v pg_lsclusters >/dev/null 2>&1; then
   pg_lsclusters --no-header 2>/dev/null | head -n 20 | sed 's/^/pg=/'
+  # Which cluster each one is: a copy carries its primary's identifier.
+  pg_lsclusters --no-header 2>/dev/null | head -n 20 | while read -r ver name _p _s _o dir _l; do
+    id=$(LC_ALL=C timeout 3 "/usr/lib/postgresql/$ver/bin/pg_controldata" "$dir" 2>/dev/null | sed -n 's/^Database system identifier: *//p')
+    [ -n "$id" ] && echo "pgid=$ver $name $id"
+  done
 fi
 ls -1 /usr/lib/postgresql 2>/dev/null | head -n 20 | sed 's/^/pg_installed=/'
 if command -v ss >/dev/null 2>&1; then
@@ -63,6 +68,10 @@ if command -v docker >/dev/null 2>&1; then
     # Every container, stopped ones too: a stopped database is still the
     # one the operator may mean.
     docker ps -a --format '{{.Names}}|{{.Image}}|{{.Ports}}|{{.Label "com.docker.swarm.service.name"}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}' 2>/dev/null | head -n 100 | sed 's/^/container=/'
+    docker ps --format '{{.Names}}|{{.Image}}|{{.Ports}}' 2>/dev/null | grep -Ei 'postg|timescale|pgvector|crunchy|5432/tcp' | head -n 5 | while IFS='|' read -r c _rest; do
+      id=$(timeout 4 docker exec "$c" sh -c 'LC_ALL=C pg_controldata "$PGDATA"' </dev/null 2>/dev/null | sed -n 's/^Database system identifier: *//p')
+      [ -n "$id" ] && echo "cid=$c $id"
+    done
     swarm=$(docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null || true)
     case "$swarm" in
       "active true")
@@ -235,6 +244,16 @@ def parse(out: str, target: str | None = None) -> dict:
                                           "cluster": m.group(2)[:63],
                                           "port": int(m.group(3)),
                                           "status": m.group(4)[:32]})
+        elif key == "pgid":
+            m = re.fullmatch(r"(\d+) (\S+) (\d{1,20})", val.strip())
+            for p in facts["postgres"] if m else ():
+                if (str(p["version"]), p["cluster"]) == m.group(1, 2):
+                    p["system"] = m.group(3)
+        elif key == "cid":
+            m = re.fullmatch(r"(\S+) (\d{1,20})", val.strip())
+            for c in facts["docker_containers"] + facts["containers"] if m else ():
+                if c["name"] == m.group(1):
+                    c["system"] = m.group(2)
         elif key == "pg_installed":
             if val.strip().isdigit():
                 facts["pg_installed"].append(int(val.strip()))
@@ -325,6 +344,37 @@ def parse(out: str, target: str | None = None) -> dict:
     return facts
 
 
+def place(facts: dict, cluster: Cluster) -> None:
+    """Say of each PostgreSQL found whether it is part of the cluster.
+
+    `belongs`: True for a copy of our primary (the same system
+    identifier), False for a database of its own, None when either side
+    could not be read, which is never taken for a no. `node`: the name it
+    already has here, if it was added before.
+    """
+    rows = facts["postgres"] + facts["docker_containers"]
+    if not rows or cluster.is_empty:
+        return
+    ours = None
+    if cluster.is_set_up:
+        r = t.try_query(cluster.primary_node.dsn(),
+                        "SELECT system_identifier::text FROM pg_control_system()",
+                        timeout=8)
+        ours = str(r.rows[0][0]) if r is not None and r.rows and r.rows[0] else None
+    here = {a["ip"] for a in facts["addresses"] if a["kind"] != "local"}
+    here.add(facts.get("target"))
+    known = [n for n in [*cluster.nodes, *(c.as_node() for c in cluster.logical)]
+             if here & {n.host, n.public_host, n.mesh_ip} - {None}]
+    for row in rows:
+        sysid = row.get("system")
+        row["belongs"] = (sysid == ours) if sysid and ours else None
+        svc = {row.get("name"), row.get("swarm_service")} - {None}
+        row["node"] = next(
+            (n.name for n in known
+             if (n.service in svc if n.service else
+                 row.get("port") == n.port)), None)
+
+
 def _addr_of(facts: dict, kind: str, family: int = 4) -> str | None:
     rows = [a for a in facts["addresses"] if a["kind"] == kind and a["family"] == family]
     iface = facts.get("default_iface")
@@ -410,12 +460,13 @@ def _free_name(name: str | None, nodes) -> str | None:
     """The host's name, or the first free variant of it."""
     if not name:
         return None
-    taken = {n.name for n in nodes}
-    if name not in taken:
+    # db-1 next to DB-1 would be allowed, and would only confuse.
+    taken = {n.name.lower() for n in nodes}
+    if name.lower() not in taken:
         return name
     for i in range(2, 100):
         cand = f"{name[:60]}-{i}"
-        if cand not in taken:
+        if cand.lower() not in taken:
             return cand
     return None
 

@@ -16,7 +16,6 @@ const state = {
   status: null,
   plan: null,
   planTarget: null,
-  replicaPlan: null,
   job: null,
   poll: null,
   creds: { data: null, rotate: null, remove: null, shown: null, rekey: null },
@@ -93,7 +92,7 @@ function newest(what) {
 /* Is somebody typing or deciding? Then a refresh nobody asked for waits. */
 function handsOn() {
   const el = document.activeElement;
-  return !!(state.plan || state.failover || state.replicaPlan || (state.rejoin || {}).plan
+  return !!(state.plan || state.failover || (state.rejoin || {}).plan
     || (state.job && state.job.state === 'running')
     || (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)));
 }
@@ -182,7 +181,6 @@ const PAGES = {
   servers: ['Cluster', 'Servers'],
   cloud: ['Cluster', 'Cloud servers'],
   replication: ['Cluster', 'Replication'],
-  copies: ['Cluster', 'Read copies'],
   monitoring: ['Cluster', 'Monitoring'],
   performance: ['Cluster', 'Performance'],
   backups: ['Cluster', 'Backups'],
@@ -197,6 +195,8 @@ const PAGES = {
 };
 
 function currentPage() {
+  // Read copies used to be a page of its own; old links still land on it.
+  if (/^#\/copies\b/.test(location.hash)) history.replaceState(null, '', '#/replication/copies');
   const m = /^#\/([a-z]+)/.exec(location.hash || '');
   return m && PAGES[m[1]] ? m[1] : null;
 }
@@ -301,7 +301,6 @@ async function loadStatus(force, quiet) {
     renderPooler(data);
     renderNotices(data);
     renderSwitchPanel(data);
-    renderReplicaPanel(data);
     renderRejoinPanel(data);
     loadAutofail();
     const t = new Date(data.generated_at);
@@ -349,7 +348,7 @@ function renderTop(d) {
   }
 
   $('#tb-state').innerHTML = chips.join('');
-  $('#tb-cluster').textContent = `${d.primary} · ${d.nodes.length} nodes`;
+  $('#tb-cluster').textContent = `${(d.cluster || {}).name || d.primary} · ${d.nodes.length} server${d.nodes.length === 1 ? '' : 's'}`;
   renderStats(d);
   const blocked = (d.assessments || []).filter((a) => a.severity === 'blocked').length;
   setBadge('overview', blocked);
@@ -750,64 +749,6 @@ function renderPlan(plan, kind) {
     </div>`;
 }
 
-/* ------------------------------------------------------------- replica -- */
-
-function renderReplicaPanel(d) {
-  const body = $('#replica-body');
-  if (state.job && state.job.action === 'add-replica') {
-    body.innerHTML = renderJob('add-replica', state.job);
-    return;
-  }
-  if (state.replicaPlan) {
-    body.innerHTML = renderReplicaPlan(state.replicaPlan);
-    return;
-  }
-  const primary = d && d.nodes ? (d.nodes.find((n) => n.name === d.actual_primary) || {}) : {};
-  body.innerHTML = `
-    <form class="formgrid" id="replica-form">
-      <div class="formgrid formgrid--two">
-        <label class="field">
-          <span class="field__label">Node name</span>
-          <input class="field__input" id="replica-name" type="text"
-                 placeholder="replica-2" autocomplete="off" spellcheck="false">
-        </label>
-        <label class="field">
-          <span class="field__label">Server</span>
-          <input class="field__input" id="replica-host" type="text"
-                 placeholder="${esc(primary.host || '10.1.0.5')}" autocomplete="off" spellcheck="false">
-        </label>
-        <label class="field">
-          <span class="field__label">Port</span>
-          <input class="field__input" id="replica-port" type="text"
-                 value="5432" inputmode="numeric" autocomplete="off">
-        </label>
-        <label class="field">
-          <span class="field__label">Cluster name <span class="hint">(optional)</span></span>
-          <input class="field__input" id="replica-cluster" type="text"
-                 placeholder="automatic" autocomplete="off" spellcheck="false">
-        </label>
-      </div>
-      <div class="actions">
-        <button class="btn btn--primary" type="submit" id="btn-replica-preview">Preview</button>
-      </div>
-    </form>
-    <p class="hint">
-      PostgreSQL ${esc((state.setup.info && state.setup.info.pg_version) || '')} is installed from the
-      official packages and cloned from the primary over verify-full TLS as the
-      replicator, on its own slot. To keep a copy on the primary's own server, give
-      its address and a free port: it becomes a separate cluster with its own
-      certificate. PgDog starts sending it reads once it streams.
-    </p>`;
-
-  const form = $('#replica-form');
-  if (form) {
-    form.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      previewReplica();
-    });
-  }
-}
-
 function stepList(steps) {
   return (steps || []).map((s) => `
     <li class="plan__step${s.changes === false ? '' : ''}">
@@ -816,69 +757,6 @@ function stepList(steps) {
         ${s.description ? `<p class="plan__desc">${esc(s.description)}</p>` : ''}
       </div>
     </li>`).join('');
-}
-
-function renderReplicaPlan(plan) {
-  const steps = stepList(plan.steps);
-  const warns = (plan.warnings || []).map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('');
-
-  return `
-    <div class="plan">
-      <div class="plan__head">
-        <span class="plan__title">Preview — ${esc(plan.name)}</span>
-        <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
-        <span class="chip">${esc(plan.host)}:${esc(plan.port)}</span>
-        <span class="chip">${esc(plan.version)}/${esc(plan.pg_cluster)}</span>
-        ${plan.same_server ? '<span class="chip chip--warn"><i class="chip__dot"></i>shares a server</span>' : ''}
-      </div>
-      <ol class="plan__steps">${steps}</ol>
-      ${warns ? `<div class="plan__warn">${warns}</div>` : ''}
-    </div>
-    ${state.readOnly ? '' : `
-    <div class="confirm">
-      <label class="confirm__label" for="replica-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
-      <div class="confirm__row">
-        <input class="field__input" id="replica-confirm" type="text"
-               autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
-        <button class="btn btn--danger" id="btn-replica-execute" disabled>Add replica</button>
-      </div>
-    </div>`}
-    <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-replica="1">Cancel</button></div>`;
-}
-
-async function previewReplica() {
-  const name = ($('#replica-name') || {}).value || '';
-  const host = ($('#replica-host') || {}).value || '';
-  const port = ($('#replica-port') || {}).value || '5432';
-  const pgCluster = (($('#replica-cluster') || {}).value || '').trim();
-  if (!name.trim() || !host.trim()) {
-    toast('a node name and a host are required', 'warn');
-    return;
-  }
-  const body = $('#replica-body');
-  body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
-  try {
-    const plan = await api('/api/replicas/plan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: name.trim(), host: host.trim(), port: Number(port) || 5432,
-        ...(pgCluster ? { pg_cluster: pgCluster } : {}) }),
-    });
-    state.replicaPlan = plan;
-    renderReplicaPanel(state.status);
-  } catch (err) {
-    state.replicaPlan = null;
-    const box = $('#replica-body');
-    box.innerHTML = `
-      <div class="blocked">
-        <div class="blocked__head">
-          <span class="blocked__icon">✕</span>
-          <h3 class="blocked__title">Blocked</h3>
-        </div>
-        <p class="blocked__msg">${esc(err.message)}</p>
-      </div>
-      <div class="actions"><button class="btn btn--ghost btn--sm" data-cancel-replica="1">Back</button></div>`;
-  }
 }
 
 /* ---------------------------------------------------------------- jobs -- */
@@ -951,7 +829,7 @@ function renderJob(kind, job) {
   return `
     <div class="plan">
       <div class="plan__head">
-        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', rotate: 'Rotating', mesh: 'Building the private network', 'read copy': 'Creating the read copy', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
+        <span class="plan__title">${esc({ switch: 'Switching', rejoin: 'Rejoining', rotate: 'Rotating', mesh: 'Building the private network', resync: 'Resyncing', remove: 'Removing' }[kind] || 'Adding replica')} — ${esc(job.target)}</span>
         ${stateChip}
       </div>
       <div class="log" style="max-height:none">${rows || '<div class="log__empty">starting…</div>'}</div>
@@ -970,7 +848,6 @@ async function runJob(path, payload, kind, target) {
     });
     state.job = job;
     state.plan = null;
-    state.replicaPlan = null;
     renderPanelFor(kind);
     pollJob(job.id, kind);  } catch (err) {
     toast(err.message, 'bad');
@@ -979,12 +856,11 @@ async function runJob(path, payload, kind, target) {
 
 function renderPanelFor(kind) {
   if (kind === 'switch' || kind === 'failover') renderSwitchPanel(state.status);
-  else if (kind === 'add-replica') renderReplicaPanel(state.status);
   else if (kind === 'rejoin') renderRejoinPanel(state.status);
   else if (kind === 'bootstrap') loadCredentials();
   else if (kind === 'rotate') renderDbRoles();
   else if (kind === 'mesh') loadMesh();
-  else if (String(kind).startsWith('read-copy')) { renderCopies(); renderCopyAdd(); }
+  else if (String(kind).startsWith('read-copy')) renderCopies();
 }
 
 function pollJob(jobId, kind) {
@@ -1009,7 +885,7 @@ function pollJob(jobId, kind) {
           : (job.action === 'bootstrap'
             ? `${job.target} is now on the shared key`
             : `${job.target} is streaming`), 'ok');
-        if (job.action === 'add-replica' || job.action === 'rejoin') loadSync();
+        if (job.action === 'rejoin') loadSync();
       } else {
         toast(job.error || 'the operation failed', 'bad');
       }
@@ -1050,151 +926,8 @@ function renderNodes(data) {
   body.innerHTML = `<div class="noderows">${rows}</div>
     ${editable ? '' : '<p class="hint">The topology still lives in cluster.yaml, which is mounted read-only. Configure HA_CONTROL_STORE to edit it from here.</p>'}`;
 
-  body.querySelectorAll('[data-node-edit]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const node = nodes.find((n) => n.name === btn.dataset.nodeEdit);
-      renderNodeForm(node);
-    });
-  });
   body.querySelectorAll('[data-node-remove]').forEach((btn) => {
     btn.addEventListener('click', () => renderNodeRemove(btn.dataset.nodeRemove));
-  });
-}
-
-function renderNodeForm(node) {
-  const box = $('#node-form');
-  const adding = !node;
-  const n = node || {
-    name: '', host: '', port: 5432, public_host: '', ssh_user: 'root',
-    ssh_key: '', superuser: 'postgres', admin_user: '', service: '',
-    process_name: 'postgres', databases: [], allowed_roles: ['replica'],
-    pg_cluster: 'main',
-  };
-  const roles = n.allowed_roles || [];
-
-  box.innerHTML = `
-    <div class="subpanel">
-      <p class="micro">${adding ? 'Add a node' : `Edit ${esc(n.name)}`}</p>
-      <p class="hint">
-        The address and the credentials the app uses for this node. A node
-        that has been onboarded onto the shared key is reached with that key,
-        whatever the key field below says.
-      </p>
-      <div class="formgrid formgrid--two">
-        ${adding ? `
-        <label class="field">
-          <span class="field__label">Name</span>
-          <input class="field__input" type="text" id="node-name" spellcheck="false"
-                 placeholder="standby-2">
-        </label>` : ''}
-        <label class="field">
-          <span class="field__label">Host</span>
-          <input class="field__input" type="text" id="node-host" spellcheck="false"
-                 value="${esc(n.host)}" placeholder="10.1.0.5">
-        </label>
-        <label class="field">
-          <span class="field__label">Port</span>
-          <input class="field__input" type="number" id="node-port" value="${esc(n.port)}">
-        </label>
-        <label class="field">
-          <span class="field__label">Cluster name</span>
-          <input class="field__input" type="text" id="node-pg-cluster" spellcheck="false"
-                 value="${esc(n.pg_cluster || 'main')}" placeholder="main">
-        </label>
-        <label class="field">
-          <span class="field__label">Public host</span>
-          <input class="field__input" type="text" id="node-public-host" spellcheck="false"
-                 value="${esc(n.public_host || '')}" placeholder="203.0.113.12">
-        </label>
-        <label class="field">
-          <span class="field__label">SSH user</span>
-          <input class="field__input" type="text" id="node-ssh-user" spellcheck="false"
-                 value="${esc(n.ssh_user)}">
-        </label>
-        <label class="field">
-          <span class="field__label">SSH key</span>
-          <input class="field__input" type="text" id="node-ssh-key" spellcheck="false"
-                 value="${esc(n.ssh_key || '')}" placeholder="/root/.ssh/id_rsa">
-        </label>
-        <label class="field">
-          <span class="field__label">Superuser</span>
-          <input class="field__input" type="text" id="node-superuser" spellcheck="false"
-                 value="${esc(n.superuser)}">
-        </label>
-        <label class="field">
-          <span class="field__label">Admin user</span>
-          <input class="field__input" type="text" id="node-admin-user" spellcheck="false"
-                 value="${esc(n.admin_user || '')}">
-        </label>
-        <label class="field">
-          <span class="field__label">Swarm service</span>
-          <input class="field__input" type="text" id="node-service" spellcheck="false"
-                 value="${esc(n.service || '')}" placeholder="my-postgres-replica">
-        </label>
-        <label class="field">
-          <span class="field__label">Databases</span>
-          <input class="field__input" type="text" id="node-databases" spellcheck="false"
-                 value="${esc((n.databases || []).join(', '))}" placeholder="appdb, postgres">
-        </label>
-        <div class="field">
-          <span class="field__label">Allowed roles</span>
-          <div class="checkrow">
-            <label class="check">
-              <input type="checkbox" id="node-role-primary" ${roles.includes('primary') ? 'checked' : ''}> primary
-            </label>
-            <label class="check">
-              <input type="checkbox" id="node-role-replica" ${roles.includes('replica') ? 'checked' : ''}> replica
-            </label>
-          </div>
-        </div>
-      </div>
-      <div class="actions">
-        <button class="btn btn--primary btn--sm" id="btn-node-save">${adding ? 'Add the node' : 'Save the changes'}</button>
-        <button class="btn btn--ghost btn--sm" id="btn-node-cancel">Cancel</button>
-      </div>
-    </div>`;
-
-  $('#btn-node-cancel').addEventListener('click', () => { box.innerHTML = ''; });
-
-  $('#btn-node-save').addEventListener('click', async () => {
-    const roles = [];
-    if ($('#node-role-primary').checked) roles.push('primary');
-    if ($('#node-role-replica').checked) roles.push('replica');
-    const payload = {
-      host: $('#node-host').value.trim(),
-      port: parseInt($('#node-port').value, 10),
-      pg_cluster: $('#node-pg-cluster').value.trim() || 'main',
-      public_host: $('#node-public-host').value.trim(),
-      ssh_user: $('#node-ssh-user').value.trim(),
-      ssh_key: $('#node-ssh-key').value.trim(),
-      superuser: $('#node-superuser').value.trim(),
-      admin_user: $('#node-admin-user').value.trim(),
-      service: $('#node-service').value.trim(),
-      databases: $('#node-databases').value.split(',').map((d) => d.trim()).filter(Boolean),
-      allowed_roles: roles,
-    };
-    if (adding) payload.name = $('#node-name').value.trim();
-    try {
-      if (adding) {
-        await api('/api/nodes', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        toast(`${payload.name} was added`, 'ok');
-      } else {
-        await api(`/api/nodes/${encodeURIComponent(node.name)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        toast(`${node.name} was updated`, 'ok');
-      }
-      box.innerHTML = '';
-      await Promise.all([loadNodes(), loadStatus(true), loadServers(true)]);
-    } catch (err) {
-      toast(err.message, 'bad');
-    }
   });
 }
 
@@ -3058,9 +2791,29 @@ async function loadSync() {
   renderSync();
   renderRejoinPanel(state.status);
   const d = state.sync.data;
-  setBadge('replication', d && !state.sync.error
-    ? d.replicas.filter((r) => !r.in_sync).length : 0);
+  renderReplTabs();
 }
+
+/* Replication in three parts: the replicas that can take over, the read
+   copies that can't, and moving the primary. */
+function renderReplTabs() {
+  const d = state.sync.data;
+  const c = state.copies.data;
+  const out = d && !state.sync.error ? d.replicas.filter((r) => !r.in_sync).length : 0;
+  const bad = c ? c.copies.filter((x) => !x.in_sync).length : 0;
+  setBadge('replication', out + bad);
+  const t = subPage('replicas');
+  const now = ['replicas', 'copies', 'switch'].includes(t) ? t : 'replicas';
+  putTabs($('#repl-tabs'), tabBar('replication', [
+    { id: 'replicas', label: 'Replicas', count: out, tone: 'bad', title: `${out} not in sync` },
+    { id: 'copies', label: 'Read copies', count: bad, tone: 'bad', title: `${bad} need attention` },
+    { id: 'switch', label: 'Switch and failover' },
+  ], now));
+  $$('[data-repl-tab]').forEach((p) => { p.hidden = p.dataset.replTab !== now; });
+  $$('.page[data-page="replication"] [data-arch-add]').forEach((b) => { b.hidden = state.readOnly; });
+}
+
+document.addEventListener('ha:page', (e) => { if (e.detail === 'replication') renderReplTabs(); });
 
 function renderSync() {
   const body = $('#sync-body');
@@ -3076,8 +2829,12 @@ function renderSync() {
     return;
   }
   $('#sync-note').textContent = `Checked ${ago(Date.parse(d.checked_at) / 1000)} against ${d.primary} at ${d.lsn}, timeline ${d.timeline}`;
-  if (!d.replicas.length) { body.innerHTML = '<p class="hint" style="margin:0">There are no replicas.</p>'; return; }
-  body.innerHTML = `<div class="noderows">${d.replicas.map((r) => `
+  const strangers = copyStrangers(state.copies.data);
+  if (!d.replicas.length) {
+    body.innerHTML = strangers || `<p class="hint" style="margin:0">None yet. A replica is a live copy of ${esc(d.primary)} that can take over if it fails.</p>`;
+    return;
+  }
+  body.innerHTML = `${strangers}<div class="noderows">${d.replicas.map((r) => `
     <div class="noderow">
       <span class="noderow__name">${esc(r.name)}</span>
       <span class="noderow__addr">${r.in_sync
@@ -3172,7 +2929,7 @@ async function previewRejoin(name, method) {
 
 /* ---------------------------------------------------------- read copies -- */
 
-state.copies = { data: null, plan: null, form: { databases: [] }, counts: {}, action: null };
+state.copies = { data: null, counts: {}, action: null };
 
 async function loadCopies() {
   const last = newest('copies');
@@ -3189,40 +2946,37 @@ async function loadCopies() {
   if (!last()) return;
   state.copies.data = data;
   if (!state.copies.action) renderCopies();
-  if (!state.copies.plan) {
-    // What was typed or ticked survives the redraw.
-    if (($('#copy-name') || {}).value || ($('#copy-host') || {}).value || $('[data-copy-db]:checked')) copyForm();
-    renderCopyAdd();
-  }
   if (!adopting) loadAdoption();
-  const bad = state.copies.data.copies.filter((c) => !c.in_sync).length;
-  setBadge('copies', bad);
+  renderSync();
+  renderReplTabs();
 }
 
-// What already follows the primary but is not a read copy: whole-server
-// replicas, and logical readers that something else set up.
-function copyFollowers(d) {
-  const row = (name, addr, what, chip, tone) => `
+function followerRow(name, addr, what, chip, tone, go = '') {
+  return `
     <div class="srv"><div class="srv__id"><b>${esc(name)}</b>${addr ? `<code>${esc(addr)}</code>` : ''}</div>
       <div class="srv__what">${esc(what.filter(Boolean).join(' · '))}</div>
-      <span class="chip chip--${tone}" style="justify-self:start"><i class="chip__dot"></i>${esc(chip)}</span></div>`;
-  const dbs = d.databases || [];
-  const replicas = (d.replicas || []).map((r) => {
-    const off = r.state === 'disconnected';
-    return row(r.node || r.app || 'A replica', r.address || r.addr, [
-      dbs.length ? `Every database: ${dbs.join(', ')}` : 'Every database',
-      off && 'not connected to the primary now', lagText(r.lag_bytes),
-      !r.node && 'not one of the servers you added'],
-    off ? 'not connected' : (r.state || 'state not known'), off ? 'bad' : (r.state === 'streaming' ? 'ok' : 'warn'));
-  });
-  const readers = (d.readers || []).map((r) => row(r.app || r.slot || 'A reader', r.addr, [
+      <span class="chip chip--${tone}" style="justify-self:start"><i class="chip__dot"></i>${esc(chip)}</span>${go && `<div class="srv__go">${go}</div>`}</div>`;
+}
+
+const followerList = (title, hint, rows) => (rows.length ? `<p class="micro">${title}</p>
+  <p class="hint" style="margin:4px 0 10px">${hint}</p><div class="srvlist" style="margin-bottom:20px">${rows.join('')}</div>` : '');
+
+// Whole-server replicas that follow the primary but were never added here.
+function copyStrangers(d) {
+  const rows = ((d || {}).replicas || []).filter((r) => !r.node).map((r) => followerRow(
+    r.app || 'A replica', r.address || r.addr, [r.state === 'disconnected' && 'not connected to the primary now', lagText(r.lag_bytes)],
+    r.state === 'disconnected' ? 'not connected' : (r.state || 'state not known'), r.state === 'streaming' ? 'ok' : 'warn',
+    state.readOnly ? '' : '<button type="button" class="btn btn--secondary btn--sm" data-arch-add="register">Add it</button>'));
+  return followerList('Not added yet', 'These copy the primary, but HA Control does not look after them until you add them.', rows);
+}
+
+// Logical readers that something else set up.
+function copyFollowers(d) {
+  const readers = (d.readers || []).map((r) => followerRow(r.app || r.slot || 'A reader', r.addr, [
     `Reads changes from ${r.db || 'one database'}`, lagText(r.lag_bytes), 'not made by HA Control'],
   r.state || 'connected', r.state === 'streaming' ? 'ok' : 'warn'));
-  const group = (title, hint, rows) => (rows.length ? `<p class="micro">${title}</p>
-    <p class="hint" style="margin:4px 0 10px">${hint}</p><div class="srvlist" style="margin-bottom:20px">${rows.join('')}</div>` : '');
   return (d.replication_error ? `<p class="saybox saybox--bad" style="margin-bottom:15px">We could not read what follows the primary: ${esc(d.replication_error)}</p>` : '')
-    + group('Whole-server replicas', 'A live copy of the entire server, for reading and for taking over. Look after these on <a href="#/replication">Replication</a>.', replicas)
-    + group('Other logical readers', 'Something else reads changes from the primary. HA Control leaves these alone.', readers);
+    + followerList('Other logical readers', 'Something else reads changes from the primary. HA Control leaves these alone.', readers);
 }
 
 // A cluster that was taken on as it is: what is in place, what is missing,
@@ -3316,100 +3070,16 @@ function renderCopies() {
   }).join('');
 }
 
-function renderCopyAdd() {
-  const body = $('#copy-add-body');
-  const d = state.copies.data;
-  if (!body || !d) return;
-  if (state.job && state.job.action === 'read-copy') { body.innerHTML = renderJob('read copy', state.job); return; }
-  const plan = state.copies.plan;
-  if (plan) {
-    body.innerHTML = `
-      <div class="plan">
-        <div class="plan__head">
-          <span class="plan__title">Preview — ${esc(plan.name)}</span>
-          <span class="chip chip--info"><i class="chip__dot"></i>dry run</span>
-          <span class="chip">${esc(plan.host)}:${esc(plan.port)} · ${esc(plan.version)}/${esc(plan.pg_cluster)}</span>
-          <span class="chip">${esc(plan.databases.join(', '))}</span>
-          ${plan.restart ? '<span class="chip chip--warn"><i class="chip__dot"></i>restarts every node once</span>' : ''}
-        </div>
-        <ol class="plan__steps">${stepList(plan.steps)}</ol>
-        ${(plan.warnings || []).length ? `<div class="plan__warn">${plan.warnings.map((w) => `<p><span>!</span><span>${esc(w)}</span></p>`).join('')}</div>` : ''}
-      </div>
-      ${state.readOnly ? '' : `
-      <div class="confirm">
-        <label class="confirm__label" for="copy-create-confirm">Type <b>${esc(plan.name)}</b> to confirm</label>
-        <div class="confirm__row">
-          <input class="field__input" id="copy-create-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(plan.name)}">
-          <button class="btn btn--primary" id="btn-copy-create" disabled>Create the read copy</button>
-        </div>
-      </div>`}
-      <div class="actions"><button class="btn btn--ghost btn--sm" data-copy-plan-cancel="1">Cancel</button></div>`;
-    return;
-  }
-  const f = state.copies.form;
-  body.innerHTML = `
-    ${d.blocked ? `<p class="saybox" style="margin-bottom:15px">A read copy can't be made yet: ${esc(d.blocked)}.</p>` : ''}
-    <div class="formgrid formgrid--two">
-      <label class="field"><span class="field__label">Name</span>
-        <input class="field__input" id="copy-name" type="text" placeholder="reports" spellcheck="false" value="${esc(f.name || '')}"></label>
-      <label class="field"><span class="field__label">Server</span>
-        <input class="field__input" id="copy-host" type="text" placeholder="10.1.0.9" spellcheck="false" value="${esc(f.host || '')}"></label>
-      <label class="field"><span class="field__label">Port</span>
-        <input class="field__input" id="copy-port" type="text" inputmode="numeric" value="${esc(f.port || 5432)}"></label>
-      <label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
-        <input class="field__input" id="copy-cluster" type="text" placeholder="automatic" spellcheck="false" value="${esc(f.pg_cluster || '')}"></label>
-    </div>
-    ${d.asks_readers ? `<label class="field" style="margin-top:15px"><span class="field__label">Who may read it</span>
-      <input class="field__input" id="copy-readers" type="text" placeholder="10.0.0.8, 10.0.1.0/24" spellcheck="false" value="${esc(f.app_cidrs == null ? (d.clients || []).join(', ') : f.app_cidrs)}">
-      <span class="hint">Addresses or networks.${(d.clients || []).length ? ` Filled in with who is connected to ${esc(d.primary)} now.` : ''}</span></label>` : ''}
-    <p class="micro" style="margin-top:15px">Databases to copy</p>
-    <div class="checkrow" style="flex-wrap:wrap;margin:8px 0 4px">${(d.databases || []).map((db) => `
-      <label class="check"><input type="checkbox" data-copy-db="${esc(db)}" ${f.databases.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || `<span class="hint">${d.databases_read ? `${esc(d.primary)} holds no databases besides postgres.` : `${esc(d.primary)} did not answer, so its databases can't be listed. Check its login on <a href="#/credentials">Credentials</a>.`}</span>`}</div>
-    ${d.adopting ? '' : `<label class="check" style="margin-top:10px"><input type="checkbox" id="copy-restart" ${f.restart_ok ? 'checked' : ''}>
-      If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>`}
-    <div class="actions"><button class="btn btn--primary" id="btn-copy-preview" ${d.blocked ? 'disabled' : ''}>Preview</button></div>
-    <p class="hint">The copy is installed and hardened like a primary, then subscribes to the primary over verify-full TLS as a read-only replication role. Schema changes and sequence values are not replicated: after a schema change, resync it.</p>`;
-}
-
-function copyForm() {
-  const f = state.copies.form;
-  f.name = (($('#copy-name') || {}).value || '').trim();
-  f.host = (($('#copy-host') || {}).value || '').trim();
-  f.port = Number((($('#copy-port') || {}).value || '5432').trim()) || 5432;
-  f.pg_cluster = (($('#copy-cluster') || {}).value || '').trim();
-  f.restart_ok = !!($('#copy-restart') || {}).checked;
-  f.databases = Array.from(document.querySelectorAll('[data-copy-db]')).filter((x) => x.checked).map((x) => x.getAttribute('data-copy-db'));
-  const out = { name: f.name, host: f.host, port: f.port, databases: f.databases, restart_ok: f.restart_ok };
-  if (f.pg_cluster) out.pg_cluster = f.pg_cluster;
-  if ($('#copy-readers')) f.app_cidrs = out.app_cidrs = $('#copy-readers').value.trim();
-  return out;
-}
-
-async function previewCopy(btn) {
-  const payload = copyForm();
-  busy(btn, true);
-  try {
-    state.copies.plan = await api('/api/logical/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    state.copies.plan.payload = payload;
-  } catch (err) {
-    toast(err.message, 'bad');
-  } finally {
-    busy(btn, false);
-  }
-  renderCopyAdd();
-}
-
 async function copyJob(path, payload, action) {
   try {
     const job = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     state.job = job;
-    state.copies.plan = null;
     state.copies.action = null;
-    renderCopies(); renderCopyAdd();
+    renderCopies();
     if (state.poll) clearInterval(state.poll);
     state.poll = setInterval(async () => {
       try { state.job = await api(`/api/jobs/${job.id}`); } catch (_) { clearInterval(state.poll); return; }
-      renderCopies(); renderCopyAdd();
+      renderCopies();
       if (state.job.state !== 'running') {
         clearInterval(state.poll); state.poll = null;
         toast(state.job.state === 'ok' ? `${job.target}: done` : (state.job.error || 'the operation failed'), state.job.state === 'ok' ? 'ok' : 'bad');
@@ -3436,9 +3106,8 @@ document.addEventListener('ha:changed', () => {
 // These are read once at the start, so on opening one it is read again.
 document.addEventListener('ha:page', (ev) => {
   if ($('#console').hidden || !state.status) return;
-  if (ev.detail === 'copies') loadCopies();
   if (ev.detail === 'servers') loadServers();
-  if (ev.detail === 'replication') loadSync();
+  if (ev.detail === 'replication') { loadSync(); loadCopies(); }
   if (Date.now() - (state.statusAt || 0) > 10000 && !handsOn()) loadStatus(false, true);
 });
 
@@ -3488,8 +3157,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('#btn-servers-refresh').addEventListener('click', () => loadServers(true));
 
-  $('#btn-node-add').addEventListener('click', () => renderNodeForm(null));
-
   $('#btn-logout').addEventListener('click', async () => {
     try {
       await api('/api/session', { method: 'DELETE' });
@@ -3525,10 +3192,6 @@ document.addEventListener('DOMContentLoaded', () => {
       const btn = $('#btn-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== target;
     }
-    if (id === 'copy-create-confirm') {
-      const btn = $('#btn-copy-create');
-      if (btn) btn.disabled = ev.target.value.trim() !== (state.copies.plan ? state.copies.plan.name : '');
-    }
     if (id === 'af-confirm') {
       const btn = $('#btn-af-on');
       if (btn) btn.disabled = ev.target.value.trim() !== 'automatic';
@@ -3558,11 +3221,6 @@ document.addEventListener('DOMContentLoaded', () => {
       const want = state.rejoin.plan ? state.rejoin.plan.node : '';
       const btn = $('#btn-rejoin-execute');
       if (btn) btn.disabled = ev.target.value.trim() !== want;
-    }
-    if (id === 'replica-confirm') {
-      const target = state.replicaPlan ? state.replicaPlan.name : '';
-      const btn = $('#btn-replica-execute');
-      if (btn) btn.disabled = ev.target.value.trim() !== target;
     }
   });
 
@@ -3733,13 +3391,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (sb('#btn-secret-hide')) { state.creds.shown = null; renderAppLogins(); return; }
     if (sb('#btn-copies-refresh')) { loadCopies(); return; }
-    if (sb('#btn-copy-preview')) { previewCopy(sb('#btn-copy-preview')); return; }
-    if (sb('[data-copy-plan-cancel]')) { state.copies.plan = null; renderCopyAdd(); return; }
-    if (sb('#btn-copy-create') && state.copies.plan) {
-      const plan = state.copies.plan;
-      copyJob('/api/logical', { ...plan.payload, confirm: (($('#copy-create-confirm') || {}).value || '').trim() }, 'read-copy');
-      return;
-    }
     if (sb('[data-copy-counts]')) {
       const b = sb('[data-copy-counts]'); const name = b.getAttribute('data-copy-counts');
       busy(b, true);
@@ -3799,32 +3450,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    const rexec = ev.target.closest('#btn-replica-execute');
-    if (rexec && state.replicaPlan) {
-      const name = state.replicaPlan.name;
-      const typed = ($('#replica-confirm') || {}).value || '';
-      if (typed.trim() !== name) { toast('the name does not match', 'bad'); return; }
-      busy(rexec, true);
-      runJob('/api/replicas', {
-        name,
-        host: state.replicaPlan.host,
-        port: state.replicaPlan.port,
-        pg_cluster: state.replicaPlan.pg_cluster,
-        confirm: typed.trim(),
-      }, 'add-replica', name);
-      return;
-    }
-
     if (ev.target.closest('[data-cancel]')) {
       state.plan = null;
       state.planTarget = null;
       renderSwitchPanel(state.status);
-      return;
-    }
-
-    if (ev.target.closest('[data-cancel-replica]')) {
-      state.replicaPlan = null;
-      renderReplicaPanel(state.status);
       return;
     }
 

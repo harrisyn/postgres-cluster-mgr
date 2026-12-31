@@ -143,6 +143,17 @@ def pg_cluster(value: str) -> str:
     return v
 
 
+def cluster_title(value: str) -> str:
+    """What people call the cluster: one short line, or nothing."""
+    s = " ".join(str(value or "").split())
+    if len(s) > 60:
+        raise ValidationError("the cluster's name can be at most 60 characters")
+    if not s.isprintable():
+        raise ValidationError("the cluster's name has a character that "
+                              "can't be shown")
+    return s
+
+
 def cidr(value: str) -> str:
     """A network in CIDR form, never one that matches every address."""
     try:

@@ -198,7 +198,7 @@ pooler:                          # an existing PgDog, if you have one
 | `allowed_roles` | `[replica]` | The most the app may do with the node. A node without `primary` here is never promoted. The configured primary must include `primary`. |
 | `runtime` | auto | `host`, `container` or `swarm`. Auto means `swarm` when `service` is set, `host` otherwise. |
 | `service` | none | The container name (`runtime: container`) or Swarm service name (`runtime: swarm`). |
-| `pg_cluster` | `main` | The Debian cluster name. A same-server replica gets its own (e.g. `r_db-3`). |
+| `pg_cluster` | `main` | The PostgreSQL instance name (Debian calls it the cluster name). A same-server replica gets its own (e.g. `r_db-3`). |
 | `process_name` | `postgres` | The process name for status checks. |
 
 ### Cluster fields

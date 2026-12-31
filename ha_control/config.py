@@ -12,6 +12,7 @@ unreachable cluster.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -299,6 +300,15 @@ class Cluster:
     # {"adopted": true} a cluster taken on as it is, with nothing changed,
     # and {"tls_only": true} one that got our certificates and nothing else.
     setup: dict = field(default_factory=dict)
+    # What the operator calls this cluster. Empty: worked out from the
+    # servers' names (`title`). Only ever shown to people.
+    name: str = ""
+
+    @property
+    def title(self) -> str:
+        """The name to show: the one that was set, or the one worked out."""
+        return self.name or suggest_name([n.name for n in self.nodes],
+                                         self.primary)
 
     @property
     def hardened(self) -> bool:
@@ -353,6 +363,10 @@ class Cluster:
             raise ConfigError("no nodes are configured")
 
         names = [n.name for n in self.nodes]
+        try:
+            self.name = v.cluster_title(self.name)
+        except v.ValidationError as exc:
+            raise ConfigError(str(exc)) from None
         dupes = {n for n in names if names.count(n) > 1}
         if dupes:
             raise ConfigError(f"duplicate node names: {sorted(dupes)}")
@@ -490,6 +504,32 @@ class Cluster:
 
         if self.max_lag_bytes <= 0:
             raise ConfigError("max_lag_bytes must be positive")
+
+
+# Parts of a server's name that say what it does, not whose it is.
+_ROLE_WORDS = re.compile(
+    r"(db|dbs|database|pg|pgsql|postgres|postgresql|sql|node|server|srv|host|vm|"
+    r"primary|main|master|standby|replica|secondary|slave|read|copy)?\d*", re.I)
+
+
+def suggest_name(names: list[str], primary: str = "") -> str:
+    """A name for the cluster, from what its servers have in common.
+
+    Serenity-DB and Serenity-Dedi-2 give "Serenity". Servers that share
+    nothing give the primary's name, which is at least recognisable.
+    """
+    if not names:
+        return ""
+    split = [re.split(r"[-_.]", n) for n in names]
+    common = []
+    for parts in zip(*split):
+        if len({p.lower() for p in parts}) != 1:
+            break
+        common.append(parts[0])
+    while common and _ROLE_WORDS.fullmatch(common[-1]):
+        common.pop()
+    word = "-".join(common)
+    return word if len(word) >= 3 else f"{primary or names[0]} cluster"
 
 
 def _check_node_fields(n: "Node") -> None:
@@ -714,6 +754,7 @@ def load_yaml(path: str | Path | None = None) -> Cluster:
     if not isinstance(su, dict):
         raise ConfigError(f"{p}: 'setup' has to be a mapping")
     cluster.setup = dict(su)
+    cluster.name = str(raw.get("name") or "")
     return _apply_env(cluster)
 
 
@@ -780,6 +821,8 @@ def dump(cluster: Cluster, path: str | Path) -> Path:
         if n.pg_cluster != "main":
             entry["pg_cluster"] = n.pg_cluster
         doc["nodes"].append(entry)
+    if cluster.name:
+        doc["name"] = cluster.name
     if cluster.pg_version:
         doc["postgres_version"] = cluster.pg_version
     if cluster.sslmode != DEFAULT_SSLMODE or cluster.ssl_root_cert:

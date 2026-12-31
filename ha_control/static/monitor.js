@@ -98,9 +98,10 @@ function monPut(id, html) {
 const MON_FIX = [
   [/^(disk):/, '#/performance/tables', 'See the largest tables'],
   [/^connections:/, '#/performance/running', 'See what runs now'],
-  [/^(lag|not-streaming|slot-|sync-off|split-brain|primary-down)/, '#/replication', 'Open Replication'],
+  [/^(split-brain|primary-down)/, '#/replication/switch', 'Open Replication'],
+  [/^(lag|not-streaming|slot-|sync-off)/, '#/replication', 'Open Replication'],
   [/^node-down:/, '#/servers', 'Look at the server'],
-  [/^copy:/, '#/copies', 'Open Read copies'],
+  [/^copy:/, '#/replication/copies', 'Open Read copies'],
   [/^cert:/, '#/credentials', 'Open Credentials'],
   [/^backup-/, '#/backups', 'Open Backups'],
   [/^eol/, '#/upgrades', 'Open Upgrades'],

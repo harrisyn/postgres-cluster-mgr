@@ -302,7 +302,7 @@ Step 1 (**Check the basics**) tells you what is still missing:
 | A certificate authority exists | nothing to do: Setup creates one |
 
 The sidebar pages are Get started (until the cluster is built; then you
-reach Setup from the Overview), Overview, Architecture, Servers, Replication, Read copies, Monitoring,
+reach Setup from the Overview), Overview, Architecture, Servers, Replication, Monitoring,
 Performance, Network, Credentials, Activity and Settings.
 Anything in **Settings** asks for your password again before it saves.
 
@@ -439,8 +439,8 @@ public address) and fills in the form.
 
 | The server runs PostgreSQL… | What to do |
 | --- | --- |
-| **not yet** (a fresh Debian/Ubuntu server) | **Replication → Add replica** (or build it from the Architecture tree). It installs the cluster's version, issues a certificate, clones the primary with `pg_basebackup` over `verify-full` TLS on its own replication slot, and adds it to PgDog. |
-| **on the same server as another node** | Add replica with a different port. It becomes its own Debian cluster (`r_<name>`) with its own data directory, unit and certificate. It protects you from a broken cluster, not from a lost server, so it isn't offered as a failover target unless you say so. |
+| **not yet** (a fresh Debian/Ubuntu server) | **Replication → Add a replica** (the same panel as **Add a node** on Architecture and Servers). It installs the cluster's version, issues a certificate, clones the primary with `pg_basebackup` over `verify-full` TLS on its own replication slot, and adds it to PgDog. |
+| **on the same server as another node** | Add a replica and pick that server under *Use a server that is already here*; a free port and instance name are filled in. It becomes its own Debian cluster (`r_<name>`) with its own data directory, unit and certificate. It protects you from a broken cluster, not from a lost server, so it isn't offered as a failover target unless you say so. |
 | **on bare metal already** | Register it as an existing node (runtime `host`). It is monitored and can be fenced, switched and rejoined. |
 | **in a Docker container** | Register it with runtime `container` and the container's name. Fencing turns off its restart policy and stops it. |
 | **as a Docker Swarm service** | Register it with runtime `swarm` and the service name. Fencing runs `docker service update --replicas 0` over SSH on the node's host, so that host must be a Swarm manager. |

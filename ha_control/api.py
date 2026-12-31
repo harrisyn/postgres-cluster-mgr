@@ -1391,6 +1391,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             if path == "/api/credentials/shared-key":
                 self._api_shared_key()
                 return
+            if path == "/api/cluster/name":
+                self._api_cluster_name()
+                return
             if path == "/api/nodes":
                 self._api_node_add()
                 return
@@ -1660,6 +1663,7 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             return
         self._json(200, {
             **snap,
+            "cluster": topology_mod.cluster_view(cluster),
             "fencing": fence,
             "assessments": notes,
             "read_only": self.server.read_only,
@@ -1909,6 +1913,23 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             "primary": cluster.primary,
             "editable": store_mod.store_path() is not None,
         })
+
+    def _api_cluster_name(self) -> None:
+        """Name the cluster. An empty name goes back to the worked out one."""
+        sess = self._mutating()
+        if sess is None:
+            return
+        data = self._read_json()
+        store = self._editable_store()
+        if store is None:
+            return
+        name = _v.cluster_title(data.get("name"))
+        cluster = store.mutate(lambda c: setattr(c, "name", name))
+        self.server.activity.add(sess.username or "operator",
+                                 f"cluster named -> {cluster.title}", "ok",
+                                 "only what it is called here; nothing "
+                                 "changed on the servers")
+        self._json(200, topology_mod.cluster_view(cluster))
 
     def _api_node_add(self) -> None:
         """Add a node to the topology."""
@@ -2164,6 +2185,8 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
                    else cluster.ssh_key_override)
         out = discover_mod.run(host, user, key,
                                cluster if not name else _without(cluster, name))
+        if not name:
+            discover_mod.place(out["facts"], cluster)
         self.server.activity.add(sess.username or "operator",
                                  f"discover -> {host}", "ok",
                                  "read the server's addresses (read-only)")

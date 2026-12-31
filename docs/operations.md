@@ -31,8 +31,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with the traffic PgDog measures moving on the wires. Click PgDog for its live traffic and logs, a database for its logs, any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
 | Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
 | Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
-| Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |
-| Read copies | copies of chosen databases: state, lag, row counts, resync, remove; and the whole-server replicas that already exist |
+| Replication | three tabs. **Replicas**: every whole-server copy and whether it is in sync, Add a replica, Rejoin, zero-loss. **Read copies**: copies of chosen databases (state, lag, row counts, resync, remove) and Add a read copy. **Switch and failover**: Switch primary, Emergency failover, Automatic failover |
 | Monitoring | firing alerts, each server's load now, a large graph of 11 measurements over up to 30 days, what is being watched, recent alerts, a test notification |
 | Network | the optional Tailscale network |
 | Setup | readiness checks and the guided build (also `ha-control init`). In the sidebar until it is complete; after that, **Open the setup** on the Overview |
@@ -390,10 +389,28 @@ a switch to it, a pg_rewind rejoin of the old primary, a third replica,
 a switch back (repointing the third), and a fresh-clone rejoin. All
 three clusters ended with identical data.
 
+### Adding a node
+
+Every way in opens the same **Add a node** panel: from Architecture and
+Servers, and from *Add a replica* and *Add a read copy* on Replication, which
+only pick the answer for you. It says at the top which cluster the node joins.
+Pick a server that is already here, or give a new address, then say what it
+should be: a new replica, a new read copy, or a PostgreSQL that already runs.
+
+The cluster's name is worked out from what the server names share
+(`Serenity-DB` and `Serenity-Dedi-2` give *Serenity*). **Rename** in that
+panel, or in the control plane's panel on Architecture, sets your own. It is
+only a label; nothing on the servers changes.
+
+For a new replica or read copy, the port and the PostgreSQL instance name are
+filled in with ones that are free on that server. For one that already runs,
+every PostgreSQL found there is listed, and each says whether it is a copy of
+your primary, by comparing system identifiers. A separate database can't be
+picked: the console looks after one cluster.
+
 ### Registering servers that already run PostgreSQL
 
-Not every node has to be built by HA Control. **Add a node** (on the
-Architecture or Servers page) first reads the server over SSH, read-only:
+Not every node has to be built by HA Control. **Add a node** first reads the server over SSH, read-only:
 its network interfaces and default route, whether Tailscale is up,
 `pg_lsclusters`, every PostgreSQL container (running **and stopped**,
 with its state and published ports, and its Compose project), the Swarm
@@ -550,7 +567,7 @@ own list in the topology, not among the nodes, so the switch, the
 monitor's physical rules and PgDog's automatic primary detection never
 mistake a writable copy for a primary.
 
-The Read copies page also lists what already follows the primary, apart
+The Replicas and Read copies tabs also list what already follows the primary, apart
 from the read copies: whole-server replicas (managed on Replication) and
 logical readers something else set up. The databases to choose from are
 read from the primary itself.

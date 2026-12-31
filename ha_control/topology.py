@@ -126,6 +126,18 @@ def _routing(cluster: Cluster, snap_nodes: dict, pooler_state: dict | None):
     return {"source": "config", "writes": writes, "reads": reads}
 
 
+def cluster_view(cluster: Cluster) -> dict:
+    """What this cluster is called, and whether somebody chose that."""
+    from . import adoption
+    return {"name": cluster.title, "chosen": bool(cluster.name),
+            "primary": cluster.primary, "servers": len(cluster.nodes),
+            "pg_version": cluster.pg_version,
+            # Adding a whole-server replica rewrites the primary's access
+            # file, which an adopted cluster keeps as its own.
+            "adopting": adoption.applies(cluster),
+            "networks_saved": bool(cluster.control_cidrs)}
+
+
 def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
           app_logins: list[str] | None = None, fencing: dict | None = None,
           revision: str = "", read_only: bool = False,
@@ -272,6 +284,7 @@ def build(cluster: Cluster, snap: dict, *, mesh_state: dict | None = None,
 
     af = cluster.auto_failover or {}
     return {
+        "cluster": cluster_view(cluster),
         "control_plane": {
             "name": "HA Control",
             "revision": revision or None,
