@@ -108,6 +108,8 @@ def _look_script(port: int) -> str:
         "command -v pg_lsclusters >/dev/null 2>&1 && pg_lsclusters -h 2>/dev/null | "
         f"awk '$3 == {v.port(port)} {{print \"h|\" $4 \"|\" $NF; exit}}'",
         "pgrep -x postgres >/dev/null 2>&1 && echo 'p|running'",
+        "systemctl cat pgdog.service >/dev/null 2>&1 && "
+        "echo \"g|$(systemctl is-active pgdog.service 2>/dev/null)\"",
         "if command -v docker >/dev/null 2>&1; then",
         f"  {DOCKER}",
         "  if all=$($D ps -a --format " + shlex.quote(fmt) + " 2>&1); then",
@@ -146,7 +148,7 @@ def _place(kind: str, **more) -> dict:
     return {"kind": kind, "service": None, "container": None, "running": None,
             "status": "", "image": "", "docker": "docker", "elsewhere": None,
             "manager": False, "logfile": None, "problem": "",
-            "recorded": True} | more
+            "pgdog": None, "recorded": True} | more
 
 
 def recorded(node: Node) -> dict:
@@ -165,6 +167,7 @@ def look(node: Node, timeout: int = 25) -> dict:
     place = _read(node, res.stdout)
     if place["kind"] == "swarm" and not place["container"] and place["manager"]:
         _elsewhere(node, place, timeout)
+    place["pgdog"] = _pgdog(res.stdout)
     place["recorded"] = (place["kind"], place["service"]) == (
         (node.runtime_kind, node.service) if node.service else ("host", None))
     with _LOCK:
@@ -255,6 +258,35 @@ def _read(node: Node, out: str) -> dict:
     return _place("host", running=procs, problem="" if not refused else
                   f"docker did not answer the account {node.ssh_user}: {refused}",
                   **base)
+
+
+def _pgdog(out: str) -> dict | None:
+    """The PgDog on the server, from the same answer: the service we
+    install, or a container or Swarm service that is called so or runs
+    its image. One that runs comes before one that stopped (whose log says
+    why)."""
+    boxes, away, docker = [], [], "docker"
+    for line in out.splitlines():
+        tag, _, rest = line.partition("|")
+        f = rest.split("|")
+        if tag == "g":
+            return {"kind": "unit", "service": "pgdog.service",
+                    "running": rest.strip() == "active", "docker": "docker"}
+        if tag == "d" and rest.startswith("sudo"):
+            docker = "sudo -n docker"
+        elif tag == "c" and len(f) == 6 and "pgdog" in " ".join(
+                (f[0], f[1], f[4])).lower():
+            name = f[1] or f[0]
+            if v.SERVICE_RE.fullmatch(name):
+                boxes.append({"kind": "swarm" if f[1] else "container",
+                              "service": name, "running": f[2] == "running"})
+        elif tag == "s" and "pgdog" in f[0].lower() and v.SERVICE_RE.fullmatch(f[0]):
+            # A manager can read the log of a service that runs elsewhere.
+            away.append({"kind": "swarm", "service": f[0], "running": None,
+                         "elsewhere": "another server"})
+    boxes.sort(key=lambda b: not b["running"])
+    boxes = boxes or away
+    return boxes[0] | {"docker": docker} if boxes else None
 
 
 def _elsewhere(node: Node, place: dict, timeout: int) -> None:

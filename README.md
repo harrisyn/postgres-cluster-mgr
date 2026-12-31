@@ -672,6 +672,15 @@ sequence, and what cannot be copied live.
 
 ---
 
+## See what flows through PgDog
+
+The dots on the **Architecture** page are real: PgDog's own counters, read
+every few seconds while the page is open. A wire without dots carries
+nothing, and when the primary changes the wires follow within seconds. Click
+**PgDog** for its **Traffic** (reads and writes per second to each server, as
+they happen, and which applications are connected) and its **Logs**. Every
+database card has a **Logs** tab too. Query text is never read.
+
 ## Terminal and logs
 
 **Terminal** opens a real shell on any server, or inside the container

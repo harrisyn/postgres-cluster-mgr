@@ -494,12 +494,17 @@ class AccessRoutes:
             console.stream_buffer(ws, still_signed_in=signed_in)
             return
         cluster = cfg.load()
-        if not cluster.has_node(name):
+        alone = console.pooler_host(cluster)
+        if alone and name == alone.name:
+            node, offered = alone, ["pgdog"]
+        elif cluster.has_node(name):
+            node = cluster.node(name)
+            offered = [s["id"] for s in console.log_sources(cluster, node)]
+        else:
             ws.send_text({"type": "error", "text": f"there is no node named {name!r}"})
             ws.close(1008, "node")
             return
-        node = cluster.node(name)
-        if source not in [s["id"] for s in console.log_sources(cluster, node)]:
+        if source not in offered:
             ws.send_text({"type": "error", "text": f"{name} has no log {source!r}"})
             ws.close(1008, "source")
             return
@@ -527,6 +532,9 @@ class AccessRoutes:
         for n in nodes:
             for s in console.log_sources(cluster, n):
                 out.append({"node": n.name} | s)
+        alone = console.pooler_host(cluster)
+        if alone and not name:
+            out.append({"node": alone.name, "id": "pgdog", "label": "PgDog"})
         self._json(200, {"sources": out,
                          "places": {k: {x: p[x] for x in ("kind", "service", "container")}
                                     for k, p in places.items()},

@@ -60,6 +60,14 @@ def test_the_config_requires_tls_both_ways():
     assert g["host"] == "10.0.0.2"  # never 0.0.0.0
 
 
+def test_pgdog_looks_for_the_primary_itself():
+    # Without a delay PgDog leaves role detection off, and writes fail.
+    doc = tomllib.loads(pgdog.render_pgdog_toml(_cluster(), "x"))
+    assert {d["role"] for d in doc["databases"]} == {"auto"}
+    assert doc["general"]["lsn_check_delay"] == 0
+    assert doc["general"]["lsn_check_interval"] == 1000
+
+
 def test_metrics_bind_to_the_pooler_address():
     g = tomllib.loads(pgdog.render_pgdog_toml(_cluster(), "x", 9930))["general"]
     assert (g["openmetrics_port"], g["openmetrics_host"]) == (9930, "10.0.0.2")

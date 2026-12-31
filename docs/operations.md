@@ -28,7 +28,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Page | What is on it |
 | --- | --- |
 | Overview | headline numbers, Attention (ranked problems and security findings, each with a button or a link), the way back to Setup, a compact architecture tree |
-| Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with traffic animated. Click any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
+| Architecture | the whole system as a tree: control plane, PgDog, database servers and read copies, with the traffic PgDog measures moving on the wires. Click PgDog for its live traffic and logs, a database for its logs, any part for its connection details (never a password), edit it, or add a node with discovery. Connect or install PgDog here. |
 | Servers | the node list and per-server health: disk, memory, PostgreSQL state, the log tail |
 | Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
 | Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |

@@ -517,27 +517,53 @@ def log_sources(cluster, node) -> list[dict]:
         out.append({"id": "postgres", "label": f"PostgreSQL (container {place['service']})"})
     else:
         out.append({"id": "postgres", "label": "PostgreSQL"})
-    p = cluster.pooler
-    if p is not None and p.host in (node.host, node.public_host, node.mesh_ip):
+    dog, p = place.get("pgdog"), cluster.pooler
+    if dog:
+        how = {"swarm": f" (Swarm service {dog['service']})",
+               "container": f" (container {dog['service']})"}.get(dog["kind"], "")
+        out.append({"id": "pgdog", "label": f"PgDog{how}"})
+    elif p is not None and p.host in (node.host, node.public_host, node.mesh_ip):
         out.append({"id": "pgdog", "label": "PgDog"})
     out.append({"id": "system", "label": "System journal"})
     out.append({"id": "auth", "label": "Sign-ins and sudo"})
     return out
 
 
-def container_follow(place: dict, n: int) -> str:
-    """Follow PostgreSQL's log in Docker, across restarts and redeploys.
+class PoolerHost:
+    """A server that runs PgDog and nothing else we know of. It has one
+    log to follow, and is reached the way PgDog was installed there."""
+
+    def __init__(self, cluster) -> None:
+        from . import pgdog
+        self.name = cluster.pooler.name
+        self.host, self.ssh_user, self.key = pgdog._ssh_target(cluster)  # noqa: SLF001
+
+
+def pooler_host(cluster) -> PoolerHost | None:
+    """PgDog's own server, when we installed it on one that has no
+    database of the cluster."""
+    from . import pgdog
+    if (cluster is None or not pgdog.is_managed(cluster)
+            or not cluster.pooler.enabled
+            or pgdog.pooler_node(cluster) is not None
+            or cluster.has_node(cluster.pooler.name)):
+        return None
+    return PoolerHost(cluster)
+
+
+def container_follow(place: dict, n: int, logfile: bool = True, only: str = "") -> str:
+    """Follow a log in Docker (PostgreSQL's or PgDog's), across restarts and redeploys.
 
     A container's log ends when the container does, and a deploy puts a
     new one under a new name in its place. So the container is looked up
     again each time the log ends, by service or name, and followed from
     where it left off. While there is none, a byte that a terminal does
     not show is written now and then: that is what ends the script when
-    nobody is listening any more.
+    nobody is listening any more. `only` is a pipe the lines go through.
     """
     d, name = place["docker"], v.service(place["service"])
-    if place["elsewhere"]:
-        return (f"exec {d} service logs --raw -f --tail {n} {name} 2>&1")
+    if place.get("elsewhere"):
+        return (f"exec {d} service logs --raw -f --tail {n} {name} 2>&1{only}")
     flt = (f"label=com.docker.swarm.service.name={name}" if place["kind"] == "swarm"
            else f"name=^/{name}$")
     return "\n".join([
@@ -548,19 +574,22 @@ def container_follow(place: dict, n: int) -> str:
         "  c=$(q)",
         '  if [ -z "$last$c" ]; then',
         "    old=$(q -a)",
-        f'    [ -z "$old" ] || {{ {d} logs --tail {n} "$old" 2>&1; last=$old; at=$(date +%s); }}',
+        f'    [ -z "$old" ] || {{ {d} logs --tail {n} "$old" 2>&1{only}; last=$old; at=$(date +%s); }}',
         "  fi",
         '  if [ -n "$c" ]; then',
         f'    if [ -z "$last" ]; then set -- --tail {n}',
         '    elif [ "$c" = "$last" ]; then set -- --since "$at"; echo "[$c is running again]"',
         '    else set -- --tail all; echo "[a new container: $c]"; fi',
         "    last=$c; waiting=",
-        f"    f=$({d} exec \"$c\" {serverstatus.CONTAINER_LOGFILE} 2>/dev/null | head -n 1)",
+        (f"    f=$({d} exec \"$c\" {serverstatus.CONTAINER_LOGFILE} 2>/dev/null | head -n 1)"
+         if logfile else "    f="),
         '    if [ -n "$f" ]; then',
         '      echo "[PostgreSQL writes to $f in the container]"',
         f'      {d} exec "$c" tail -n {n} -F "$f" 2>&1',
         "    else",
-        f'      {d} logs -f "$@" "$c" 2>&1 || {{ echo "[docker could not give the log of $c]"; exit 1; }}',
+        (f'      {{ {d} logs -f "$@" "$c" 2>&1 || {{ echo "[docker could not give the log of $c]"; sleep 30; }}; }}{only}'
+         if only else
+         f'      {d} logs -f "$@" "$c" 2>&1 || {{ echo "[docker could not give the log of $c]"; exit 1; }}'),
         "    fi",
         "    at=$(date +%s); sleep 1",
         "  else",
@@ -587,12 +616,22 @@ def log_command(cluster, node, source: str, lines: int = LOG_LINES,
             f'elif [ -n "$u" ] && command -v journalctl >/dev/null; then exec journalctl -u "$u" -n {n} -f --no-hostname -o short-iso; '
             f"else echo 'No log file was found for the PostgreSQL on port {port}.'; fi")
     if source == "pgdog":
-        return (
+        dog = (place or {}).get("pgdog")
+        # The console signs in to read the traffic, every few seconds while
+        # someone looks. That would drown everything else in this log.
+        user = v.pg_ident(cluster.pooler.admin_user, "pooler admin user") if cluster.pooler else "admin"
+        db = v.pg_ident(cluster.pooler.admin_db, "pooler admin database") if cluster.pooler else "admin"
+        ours = f'client "{user}" (dis)?connected (to|from) database "{db}"'
+        only = f" | grep -a --line-buffered -vE {shlex.quote(ours)}"
+        note = "echo '[sign-ins to the admin database are left out]'; "
+        if dog and dog["kind"] != "unit":
+            return note + container_follow(dog, n, logfile=False, only=only)
+        return note + (
             f"if systemctl list-unit-files pgdog.service >/dev/null 2>&1 && systemctl cat pgdog.service >/dev/null 2>&1; "
-            f"then exec journalctl -u pgdog -n {n} -f --no-hostname -o short-iso; fi; "
+            f"then journalctl -u pgdog -n {n} -f --no-hostname -o short-iso{only}; exit; fi; "
             "c=$(docker ps --filter ancestor=ghcr.io/pgdogdev/pgdog --format '{{.Names}}' 2>/dev/null | head -n1); "
             "[ -n \"$c\" ] || c=$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk 'tolower($2) ~ /pgdog/ {print $1; exit}'); "
-            f'if [ -n "$c" ]; then exec docker logs -f --tail {n} "$c" 2>&1; fi; '
+            f'if [ -n "$c" ]; then docker logs -f --tail {n} "$c" 2>&1{only}; exit; fi; '
             "echo 'PgDog was not found here as a service or a container.'")
     if source == "system":
         return (f"if command -v journalctl >/dev/null; then exec journalctl -n {n} -f --no-hostname -o short-iso; "
@@ -607,8 +646,11 @@ def log_command(cluster, node, source: str, lines: int = LOG_LINES,
 def log_argv(cluster, node, source: str) -> tuple[list[str], dict | None]:
     # Reading the server's logs needs root on most systems: the service
     # account is elevated by the usual rule.
+    if isinstance(node, PoolerHost):
+        return t.ssh_argv(node.host, log_command(cluster, node, "pgdog"),
+                          user=node.ssh_user, key=node.key)
     place = None
-    if source == "postgres":
+    if source in ("postgres", "pgdog"):
         try:
             place = runtimes.look(node)
         except t.SSHError:
