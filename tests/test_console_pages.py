@@ -189,7 +189,7 @@ def advice(monkeypatch):
     found = {"a": make("a", "duplicate-index", {"drop": ["public", "x"]}, {"label": "go"}),
              "b": make("b", "duplicate-index", {"drop": ["public", "y"]}, {"label": "go"}),
              "c": make("c", "partitioning", {}, None)}
-    monkeypatch.setattr(perf, "current", lambda c, db: list(found.values()))
+    monkeypatch.setattr(perf, "current", lambda c, db, past=None: list(found.values()))
     return lambda *names: [found[n].id if n in found else n for n in names]
 
 

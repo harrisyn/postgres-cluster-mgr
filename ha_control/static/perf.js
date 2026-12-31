@@ -207,6 +207,19 @@ function pfFindings() {
   return { byLevel, list: byLevel.filter((f) => !pf.kind || pfKind(f) === pf.kind) };
 }
 
+/* Index ideas that were weighed and left out, so that nobody has to
+   wonder where one went or whether an old query is behind it. */
+const PF_HELD = {
+  old: 'the queries behind it have not run in the last days',
+  statistics: 'the statistics of the table are out of date; refresh them first',
+  light: 'its queries read very little of the table already',
+};
+function renderPerfHeld(held) {
+  if (!held || !held.length) return '';
+  return `<details class="pf__more"><summary>${held.length} index idea${held.length === 1 ? '' : 's'} left out</summary>
+    <ul class="pf__evidence">${held.map((h) => `<li><code>${esc(h.table)} (${esc(h.columns.join(', '))})</code>: ${esc(PF_HELD[h.why] || '')}</li>`).join('')}</ul></details>`;
+}
+
 function renderPerfFindings() {
   const box = $('#perf-findings');
   if (!box) return;
@@ -215,7 +228,7 @@ function renderPerfFindings() {
   const job = pf.job && pf.jobFor && pf.jobFor !== 'enable' ? `<div class="pf__job">${renderPerfJob()}</div>` : '';
   const tracked = d.tracking.state === 'on' || d.tracking.state === 'partial';
   if (!d.findings.length) {
-    box.innerHTML = `${job}<p class="allclear"><span class="chip chip--ok"><i class="chip__dot"></i>all clear</span> ${tracked ? 'Nothing needs your attention.' : 'Nothing found so far. Turn on query tracking to check for missing indexes too.'}</p>`;
+    box.innerHTML = `${job}<p class="allclear"><span class="chip chip--ok"><i class="chip__dot"></i>all clear</span> ${tracked ? 'Nothing needs your attention.' : 'Nothing found so far. Turn on query tracking to check for missing indexes too.'}</p>${renderPerfHeld(d.held)}`;
     return;
   }
   // What was picked and is gone by now is not picked any more.
@@ -245,7 +258,8 @@ function renderPerfFindings() {
     : '<span class="hint">Pick several to do them one after the other.</span>'}</div>` : '')}
     <div class="pf__list">${pg.rows.map(renderPerfFinding).join('')
       || `<p class="allclear">${pf.find || pf.kind ? 'Nothing matches.' : (pf.level === 'idea' ? 'Nothing here.' : '<span class="chip chip--ok"><i class="chip__dot"></i>all clear</span> Nothing needs your attention.')}</p>`}</div>
-    ${pager('perf-findings', pg)}`;
+    ${pager('perf-findings', pg)}
+    ${renderPerfHeld(d.held)}`;
   if (keep !== null) { const i = $('#perf-find'); i.focus(); i.setSelectionRange(keep, keep); }
 }
 
@@ -527,7 +541,10 @@ function renderPerfLive() {
   const l = pf.live;
   if (!l) { box.innerHTML = '<p class="hint">Not available.</p>'; return; }
   const total = l.connections.reduce((a, c) => a + c.count, 0);
+  // A server with nothing busy has no row below; say that it was asked.
+  const servers = (l.servers || []).map((s) => `<b>${esc(s.node)}</b> (${s.primary ? 'primary' : 'replica'}): ${pfNum(s.busy)} busy of ${pfNum(s.open)} open`).join(' · ');
   box.innerHTML = `
+    ${servers ? `<p class="hint">${servers}</p>` : ''}
     ${l.running.length ? l.running.map((r) => {
       const key = `${r.node}/${r.pid}/${r.started}`;
       const asked = pf.stopping === key;

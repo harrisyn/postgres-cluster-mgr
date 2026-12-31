@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS db_point (
     hit REAL, size INTEGER, connections INTEGER,
     PRIMARY KEY (at, db)
 );
+CREATE TABLE IF NOT EXISTS index_seen (
+    db TEXT NOT NULL, oid INTEGER NOT NULL, at REAL NOT NULL,
+    PRIMARY KEY (db, oid)
+);
 """
 
 
