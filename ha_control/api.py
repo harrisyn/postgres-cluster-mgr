@@ -54,6 +54,7 @@ from . import journey as journey_mod
 from . import replfind as replfind_mod
 from . import pgdog as pgdog_mod
 from . import poolerfind
+from . import pooltraffic
 from . import topology as topology_mod
 from . import security as security_mod
 from . import serverstatus
@@ -825,6 +826,9 @@ class Server(ThreadingHTTPServer):
         # Open terminals: who, on which node (the count is capped).
         self.terminals: dict = {}
         self.terminal_lock = threading.Lock()
+        self.traffic = pooltraffic.Meter()
+        # Since when PgDog and the servers disagree about the primary.
+        self._astray: tuple[str, float] | None = None
         self._snapshot_cache: tuple[float, dict] | None = None
         self._snapshot_lock = threading.Lock()
         self._server_cache: tuple[float, list] | None = None
@@ -841,6 +845,32 @@ class Server(ThreadingHTTPServer):
         with self._snapshot_lock:
             self._snapshot_cache = (time.time(), snap)
         return snap
+
+    def pool_traffic(self) -> dict:
+        """The traffic through PgDog, set against who really is the
+        primary: a switch shows up here within one look."""
+        cluster = cfg.load()
+        out = self.traffic.read(cluster)
+        if not out.get("reachable") or not out.get("writes_to"):
+            self._astray = None
+            return out
+        to = out["writes_to"]
+        actual = self.cached_snapshot().get("actual_primary")
+        if actual != to:
+            # One of the two is behind. Ask the servers again, once per
+            # disagreement and then at the usual pace.
+            seen = self._astray
+            if seen is None or seen[0] != to:
+                self._astray = seen = (to, time.time())
+                actual = self.cached_snapshot(True).get("actual_primary")
+        if actual == to:
+            self._astray = None
+        out["primary"] = actual
+        known = to in {n.name for n in cluster.nodes}
+        # PgDog needs a few seconds to notice a switch: say so only after.
+        out["astray"] = bool(known and actual and actual != to and self._astray
+                             and time.time() - self._astray[1] > 20)
+        return out
 
     def cached_servers(self, force: bool = False) -> list:
         """The per-server status, cached.
@@ -1138,6 +1168,10 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             return
         if path == "/api/ws/logs":
             self._ws_logs()
+            return
+        if path == "/api/pooler/traffic":
+            self._require_session()
+            self._json(200, self.server.pool_traffic())
             return
         if path == "/api/logs/sources":
             self._api_log_sources(query)

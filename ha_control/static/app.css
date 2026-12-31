@@ -1036,6 +1036,9 @@ button.apool:hover { box-shadow: var(--shadow-raised); transform: translateY(-1p
 .apool__hint { font-size: 13px; color: var(--text-3); max-width: 420px; line-height: 1.5; }
 .apool__actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 
+.apool__warn { grid-column: 1 / -1; padding: 6px 10px; border-radius: var(--r-md); background: var(--yellow-50); color: var(--yellow-900); font-size: 12px; }
+.apool__warn[hidden] { display: none; }
+
 /* Database nodes */
 .anode {
   all: unset;
@@ -1067,6 +1070,8 @@ button.apool:hover { box-shadow: var(--shadow-raised); transform: translateY(-1p
 .anode__db { display: inline-block; font-family: var(--mono); font-size: 11px; color: var(--text-2); background: var(--grey-50); border: 1px solid var(--border); border-radius: var(--r-xs); padding: 1px 6px; margin: 0 4px 0 0; }
 .anode__feat { font-size: 11px; color: var(--text-3); line-height: 1.4; }
 .anode__lag { font-family: var(--mono); font-size: 11px; color: var(--green-800); }
+
+.anode__flow { min-height: 15px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 
 .anode--primary { border-color: var(--blue-200); box-shadow: inset 0 3px 0 var(--primary), var(--shadow); }
 .anode--primary .anode__role { background: var(--blue-50); color: var(--blue-600); }
@@ -1125,6 +1130,42 @@ button.apool:hover { box-shadow: var(--shadow-raised); transform: translateY(-1p
   .anode, .apool { flex-basis: 100%; min-width: 0; max-width: none; width: 100%; }
 }
 
+.arch__legendnote { color: var(--text-3); }
+
+/* What flows through PgDog */
+.tflow__tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
+.tflow__tile { border: 1px solid var(--border); border-radius: var(--r-md); padding: 9px 11px; display: grid; gap: 3px; font-size: 12px; color: var(--text-2); }
+.tflow__tile b { font-size: 18px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.tflow__tile .key { margin-right: 6px; }
+.tflow__chart { margin: 0 0 16px; }
+.tflow__chart svg { display: block; width: 100%; height: 76px; }
+.tflow__chart figcaption { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); margin-top: 4px; }
+.tflow__base { stroke: var(--grey-200); stroke-width: 1; }
+.tflow__line { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.tflow__line--read { stroke: var(--green-400); }
+.tflow__line--write { stroke: var(--blue-400); }
+.tflow__srv { border: 1px solid var(--border); border-radius: var(--r-md); padding: 10px 12px; margin: 8px 0; }
+.tflow__srvhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; }
+.tflow__num { margin-left: auto; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.tflow__bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; background: var(--grey-100); overflow: hidden; margin: 8px 0 6px; }
+.tflow__bar i { transition: width .4s var(--ease); }
+.tflow__bar .is-read { background: var(--green-400); }
+.tflow__bar .is-write { background: var(--blue-400); }
+.tflow__srv .hint { margin: 0; }
+.tflow__feed { list-style: none; margin: 6px 0 16px; padding: 0; border: 1px solid var(--border); border-radius: var(--r-md); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tflow__feed li { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 6px 12px; border-bottom: 1px solid var(--border); color: var(--text-2); }
+.tflow__feed li:last-child { border-bottom: 0; }
+.tflow__feed li.is-move { background: var(--blue-50); color: var(--text); }
+.tflow__feed time { color: var(--text-3); }
+.tflow__feed b { color: var(--text); font-weight: 600; }
+.tflow__what { margin-left: auto; }
+.tflow__what .key { width: 10px; margin: 0 5px 0 4px; }
+.tflow__scroll { overflow-x: auto; }
+.tflow__apps { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0 12px; }
+.tflow__apps th { text-align: left; font-weight: 500; color: var(--text-3); padding: 6px 8px 6px 0; border-bottom: 1px solid var(--border); }
+.tflow__apps td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.tflow__apps .hint { margin: 0; font-size: 11px; }
+
 /* The side panel */
 .drawer-scrim { position: fixed; inset: 0; background: hsla(240, 56%, 9%, .18); z-index: 40; }
 .drawer {
@@ -1138,6 +1179,7 @@ button.apool:hover { box-shadow: var(--shadow-raised); transform: translateY(-1p
   transition: transform .2s var(--ease), opacity .2s var(--ease);
 }
 .drawer.is-open { transform: none; opacity: 1; }
+.drawer--wide { width: min(920px, 100vw); }
 .drawer__head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 12px; }
 .drawer__head > div { flex: 1; min-width: 0; }
 .drawer__title { margin: 2px 0 0; font-size: 18px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
@@ -1289,6 +1331,8 @@ a.btn { text-decoration: none; }
 .term__authrow .field { flex: 1 1 260px; margin: 0; }
 .term__screens { position: relative; }
 .term__screen { height: calc(100vh - 290px); min-height: 360px; background: #14142b; border-radius: var(--r-lg); padding: 8px 4px 4px 10px; overflow: hidden; }
+.term__screen--drawer { height: calc(100vh - 230px); }
+.term__screen--drawer[hidden] { display: none; }
 .term__screen--logs { height: calc(100vh - 330px); }
 .term__empty { display: grid; place-items: center; height: 300px; border: 1px dashed var(--grey-200); border-radius: var(--r-lg); color: var(--text-2); padding: 20px; text-align: center; }
 .logs__pick { display: grid; gap: 8px; margin-bottom: 12px; }
@@ -1544,6 +1588,8 @@ a.btn { text-decoration: none; }
 /* Last in the file, so these win over the wide layouts above. */
 
 @media (max-width: 640px) {
+  .tflow__tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .term__screen--drawer { height: calc(100vh - 260px); }
   .canvas-main { padding: 15px 15px 40px; gap: 15px; }
   .page { gap: 15px; }
   .mobilebar { padding-right: 15px; padding-left: 4px; }

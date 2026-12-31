@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from . import mesh as mesh_mod
 from . import pgdog
+from . import pooltraffic
 from . import secrets as pgpass
 from . import validate as v
 from .config import Cluster
@@ -95,29 +96,25 @@ def _routing(cluster: Cluster, snap_nodes: dict, pooler_state: dict | None):
     PgDog runs with `read_write_split = "include_primary"`: writes go to
     the primary, reads are balanced across every healthy server,
     primary included. When PgDog answers, its own view (SHOW POOLS)
-    wins; otherwise the routing is what the configuration implies.
+    wins (see pooltraffic.identify); otherwise the routing is what the
+    configuration implies.
     """
-    by_addr = {}
-    for n in cluster.nodes:
-        for h in (n.host, n.public_host, n.mesh_ip):
-            if h:
-                by_addr[(h, int(n.port))] = n.name
     fenced = set(cluster.fenced or [])
     pools = (pooler_state or {}).get("pools") or []
     if pooler_state and pooler_state.get("reachable") and pools:
         writes, reads = [], []
         for p in pools:
-            try:
-                name = by_addr.get((str(p.get("host")), int(p.get("port"))))
-            except (TypeError, ValueError):
-                name = None
+            name = pooltraffic.identify(cluster, p.get("host"), p.get("port"))
             if not name:
                 continue
             if name not in reads:
                 reads.append(name)
             if str(p.get("role")).lower() == "primary" and name not in writes:
                 writes.append(name)
-        return {"source": "pgdog", "writes": writes, "reads": reads}
+        # With addresses that mean nothing to us yet (Docker names, inside
+        # ports), what the configuration implies is the better drawing.
+        if reads:
+            return {"source": "pgdog", "writes": writes, "reads": reads}
     writes, reads = [], []
     for n in cluster.nodes:
         s = snap_nodes.get(n.name) or {}

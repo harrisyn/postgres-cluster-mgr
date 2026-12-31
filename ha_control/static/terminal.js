@@ -242,30 +242,28 @@ function renderLogsPage() {
   if (cur) setTimeout(() => { try { cur.fit.fit(); } catch (_) { /* hidden */ } }, 0);
 }
 
-function followLog(node, source) {
-  stopLog();
-  const s = ((tm.sources && tm.sources.sources) || []).find((x) => x.node === node && x.id === source);
-  if (!s) return;
-  const screen = $('#logs-screen');
+/* Follow one log on a screen: the Logs page and the architecture's side
+   panel use the same. `changed` is told when there is something to redraw. */
+function startLog(screen, s, changed) {
   screen.innerHTML = '';
+  screen.hidden = false;
   const { x, fit } = newXterm(true);
   x.open(screen);
   try { fit.fit(); } catch (_) { /* first paint */ }
-  const log = { node, source, label: s.label, xterm: x, fit, ws: null, paused: false, held: 0, buf: [], status: 'connecting' };
-  tm.log = log;
-  renderLogsPage();
+  const log = { node: s.node, source: s.id, label: s.label, xterm: x, fit, ws: null, paused: false, held: 0, buf: [], status: 'connecting', ended: false };
   const ws = new WebSocket(wsURL('/api/ws/logs'));
   ws.binaryType = 'arraybuffer';
   log.ws = ws;
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'open', csrf: state.csrf, node, source }));
+    ws.send(JSON.stringify({ type: 'open', csrf: state.csrf, node: log.node, source: log.source }));
     log.status = 'open';
-    renderLogsPage();
+    if (!log.ended) changed();
   };
   ws.onmessage = (ev) => {
+    if (log.ended) return;
     if (typeof ev.data !== 'string') {
       const chunk = new Uint8Array(ev.data);
-      if (log.paused) { log.buf.push(chunk); log.held += 1; if (log.held % 20 === 1) renderLogsPage(); return; }
+      if (log.paused) { log.buf.push(chunk); log.held += 1; if (log.held % 20 === 1) changed(); return; }
       x.write(chunk);
       return;
     }
@@ -274,11 +272,32 @@ function followLog(node, source) {
     if (m.type === 'error') x.write(`\x1b[31m${m.text}\x1b[0m\r\n`);
   };
   ws.onclose = () => {
-    if (tm.log !== log) return;
+    if (log.ended) return;
     log.status = 'closed';
     x.write('\r\n\x1b[2m[stopped following]\x1b[0m\r\n');
-    renderLogsPage();
+    changed();
   };
+  return log;
+}
+
+/* Close it for good: nothing it still sends is shown. */
+function endLog(l) {
+  l.ended = true;
+  try { if (l.ws && l.ws.readyState <= 1) l.ws.close(); } catch (_) { /* gone */ }
+  l.status = 'closed';
+}
+
+function pauseLog(l) {
+  l.paused = !l.paused;
+  if (!l.paused) { l.buf.forEach((c) => l.xterm.write(c)); l.buf = []; l.held = 0; }
+}
+
+function followLog(node, source) {
+  const s = ((tm.sources && tm.sources.sources) || []).find((x) => x.node === node && x.id === source);
+  if (!s) return;
+  if (tm.log) endLog(tm.log);
+  tm.log = startLog($('#logs-screen'), s, renderLogsPage);
+  renderLogsPage();
 }
 
 function stopLog() {
@@ -300,6 +319,7 @@ async function enterPage(name) {
     renderTerminalPage();
   } else {
     renderLogsPage();
+    if (p.node && p.source && !((tm.sources.sources || []).some((x) => x.node === p.node && x.id === p.source))) await loadSources();
     if (p.node && p.source && !(tm.log && tm.log.node === p.node && tm.log.source === p.source && tm.log.status !== 'closed')) followLog(p.node, p.source);
   }
 }
@@ -318,9 +338,7 @@ document.addEventListener('click', (ev) => {
   if (hit('[data-log-again]') && tm.log) { followLog(tm.log.node, tm.log.source); return; }
   if (hit('[data-log-clear]') && tm.log) { tm.log.xterm.clear(); return; }
   if (hit('[data-log-pause]') && tm.log) {
-    const l = tm.log;
-    l.paused = !l.paused;
-    if (!l.paused) { l.buf.forEach((c) => l.xterm.write(c)); l.buf = []; l.held = 0; }
+    pauseLog(tm.log);
     renderLogsPage();
   }
 });
@@ -339,5 +357,7 @@ document.addEventListener('submit', (ev) => {
 window.addEventListener('resize', () => {
   const act = tm.tabs.find((t) => t.id === tm.active);
   if (act && !act.el.hidden) { try { act.fit.fit(); } catch (_) { /* hidden */ } }
-  if (tm.log) { try { tm.log.fit.fit(); } catch (_) { /* hidden */ } }
+  [tm.log, typeof dlog !== 'undefined' && dlog.log].filter(Boolean).forEach((l) => {
+    try { l.fit.fit(); } catch (_) { /* hidden */ }
+  });
 });

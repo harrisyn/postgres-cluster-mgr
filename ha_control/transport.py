@@ -139,6 +139,41 @@ def query(dsn: str, sql: str, timeout: int = 30,
     return _psql(dsn, sql, timeout, passfile=passfile)
 
 
+def query_many(dsn: str, sqls: list[str], timeout: int = 10) -> list[SQLResult | None]:
+    """Several read-only statements over one connection.
+
+    The answers come back in order. A statement that fails ends the run,
+    so it and the ones after it are None; when nothing at all came back
+    the error is raised.
+    """
+    mark = "ha-control-next-answer"
+    cmd = ["psql", "-w", dsn, "-v", "ON_ERROR_STOP=1", "--csv"]
+    for sql in sqls:
+        cmd += ["-c", f"\\echo {mark}", "-c", sql]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        raise SQLError("psql is not installed on this host") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SQLError(f"query timed out after {timeout}s") from exc
+    parts = proc.stdout.split(mark + "\n")[1:]
+    if proc.returncode != 0:
+        parts = parts[:-1]          # the last one is the one that failed
+        if not parts:
+            raise SQLError((proc.stderr or proc.stdout or "query failed").strip())
+    out: list[SQLResult | None] = []
+    for part in parts:
+        try:
+            rows = list(csv.reader(io.StringIO(part.strip())))
+        except csv.Error as exc:
+            raise SQLError(f"cannot read psql's answer: {exc}") from exc
+        out.append(SQLResult([h.strip() for h in rows[0]],
+                             [tuple(r) for r in rows[1:] if r])
+                   if rows else SQLResult([], []))
+    return out + [None] * (len(sqls) - len(out))
+
+
 def scalar(dsn: str, sql: str, timeout: int = 30):
     return _psql(dsn, sql, timeout).scalar()
 

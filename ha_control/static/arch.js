@@ -75,7 +75,8 @@ function shortVersion(v) {
 
 /* ------------------------------------------------------------- loading -- */
 
-async function loadTopology(force) {
+/* quiet: a refresh nobody asked for, which leaves a form in the drawer alone. */
+async function loadTopology(force, quiet) {
   try {
     arch.data = await api(`/api/topology${force ? '?refresh=1' : ''}`);
   } catch (err) {
@@ -85,7 +86,8 @@ async function loadTopology(force) {
     return;
   }
   renderArch();
-  if (arch.drawer) renderDrawer();
+  if (arch.drawer && !(quiet && $('#arch-drawer form, #arch-drawer input'))) renderDrawer();
+  if (!quiet) pollTraffic();
 }
 
 /* ---------------------------------------------------------------- tree -- */
@@ -160,12 +162,12 @@ function nodeCard(n, compact) {
       ${dbs ? `<span class="anode__dbs">${dbs}${more}</span>` : ''}
       ${(n.features || []).length ? `<span class="anode__feat">${(n.features || []).map(esc).join(' · ')}</span>` : ''}`}
       ${lag}
+      ${arch.data && arch.data.pooler ? `<span class="anode__flow" data-flow="node:${esc(n.name)}">${esc(nodeFlowText(n.name))}</span>` : ''}
     </button>`;
 }
 
 function poolerCard(p, routing, compact) {
-  const writes = routing.writes || [];
-  const reads = routing.reads || [];
+  const f = poolerFlow(routing);
   return `
     <button type="button" class="apool${p.reachable ? '' : ' apool--down'}" data-arch-id="pooler" data-arch-open="pooler"
             aria-label="PgDog at ${esc(p.host)}:${esc(p.port)}, ${p.reachable ? 'answering' : 'not answering'}">
@@ -178,9 +180,10 @@ function poolerCard(p, routing, compact) {
       </span>
       ${compact ? '' : `
       <span class="apool__route">
-        <span><i class="key key--write"></i>writes → ${esc(writes.join(', ') || 'none')}</span>
-        <span><i class="key key--read"></i>reads → ${esc(String(reads.length))} server${reads.length === 1 ? '' : 's'}</span>
+        <span><i class="key key--write"></i><span data-flow="writes">${esc(f.writes)}</span></span>
+        <span><i class="key key--read"></i><span data-flow="reads">${esc(f.reads)}</span></span>
       </span>`}
+      <span class="apool__warn" data-flow="warn"${f.warn ? '' : ' hidden'}>${esc(f.warn)}</span>
     </button>`;
 }
 
@@ -249,6 +252,7 @@ function legend() {
       <span><i class="key key--repl"></i>Streaming replication</span>
       <span><i class="key key--logical"></i>Logical (read copy)</span>
       <span><i class="key key--down"></i>Not reachable</span>
+      <span class="arch__legendnote">Dots are real transactions: more and faster means busier, none means nothing is moving</span>
     </div>`;
 }
 
@@ -280,6 +284,10 @@ function drawWires(root) {
     <marker id="${prefix}-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 8 4 0 8z" fill="currentColor"/></marker></defs>`;
   let i = 0;
+  const links = flowLinks(d);
+  const live = trafficOn() ? flow.data : null;
+  // Replication moves when the primary writes; by the 8 KiB page.
+  const wal = live && live.wal_bps > 0 ? live.wal_bps / 8192 : 0;
 
   const wire = (path, kind, opts) => {
     i += 1;
@@ -289,12 +297,15 @@ function drawWires(root) {
     const rel = (opts && opts.rel) || '';
     let dots = '';
     if (!still && !down && !quiet) {
-      const spec = { write: [2, 2.2, 3.6], read: [2, 2.8, 3.2], repl: [2, 3.2, 2.6], logical: [1, 4, 2.6], mixed: [3, 2.6, 3.4], direct: [2, 2.6, 3.2] }[kind] || [1, 3, 3];
-      const [count, dur, r] = spec;
-      for (let k = 0; k < count; k += 1) {
-        const cls = kind === 'mixed' ? (k % 2 ? 'dot--read' : 'dot--write') : `dot--${kind}`;
-        dots += `<circle class="dot ${cls}" r="${r}"><animateMotion dur="${dur}s" begin="${(-k * dur) / count}s" repeatCount="indefinite" rotate="auto"><mpath href="#${id}"/></animateMotion></circle>`;
-      }
+      // moving: [what, per second] pairs, all measured (see traffic.js).
+      ((opts && opts.moving) || []).forEach(([what, perSecond], n) => {
+        const spec = flowSpec(perSecond);
+        if (!spec) return;
+        for (let k = 0; k < spec.count; k += 1) {
+          const at = -((k + n * 0.5) * spec.dur) / spec.count;
+          dots += `<circle class="dot dot--${what}" r="${what === 'repl' || what === 'logical' ? 2.6 : 3.4}"><animateMotion dur="${spec.dur}s" begin="${at.toFixed(2)}s" repeatCount="indefinite" rotate="auto"><mpath href="#${id}"/></animateMotion></circle>`;
+        }
+      });
     }
     html += `<path id="${id}" class="wire wire--${kind}${down ? ' wire--down' : ''}${quiet ? ' wire--quiet' : ''}" data-rel="${esc(rel)}" d="${path}" marker-end="url(#${prefix}-arrow)"/>${dots}`;
   };
@@ -307,7 +318,7 @@ function drawWires(root) {
   const apps = el('apps');
   const pool = el('pooler');
   if (apps && pool && d.pooler) {
-    wire(vcurve(rect(apps), rect(pool)), 'mixed', { quiet: !poolUp, rel: 'pooler' });
+    wire(vcurve(rect(apps), rect(pool)), 'mixed', { quiet: !poolUp, rel: 'pooler', moving: live ? [['read', live.totals.reads], ['write', live.totals.writes]] : [] });
   } else if (apps) {
     const primary = (d.nodes || []).find((n) => n.is_primary);
     const pe = primary && el(`node:${primary.name}`);
@@ -327,7 +338,7 @@ function drawWires(root) {
   // of their targets, so they do not all leave from one point.
   const fan = (srcId, kind, targetOf) => {
     const src = el(srcId);
-    const list = (d.links || []).filter((lk) => kind(lk)).map((lk) => {
+    const list = links.filter((lk) => kind(lk)).map((lk) => {
       const t = el(targetOf(lk));
       return t ? { lk, x: rect(t).cx } : null;
     }).filter(Boolean).sort((p, q) => p.x - q.x);
@@ -341,12 +352,13 @@ function drawWires(root) {
     return out;
   };
   const poolFan = fan('pooler', (lk) => lk.from === 'pooler', (lk) => `node:${lk.to}`);
-  (d.links || []).forEach((lk) => {
+  links.forEach((lk) => {
     if (lk.from === 'pooler') {
       const t = el(`node:${lk.to}`);
       if (!pool || !t) return;
       const n = nodeById[lk.to] || {};
-      wire(vcurve(rect(pool), rect(t), poolFan.get(lk)), lk.kind, { down: n.reachable === false, quiet: !poolUp, rel: `node:${lk.to} pooler` });
+      wire(vcurve(rect(pool), rect(t), poolFan.get(lk)), lk.kind, { down: n.reachable === false, quiet: !poolUp, rel: `node:${lk.to} pooler`,
+        moving: [['read', (flowServer(lk.to) || {}).reads], ['write', (flowServer(lk.to) || {}).writes]] });
     } else if (lk.kind === 'replication') {
       const a = el(`node:${lk.from}`); const b = el(`node:${lk.to}`);
       if (!a || !b) return;
@@ -356,20 +368,23 @@ function drawWires(root) {
         // Same row: an arc under the cards.
         const y = Math.max(ra.y + ra.h, rb.y + rb.h);
         const dip = Math.min(46, 18 + Math.abs(rb.cx - ra.cx) * 0.06);
-        const sibs = (d.links || []).filter((x) => x.kind === 'replication' && x.from === lk.from);
+        const sibs = links.filter((x) => x.kind === 'replication' && x.from === lk.from);
         const idx = sibs.indexOf(lk);
         const x1 = ra.cx + (rb.cx > ra.cx ? 1 : -1) * (12 + idx * 14); const x2 = rb.cx + (rb.cx > ra.cx ? -12 : 12);
         wire(`M${x1.toFixed(1)} ${(ra.y + ra.h).toFixed(1)} C${x1.toFixed(1)} ${(y + dip).toFixed(1)} ${x2.toFixed(1)} ${(y + dip).toFixed(1)} ${x2.toFixed(1)} ${(rb.y + rb.h + 2).toFixed(1)}`,
-          'repl', { down: n.reachable === false, rel: `node:${lk.from} node:${lk.to}` });
+          'repl', { down: n.reachable === false, moving: [['repl', wal]], rel: `node:${lk.from} node:${lk.to}` });
       } else {
-        wire(vcurve(ra, rb), 'repl', { down: n.reachable === false, rel: `node:${lk.from} node:${lk.to}` });
+        wire(vcurve(ra, rb), 'repl', { down: n.reachable === false, moving: [['repl', wal]], rel: `node:${lk.from} node:${lk.to}` });
       }
     } else if (lk.kind === 'logical') {
       const a = el(`node:${lk.from}`); const b = el(`copy:${lk.to}`);
       if (!a || !b) return;
-      wire(vcurve(rect(a), rect(b)), 'logical', { rel: `node:${lk.from} copy:${lk.to}` });
+      wire(vcurve(rect(a), rect(b)), 'logical', { moving: [['logical', wal]], rel: `node:${lk.from} copy:${lk.to}` });
     }
   });
+  // Unchanged wires keep their dots where they are.
+  if (root._wires === html) return;
+  root._wires = html;
   svg.innerHTML = html;
 }
 
@@ -400,6 +415,7 @@ function closeDrawer() {
   const dr = $('#arch-drawer');
   if (!dr) return;
   dr.classList.remove('is-open');
+  stopDrawerLog();
   $('#arch-scrim').hidden = true;
   arch.drawer = null;
   arch.pwOpen = undefined;
@@ -431,7 +447,7 @@ function renderDrawer() {
   if (st.kind === 'node') {
     const n = (d.nodes || []).find((x) => x.name === st.name);
     if (!n) { closeDrawer(); return; }
-    const list = [['connection', 'Connection']];
+    const list = [['connection', 'Connection'], ['logs', 'Logs']];
     if (n.tailnet) list.push(['tailnet', 'Tailnet']);
     if (!ro) list.push(['edit', 'Edit']);
     if (!ro && typeof commandView === 'function') list.push(['command', 'Terminal']);
@@ -440,7 +456,7 @@ function renderDrawer() {
     crumbs = n.is_primary ? 'Primary database' : (n.role === 'fenced' ? 'Fenced database' : 'Replica database');
     title = n.name;
     tabbar = tabs(list, tab);
-    body = tab === 'tailnet' ? tailnetView(n.tailnet, st.name) : (tab === 'edit' ? nodeEditor(n) : (tab === 'command' ? commandView(n) : nodeConnection(n)));
+    body = tab === 'tailnet' ? tailnetView(n.tailnet, st.name) : (tab === 'edit' ? nodeEditor(n) : (tab === 'command' ? commandView(n) : (tab === 'logs' ? LOG_BODY : nodeConnection(n))));
   } else if (st.kind === 'copy') {
     const c = (d.copies || []).find((x) => x.name === st.name);
     if (!c) { closeDrawer(); return; }
@@ -451,15 +467,15 @@ function renderDrawer() {
   } else if (st.kind === 'pooler') {
     const p = d.pooler;
     if (!p) { st.kind = 'pool-setup'; renderDrawer(); return; }
-    const list = [['connection', 'Connection'], ['routing', 'Routing']];
+    const list = [['traffic', 'Traffic'], ['logs', 'Logs'], ['connection', 'Connection']];
     if (p.tailnet) list.push(['tailnet', 'Tailnet']);
     if (!ro) list.push(['settings', 'Settings']);
-    const tab = list.some(([k]) => k === st.tab) ? st.tab : 'connection';
+    const tab = list.some(([k]) => k === st.tab) ? st.tab : 'traffic';
     st.tab = tab;
     crumbs = 'Connection pooler';
     title = `PgDog · ${p.name}`;
     tabbar = tabs(list, tab);
-    body = tab === 'routing' ? routingView(d) : (tab === 'tailnet' ? tailnetView(p.tailnet) : (tab === 'settings' ? poolerSettings(p) : poolerConnection(p)));
+    body = tab === 'traffic' ? trafficView() : tab === 'logs' ? LOG_BODY : (tab === 'tailnet' ? tailnetView(p.tailnet) : (tab === 'settings' ? poolerSettings(p) : poolerConnection(p)));
   } else if (st.kind === 'pool-setup') {
     crumbs = 'Connection pooler';
     title = 'Add PgDog';
@@ -477,8 +493,16 @@ function renderDrawer() {
   dr.querySelector('.drawer__crumbs').textContent = crumbs;
   dr.querySelector('.drawer__title').textContent = title;
   dr.querySelector('.drawer__tabbar').innerHTML = tabbar;
-  dr.querySelector('.drawer__body').innerHTML = body;
+  const logs = body === LOG_BODY;
+  dr.classList.toggle('drawer--wide', logs);
+  // An open log stays as it is while the rest is read again.
+  const same = logs && dlog.key === drawerLogKey(st) && $('#arch-log-screen');
+  if (!logs) stopDrawerLog();
+  if (!same) dr.querySelector('.drawer__body').innerHTML = body;
+  if (logs) mountDrawerLog(st);
 }
+
+const LOG_BODY = '<div id="arch-log-bar"></div><div class="term__screen term__screen--drawer" id="arch-log-screen" hidden></div>';
 
 function copyBtn(text, label) {
   return `<button type="button" class="btn btn--ghost btn--xs" data-arch-copy="${esc(text)}" aria-label="Copy ${esc(label || text)}">Copy</button>`;
@@ -1429,6 +1453,7 @@ function archClick(ev) {
   }
   if (hit('#arch-scrim') || hit('.drawer__close')) { closeDrawer(); return true; }
   if (hit('[data-arch-close]')) { closeDrawer(); return false; }
+  if (drawerLogClick(hit)) return true;
   if ((b = hit('[data-arch-tab]'))) { arch.drawer.tab = b.getAttribute('data-arch-tab'); renderDrawer(); return true; }
   if ((b = hit('[data-arch-copy]'))) {
     const text = b.getAttribute('data-arch-copy');
