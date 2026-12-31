@@ -218,13 +218,17 @@ def test_a_slow_query_is_tracked_advised_on_and_fixed(server):
     assert perf.tracking(cluster)["state"] == "on"
     sql("SET search_path = public; CREATE TABLE visits (id bigserial PRIMARY KEY, patient int, note text);"
         "INSERT INTO visits (patient, note) SELECT g % 20000, 'n' FROM "
-        "generate_series(1, 100000) g; ANALYZE visits;")
+        "generate_series(1, 100000) g;")
+    # On its own: a session's inserts are counted when it ends, which would
+    # be after an ANALYZE in the same one.
+    sql("ANALYZE public.visits;")
     for i in range(30):
         t.query(node.dsn("shop"),
                 f"SELECT count(*) FROM visits WHERE patient = {i} AND note <> 'Ann Smith'")
     r = perf.report(cluster, "shop")
     assert "Ann" not in str(r)
     assert any("visits" in q["query"] and q["calls"] == 30 for q in r["queries"])
+    assert r["held"] == []
     f = next(x for x in r["findings"] if x["kind"] == "missing-index")
     assert '"visits" ("patient")' in f["sql"][0]
     # The free-disk check needs SSH; the build itself does not.

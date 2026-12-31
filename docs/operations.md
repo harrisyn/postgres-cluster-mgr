@@ -880,6 +880,17 @@ ran in those hours. Each query is compared with the same length of time
 before, once the history reaches back that far. The graph of the whole
 database is as fine as the interval above; a single query is kept per hour.
 
+**Is the advice still true?** PostgreSQL's counters are totals since the last
+reset, so a query dropped from the application long ago still looks slow.
+Once the history covers three days, a missing index is only advised for
+queries that ran in the last seven, with the numbers of those days. It is
+also left out when the table's statistics are out of date, when its queries
+read only a few pages, or when an existing index (one with a condition, with
+extra columns, or still being built) can serve them. "Left out" under the
+list names each one and why. An index first noticed less than 14 days ago is
+never called unused. `ha-control perf` on the command line does not read the
+history, so it judges by the totals.
+
 | Recommendation | When | Button |
 |---|---|---|
 | Add an index | a query reads a large table to find a few rows, judged from its filters and the column statistics | `CREATE INDEX CONCURRENTLY`, after a check of the free disk space |

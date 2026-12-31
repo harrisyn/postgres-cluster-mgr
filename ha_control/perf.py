@@ -106,13 +106,23 @@ def _is_super(node: Node, admin: bool) -> bool:
 _IN_PORT = ('PGPORT=$(sed -n 4p "${PGDATA:-/var/lib/postgresql/data}/postmaster.pid" 2>/dev/null); '
             'export PGPORT="${PGPORT:-5432}"; ')
 
+# POSTGRES_USER is what the container was started with. On a replica the
+# roles come from the primary, so that one may be an ordinary role there,
+# or not exist: ask the server for one that is a superuser.
+_IN_USER = (
+    'U="${POSTGRES_USER:-postgres}"; for u in "$U" postgres; do '
+    's=$(psql -X -w -At -U "$u" -d postgres -c "SELECT rolname FROM pg_catalog.pg_roles '
+    "WHERE rolsuper AND rolcanlogin ORDER BY rolname <> current_user, "
+    "rolname <> 'postgres', oid LIMIT 1\" 2>/dev/null) || continue; "
+    '[ -z "$s" ] || { U=$s; break; }; done; ')
+
 
 def _local_psql(node: Node, db: str) -> list[str]:
     """Shell lines that define `run_sql` (stdin) as the local superuser."""
     target = shlex.quote(f"dbname={_conn_value(db)}")
     if node.is_service:
-        inner = shlex.quote(_IN_PORT + 'exec psql -X -q -At -v ON_ERROR_STOP=1 '
-                            '-U "${POSTGRES_USER:-postgres}" -d "$1" -f -')
+        inner = shlex.quote(_IN_PORT + _IN_USER + 'exec psql -X -q -At '
+                            '-v ON_ERROR_STOP=1 -U "$U" -d "$1" -f -')
         return [f"c=$({node.container_query()})",
                 '[ -n "$c" ] || { echo "the container is not running" >&2; exit 7; }',
                 f"run_sql() {{ docker exec -i -u postgres \"$c\" sh -c {inner} sh {target}; }}"]
@@ -134,11 +144,32 @@ def run_super(node: Node, db: str, sql: str, timeout: int = 60) -> str:
             except subprocess.TimeoutExpired as exc:
                 raise t.SQLError(f"timed out after {timeout}s") from exc
             if p.returncode:
-                raise t.SQLError((p.stderr or p.stdout or "failed").strip())
+                raise t.SQLError(t.error_text(p.stderr or p.stdout or "failed"))
             return p.stdout.strip()
     script = pv._script(*_local_psql(node, db), "run_sql")  # noqa: SLF001
     return t.ssh_exec(node.host, script, user=node.ssh_user, key=t._key_for(node),  # noqa: SLF001
                       timeout=timeout, input=sql).out
+
+
+def own_settings_file(node: Node) -> str:
+    """Give postgresql.auto.conf back to PostgreSQL's own user.
+
+    Edited as root, or restored from a copy, it can end up belonging to
+    root. PostgreSQL then can not save a setting any more. Only the
+    owner changes, to that of the data directory.
+    """
+    fix = ('f="$d/postgresql.auto.conf"; [ -f "$f" ] && [ ! -L "$f" ] || exit 0; '
+           '[ "$(stat -c %u "$f")" = "$(stat -c %u "$d")" ] && exit 0; '
+           'chown --reference="$d" "$f" && echo fixed')
+    head = _local_psql(node, "postgres")
+    ask = "d=$(echo 'SHOW data_directory' | run_sql 2>/dev/null)"
+    if node.is_service:
+        lines = [*head, ask, f'docker exec -u root "$c" sh -c {shlex.quote("d=$1; " + fix)} '
+                 'sh "$d"']
+    else:
+        lines = [*head, ask, fix]
+    return t.ssh_exec(node.host, pv._script(*lines), user=node.ssh_user,  # noqa: SLF001
+                      key=t._key_for(node), timeout=30).out.strip()  # noqa: SLF001
 
 
 def _sql_super(node: Node) -> bool:
@@ -490,9 +521,16 @@ def plan_enable(cluster: Cluster) -> pv.Plan:
 
     def hide_passwords(n: Node) -> str:
         # Statements like ALTER ROLE ... PASSWORD must never be recorded.
+        sql = _alter_system({f"{EXT}.track_utility": "off"}) + "SELECT pg_reload_conf();\n"
         try:
-            run_super(n, "postgres", _alter_system(
-                {f"{EXT}.track_utility": "off"}) + "SELECT pg_reload_conf();\n")
+            try:
+                run_super(n, "postgres", sql)
+            except (t.SQLError, t.SSHError) as exc:
+                if not ("postgresql.auto.conf" in str(exc)
+                        and "Permission denied" in str(exc)
+                        and own_settings_file(n) == "fixed"):
+                    raise
+                run_super(n, "postgres", sql)
         except (t.SQLError, t.SSHError) as exc:
             refused.add(n.name)
             raise Unfinished(
@@ -544,7 +582,14 @@ def _reason(exc: Exception) -> str:
     if "user postgres does not exist" in text:
         return ("there is no postgres user on it, so PostgreSQL probably runs in a "
                 "container we could not find")
-    return text[:240]
+    if "ALTER SYSTEM is not allowed" in text:
+        return ("this server does not accept settings from here (allow_alter_system is "
+                f"off). Add -c {EXT}.track_utility=off to PostgreSQL's start command "
+                "and redeploy it")
+    if "permission denied to set parameter" in text:
+        return ("the login we could use there is not an administrator (superuser), and "
+                "only one of those may change this")
+    return text[:400]
 
 
 def execute(p: pv.Plan, log=print, progress=None) -> dict:
@@ -658,7 +703,8 @@ TABLES_SQL = f"""
 SELECT c.oid::bigint AS oid, n.nspname AS schema, c.relname AS name, c.relkind,
        CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples END AS rows,
        c.relispartition AS is_partition,
-       pg_total_relation_size(c.oid) AS bytes, pg_indexes_size(c.oid) AS index_bytes,
+       pg_total_relation_size(c.oid) AS bytes, pg_relation_size(c.oid) AS heap_bytes,
+       pg_indexes_size(c.oid) AS index_bytes,
        coalesce(s.seq_scan, 0) AS seq_scan, coalesce(s.idx_scan, 0) AS idx_scan,
        coalesce(s.n_tup_ins, 0) AS inserts, coalesce(s.n_tup_upd, 0) AS updates,
        coalesce(s.n_tup_del, 0) AS deletes, coalesce(s.n_live_tup, 0) AS live,
@@ -691,6 +737,8 @@ SELECT i.indexrelid::bigint AS oid, i.indrelid::bigint AS "table", ic.relname AS
        ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(num, ord)
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.num
              WHERE k.ord <= i.indnkeyatts ORDER BY k.ord) AS columns,
+       pg_get_expr(i.indpred, i.indrelid) AS predicate,
+       (i.indcollation::oid[])::bigint[] AS collations,
        (i.indclass::oid[])::bigint[] AS opclasses, i.indoption::int[] AS options,
        i.indnatts > i.indnkeyatts AS includes,
        pg_relation_size(i.indexrelid) AS bytes, coalesce(s.idx_scan, 0) AS scans,
@@ -733,8 +781,13 @@ FROM pg_settings WHERE name IN ('shared_buffers', 'effective_cache_size', 'work_
   'maintenance_work_mem', 'max_connections')"""
 
 
-def collect(cluster: Cluster, db: str, state: dict) -> dict:
-    """Everything the advisor needs about one database. Read-only."""
+def collect(cluster: Cluster, db: str, state: dict,
+            past: "Collector | None" = None) -> dict:
+    """Everything the advisor needs about one database. Read-only.
+
+    PostgreSQL's counters are totals since they were last reset. `past`,
+    our own history, tells what of that is still going on.
+    """
     primary = cluster.primary_node
     tables = {r["oid"]: r | {"columns": {}} for r in _rows(primary, TABLES_SQL, db)}
     for c in _rows(primary, COLUMNS_SQL, db):
@@ -786,6 +839,9 @@ def collect(cluster: Cluster, db: str, state: dict) -> dict:
             f"FROM {HELPER}.sequence_usage() WHERE last_value IS NOT NULL", db)
     if state["schema"] and state["state"] in ("on", "partial", "finish"):
         facts["queries"], _ = statements(cluster, state["schema"], db)
+    if past is not None:
+        facts["recent"] = past.recent(db)
+        facts["index_seen"] = past.index_seen(db, flat.values())
     return facts
 
 
@@ -828,7 +884,7 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
         db = names[0]
     if db not in names:
         raise PerfError(f"there is no database named {db!r}")
-    facts = collect(cluster, db, state)
+    facts = collect(cluster, db, state, db_history)
     findings = advisor.advise(db, facts)
     try:
         findings += server_findings(cluster, facts["cache_hit"])
@@ -856,6 +912,7 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
         "findings": [f.view() for f in findings],
         "queries": [issues.view(x, total) for x in problems[:QUERY_SHOWN]],
         "nodes_missing": facts["nodes_missing"],
+        "held": facts.get("held") or [],
         "tables": [{"name": advisor.human(x["schema"], x["name"]),
                     "bytes": x["bytes"], "index_bytes": x["index_bytes"],
                     "rows": x["rows"], "dead": x["dead"],
@@ -867,12 +924,13 @@ def report(cluster: Cluster, db: str | None, window: str = "all",
 # Applying a recommendation
 # ---------------------------------------------------------------------------
 
-def current(cluster: Cluster, db: str) -> list[advisor.Finding]:
+def current(cluster: Cluster, db: str,
+            past: "Collector | None" = None) -> list[advisor.Finding]:
     """Every recommendation, from the database as it is now."""
     state = tracking(cluster)
     if db not in [d["name"] for d in state["databases"]]:
         raise PerfError(f"there is no database named {db!r}")
-    facts = collect(cluster, db, state)
+    facts = collect(cluster, db, state, past)
     found = advisor.advise(db, facts)
     try:
         found += server_findings(cluster, facts["cache_hit"])
@@ -881,9 +939,10 @@ def current(cluster: Cluster, db: str) -> list[advisor.Finding]:
     return found
 
 
-def find(cluster: Cluster, db: str, fid: str) -> advisor.Finding:
+def find(cluster: Cluster, db: str, fid: str,
+         past: "Collector | None" = None) -> advisor.Finding:
     """The recommendation, worked out again from the database as it is now."""
-    for f in current(cluster, db):
+    for f in current(cluster, db, past):
         if f.id == fid:
             if f.action is None:
                 raise PerfError("this one is a guide to follow by hand")
@@ -992,7 +1051,8 @@ BATCH_KINDS = ("missing-index", "fk-index", "duplicate-index", "invalid-index",
 BATCH_MAX = 25
 
 
-def plan_batch(cluster: Cluster, db: str, ids: list[str], applied=None) -> tuple[pv.Plan, str | None]:
+def plan_batch(cluster: Cluster, db: str, ids: list[str], applied=None,
+               past: "Collector | None" = None) -> tuple[pv.Plan, str | None]:
     """One plan for several recommendations, and what to type to confirm.
 
     They run one after the other. Each is worked out again right before
@@ -1002,7 +1062,7 @@ def plan_batch(cluster: Cluster, db: str, ids: list[str], applied=None) -> tuple
     ids = list(dict.fromkeys(ids))
     if not 1 <= len(ids) <= BATCH_MAX:
         raise PerfError(f"choose between 1 and {BATCH_MAX}")
-    by_id = {f.id: f for f in current(cluster, db)}
+    by_id = {f.id: f for f in current(cluster, db, past)}
     gone = [i for i in ids if i not in by_id]
     if gone:
         raise PerfError("some of these no longer apply; check again and choose "
@@ -1016,7 +1076,7 @@ def plan_batch(cluster: Cluster, db: str, ids: list[str], applied=None) -> tuple
 
     def one(fid: str) -> str:
         try:
-            f = find(cluster, db, fid)
+            f = find(cluster, db, fid, past)
         except PerfError:
             return "no longer needed, skipped"
         try:
@@ -1060,7 +1120,7 @@ WHERE a.backend_type = 'client backend' AND a.pid <> pg_backend_pid()
 
 def live(cluster: Cluster) -> dict:
     """Open connections on every node: the busy ones in full, the rest counted."""
-    running, counts, failed = [], {}, []
+    running, counts, failed, servers = [], {}, [], []
     for n in _live_nodes(cluster):
         try:
             rows = _rows(n, LIVE_SQL, limit=8)
@@ -1068,6 +1128,7 @@ def live(cluster: Cluster) -> dict:
             failed.append(n.name)
             continue
         blockers = {b for r in rows for b in r["blocked_by"] or []}
+        before = len(running)
         for r in rows:
             key = (r["db"], r["login"], r["app"] or "", n.name)
             counts[key] = counts.get(key, 0) + 1
@@ -1086,8 +1147,10 @@ def live(cluster: Cluster) -> dict:
                 "query": sqltext.scrub(text, 1500)
                 if sqltext.shows_rows_only(text)
                 else (sqltext.first_word(text) or "a command").upper() + " …"})
+        servers.append({"node": n.name, "primary": n.name == cluster.primary,
+                        "busy": len(running) - before, "open": len(rows)})
     running.sort(key=lambda r: (not r["blocks"], -r["seconds"]))
-    return {"running": running[:200], "failed": failed,
+    return {"running": running[:200], "failed": failed, "servers": servers,
             "connections": sorted(
                 ({"db": k[0], "login": k[1], "app": k[2], "node": k[3], "count": c}
                  for k, c in counts.items()), key=lambda x: -x["count"])[:50]}
@@ -1132,6 +1195,11 @@ def _points(rows) -> list[dict]:
     inside the point, which an average over hours would hide."""
     return [{"at": at, "mean_ms": round(ms / calls, 3), "peak_ms": round(peak, 3),
              "calls": calls, "total_ms": round(ms, 1)} for at, calls, ms, peak in rows]
+
+
+# "Still runs" means within the last week, which covers a weekly job.
+RECENT_DAYS = 7
+RECENT_MIN_DAYS = 3
 
 
 class Collector:
@@ -1262,6 +1330,43 @@ class Collector:
             raise PerfError("choose 1h, 24h, 7d, 30d or all")
         last = int((now or time.time()) // 3600)
         return self._between(db, last - hours + (hours > 1), last)
+
+    def recent(self, db: str, now: float | None = None) -> dict | None:
+        """Every statement of the last week: {"days", "queries": {qid:
+        (calls, ms, last hour)}}. None when the history is too short, or
+        not up to date, to say that a statement no longer runs."""
+        now = now or time.time()
+        last = int(now // 3600)
+        rows = self.db.read(
+            "SELECT qid, sum(calls), sum(ms), max(hour) FROM query_hour "
+            "WHERE db = ? AND hour > ? GROUP BY qid", (db, last - RECENT_DAYS * 24))
+        begun = self.db.read("SELECT min(at), max(at) FROM db_point WHERE db = ?", (db,))[0]
+        if not rows or begun[0] is None or now - begun[1] > 2 * 3600 \
+                or now - begun[0] < RECENT_MIN_DAYS * 86400:
+            return None
+        return {"days": min(RECENT_DAYS, int((now - begun[0]) // 86400)),
+                "queries": {r[0]: (r[1], r[2], r[3] * 3600) for r in rows}}
+
+    def index_seen(self, db: str, indexes, now: float | None = None) -> dict[int, float]:
+        """When each index was first noticed (0: it was there before we
+        looked). PostgreSQL does not record when an index was created, and
+        one from yesterday has had no chance to be used."""
+        now = now or time.time()
+        have = dict(self.db.read("SELECT oid, at FROM index_seen WHERE db = ?", (db,)))
+        first = not have
+        oids = {ix["oid"]: ix["name"] for ix in indexes}
+        # Our own are named ha_..., and none is older than this page.
+        new = {o: now if not first or n.startswith("ha_") else 0
+               for o, n in oids.items() if o not in have}
+        gone = [o for o in have if o not in oids]
+        if new or gone:
+            def write(c):
+                c.executemany("INSERT OR REPLACE INTO index_seen VALUES (?, ?, ?)",
+                              [(db, o, at) for o, at in new.items()])
+                c.executemany("DELETE FROM index_seen WHERE db = ? AND oid = ?",
+                              [(db, o) for o in gone])
+            self.db.write(write)
+        return {o: at for o, at in (have | new).items() if o in oids}
 
     def _between(self, db: str, first: int, last: int, limit: int = QUERY_LIMIT):
         """(statements, since when) from one hour up to and including another."""

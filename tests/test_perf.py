@@ -237,7 +237,7 @@ def test_a_restart_needs_the_name_of_the_primary(client, cluster_file, fake_clus
 
 
 def test_sql_from_the_browser_is_ignored(client, cluster_file, fake_cluster, monkeypatch):
-    def find(cluster, db, fid):
+    def find(cluster, db, fid, past=None):
         raise perf.PerfError("this recommendation no longer applies")
     monkeypatch.setattr(perf, "find", find)
     client.login()
@@ -252,3 +252,111 @@ def test_stop_checks_what_it_is_given(client, cluster_file, fake_cluster):
     status, _ = client.post("/api/perf/stop", {
         "node": "primary-1", "pid": "1); drop table x; --", "started": "1"})
     assert status in (400, 409)
+
+
+# -- advice that is still true ----------------------------------------------
+
+def _recent(**queries):
+    return {"days": 7, "queries": queries}
+
+
+def test_a_query_that_no_longer_runs_earns_no_index():
+    facts = _facts(recent=_recent(other=(5, 50.0, time.time())))
+    assert advisor.missing_indexes("shop", facts) == []
+    assert [(h["columns"], h["why"]) for h in facts["held"]] == [(["customer_id"], "old")]
+
+
+def test_the_numbers_are_those_of_the_last_days():
+    facts = _facts(recent=_recent(**{"1": (10, 6000.0, time.time())}))
+    f, = advisor.missing_indexes("shop", facts)
+    assert "600 ms" in f.evidence[1] and "last 7 days" in f.evidence[1]
+    # It got fast, by an index made since or by a change in the application.
+    facts = _facts(recent=_recent(**{"1": (900, 9.0, time.time()),
+                                     "2": (9, 9e6, time.time())}))
+    facts["queries"].append(facts["queries"][0] | {"qid": "2", "query": "select 1"})
+    assert advisor.missing_indexes("shop", facts) == []
+
+
+def test_a_slow_query_that_hardly_counts_is_not_urgent():
+    facts = _facts(recent=_recent(**{"1": (1, 900.0, time.time()),
+                                     "2": (9, 9e6, time.time())}))
+    facts["queries"].append(facts["queries"][0] | {"qid": "2", "query": "select 1"})
+    f, = advisor.missing_indexes("shop", facts)
+    assert f.level == "soon" and "less than 1%" in f.evidence[0]
+
+
+def test_outdated_statistics_are_refreshed_before_any_index_is_advised():
+    facts = _facts()
+    facts["tables"][1]["modified"] = 400_000
+    assert advisor.missing_indexes("shop", facts) == []
+    assert facts["held"][0]["why"] == "statistics"
+    assert [f.kind for f in advisor.upkeep("shop", facts)] == ["analyze"]
+
+
+def test_a_query_that_reads_a_few_pages_does_not_read_the_table_whole():
+    facts = _facts()
+    facts["tables"][1]["heap_bytes"] = 50_000_000
+    facts["queries"][0] |= {"hit": 900 * 40, "read": 0}
+    assert advisor.missing_indexes("shop", facts) == []
+    facts["queries"][0] |= {"hit": 900 * 6000}
+    assert len(advisor.missing_indexes("shop", facts)) == 1
+
+
+@pytest.mark.parametrize("ix, served", [
+    ({"partial": True, "includes": True}, True),
+    ({"valid": False, "building": True}, True),
+    ({"valid": False, "building": False}, False),
+    ({"partial": True, "predicate": "(deleted_at IS NULL)"}, True),
+    ({"partial": True, "predicate": "((status)::text = 'void'::text)"}, False),
+])
+def test_an_index_that_already_serves_the_query_is_seen(ix, served):
+    facts = _facts(indexes={1: [_ix("have", ["customer_id"], **ix)]})
+    facts["queries"][0]["query"] = \
+        "select * from orders where customer_id = $1 and deleted_at is null"
+    assert (advisor.missing_indexes("shop", facts) == []) is served
+
+
+def _unused_facts(**over):
+    ixs = [_ix(n, c, oid=o, bytes=1 << 24, scans=0, constraint=False, opclasses=[1] * len(c),
+               options=[0] * len(c), replica_identity=False, building=False, definition="x")
+           for o, n, c in ((10, "a", ["customer_id"]), (11, "ab", ["customer_id", "created_at"]))]
+    return _facts(indexes={1: ixs}, foreign_keys=[], stats_days=90, nodes_missing=[]) | over
+
+
+def test_a_new_index_is_not_called_unused():
+    day = 86400
+    facts = _unused_facts(index_seen={10: 0, 11: time.time() - 3 * day})
+    facts["indexes"][1] = facts["indexes"][1][1:]
+    assert advisor.index_waste("shop", facts) == []
+    facts["index_seen"][11] = time.time() - 20 * day
+    assert [f.kind for f in advisor.index_waste("shop", facts)] == ["unused-index"]
+
+
+def test_the_index_that_takes_over_from_a_duplicate_is_kept():
+    out = advisor.index_waste("shop", _unused_facts())
+    assert [(f.kind, f.target["drop"][1]) for f in out] == [("duplicate-index", "a")]
+
+
+def test_when_an_index_first_appeared_is_remembered(sealed):
+    col = perf.Collector(lambda: None, db=sealed(history.PERF_SCHEMA))
+    a, b, c = ({"oid": o, "name": n} for o, n in ((1, "a"), (2, "ha_t_x_idx"), (3, "c")))
+    assert col.index_seen("shop", [a, b], 1000.0) == {1: 0, 2: 1000.0}
+    assert col.index_seen("shop", [a, c], 2000.0) == {1: 0, 3: 2000.0}
+    assert col.index_seen("shop", [a, b, c], 3000.0)[2] == 3000.0
+
+
+def test_a_short_or_old_history_says_nothing_about_what_still_runs(sealed):
+    now = time.time()
+    col = perf.Collector(lambda: None, db=sealed(history.PERF_SCHEMA))
+
+    def point(at):
+        col.db.write(lambda c: c.execute(
+            "INSERT INTO db_point VALUES (?, 'shop', 1, 1, 1, 1, 1, 1)", (int(at),)))
+    col.db.write(lambda c: c.execute("INSERT INTO query_hour VALUES (?, '1', 'shop', 3, 30, 3)",
+                                     (int(now // 3600) - 5,)))
+    point(now - 60)
+    assert col.recent("shop", now) is None              # only just started
+    point(now - 5 * 86400)
+    got = col.recent("shop", now)
+    assert got["days"] == 5 and got["queries"]["1"][:2] == (3, 30.0)
+    assert col.recent("shop", now + 6 * 3600) is None   # nobody was counting

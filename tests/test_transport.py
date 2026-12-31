@@ -136,3 +136,16 @@ def test_a_large_answer_is_read_whole(tmp_path, monkeypatch):
     psql.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     assert len(t.query("host=x", "SELECT 1").scalar()) == 3_000_000
+
+
+COLLATION = ('WARNING:  database "postgres" has a collation version mismatch\n'
+             "DETAIL:  The database was created using collation version 2.39, but the "
+             "operating system provides version 2.41.\n"
+             "HINT:  Rebuild all objects in this database.\n")
+
+
+def test_a_warning_never_hides_the_error():
+    err = 'psql:<stdin>:2: ERROR:  permission denied to set parameter "x"\nDETAIL:  why'
+    assert t.error_text(COLLATION + err) == err
+    assert t.error_text(COLLATION) == COLLATION.strip()
+    assert t.error_text("some\n  other text") == "some\n  other text"

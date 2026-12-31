@@ -19,13 +19,20 @@ Two cautions run through it:
   a replica depends on, so `idx_scan` is always the sum over all nodes,
   and nothing is called unused before the counters cover two weeks.
 * A recommendation is only made when the numbers support it. Without
-  column statistics there is no missing-index advice at all.
+  column statistics there is no missing-index advice at all, nor when
+  the statistics are out of date.
+* The counters are totals since the last reset, so a query that was
+  dropped from the application months ago still looks slow. Where our
+  own history is long enough, a missing index is only advised for
+  queries that still run, with the numbers of the last days. What was
+  left out, and why, is kept in `facts["held"]`.
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 
 from . import sqltext
@@ -42,6 +49,9 @@ UNUSED_MIN_BYTES = 1024 ** 2
 UNUSED_MIN_DAYS = 14
 PARTITION_BYTES = 50 * 1024 ** 3
 PARTITION_ROWS = 100_000_000
+STALE_RATIO = 0.3              # changed since the table was last analysed
+LIGHT_PAGES = 1000             # 8 MB per run, and ...
+LIGHT_RATIO = 0.05             # ... of the table: it is not read whole
 DEAD_RATIO = 0.2
 DEAD_MIN = 10_000
 WRAP_WARN = 1_000_000_000      # autovacuum forces itself at 200 million
@@ -146,10 +156,51 @@ def rows_left(rows: float, stat: dict | None) -> float | None:
     return max(1.0, rows * (1 - float(stat["null_frac"] or 0)) / distinct)
 
 
-def _covering(indexes: list[dict], eq: list[str], tail: str | None) -> bool:
+def _serves(ix: dict, words: frozenset = frozenset()) -> bool:
+    """Can this index answer a query that uses these names? One that is
+    being built counts, and so does one with extra stored columns. A
+    partial one counts when the query names every column of its condition:
+    whether the values match is not visible, and a second index next to a
+    good one is the worse mistake."""
+    if ix["am"] != "btree" or ix["expression"] \
+            or not (ix["valid"] or ix.get("building")):
+        return False
+    if not ix["partial"]:
+        return True
+    if ix.get("predicate"):
+        text = re.sub(r"'(?:[^']|'')*'(?:::[\w\s.\"]+)?", " ", ix["predicate"])
+        need = {w for w in re.findall(r"\w+", text.lower()) if w not in _CONDITION}
+        return bool(need) and need <= words
+    return bool(ix.get("includes"))
+
+
+_CONDITION = {"is", "not", "null", "true", "false", "and", "or", "any", "array", "in"}
+
+
+def stale_statistics(table: dict) -> bool:
+    """So much has changed since the last ANALYZE that estimates are off."""
+    return table["modified"] > max(INDEX_MIN_ROWS, STALE_RATIO * float(table["rows"] or 0))
+
+
+def _reads_little(qr: dict, table: dict) -> bool:
+    """One run touches so few pages that it can not be reading this table
+    whole: an index would not make it faster."""
+    pages = (qr.get("hit") or 0) + (qr.get("read") or 0)
+    heap = (table.get("heap_bytes") or 0) / 8192
+    if not pages or not heap or not qr["calls"]:
+        return False
+    each = pages / qr["calls"]
+    return each < LIGHT_PAGES and each < LIGHT_RATIO * heap
+
+
+def _covering(indexes: list[dict], eq: list[str], tail: str | None,
+              words: frozenset = frozenset()) -> bool:
     """An index already serves these columns (any order for equality)."""
     for ix in indexes:
-        if not _is_plain_btree(ix):
+        if ix["am"] == "hash" and ix["valid"] and not ix["partial"] \
+                and tail is None and ix["columns"] == eq:
+            return True
+        if not _serves(ix, words):
             continue
         lead = ix["columns"][:len(eq)]
         if set(lead) == set(eq) and (
@@ -159,7 +210,8 @@ def _covering(indexes: list[dict], eq: list[str], tail: str | None) -> bool:
 
 
 def candidate(use: sqltext.TableUse, table: dict, stats: dict,
-              indexes: list[dict], joined_from_filter: bool) -> dict | None:
+              indexes: list[dict], joined_from_filter: bool,
+              words: frozenset = frozenset()) -> dict | None:
     """The index this use of a table would want, or None."""
     rows = float(table["rows"] or 0)
     if rows < INDEX_MIN_ROWS or table["relkind"] != "r":
@@ -202,11 +254,11 @@ def candidate(use: sqltext.TableUse, table: dict, stats: dict,
         return None
     if rows / max(remain, 1) < INDEX_MIN_GAIN:
         return None
-    if _covering(indexes, chosen, tail):
+    if _covering(indexes, chosen, tail, words):
         return None
     # An index that already narrows it to a handful of rows is enough.
     for ix in indexes:
-        if not _is_plain_btree(ix):
+        if not _serves(ix, words):
             continue
         n = rows
         for c in ix["columns"]:
@@ -226,6 +278,18 @@ def index_name(table: str, columns: list[str], taken: set[str]) -> str:
     while name in taken:
         name, i = f"{base[:58]}_{i}", i + 1
     return name
+
+
+def _share(x: float) -> str:
+    return "less than 1%" if x < 0.01 else f"{x:.0%}"
+
+
+def _ago(at: float) -> str:
+    """`at` is the start of the hour in which it was seen."""
+    hours = int((time.time() - at) // 3600)
+    if hours <= 1:
+        return "within the last two hours"
+    return f"{hours} hours ago" if hours < 48 else f"{hours // 24} days ago"
 
 
 def missing_indexes(db: str, facts: dict) -> list[Finding]:
@@ -248,16 +312,34 @@ def missing_indexes(db: str, facts: dict) -> list[Finding]:
         tb = find(schema, name)
         return tb["columns"] if tb else None
 
-    total = sum(x["total_ms"] for x in facts["queries"]) or 1.0
+    recent = facts.get("recent")
+
+    def lately(qr: dict) -> dict | None:
+        """The same statement with the numbers of the last days."""
+        if recent is None:
+            return qr
+        if qr["qid"] not in recent["queries"]:
+            return None
+        calls, spent, last = recent["queries"][qr["qid"]]
+        return qr | {"calls": calls, "total_ms": spent, "last": last,
+                     "mean_ms": spent / max(calls, 1)}
+
+    current = [(x, lately(x)) for x in facts["queries"]]
+    total = sum(x["total_ms"] for _, x in current if x) or 1.0
     found: dict[tuple, dict] = {}
-    for qr in facts["queries"]:
-        if qr.get("truncated") or qr["calls"] < INDEX_MIN_CALLS:
+    held: dict[tuple, dict] = {}
+    for ever, qr in current:
+        gone = qr is None
+        qr = qr or ever
+        if qr.get("truncated") or ever["calls"] < INDEX_MIN_CALLS:
             continue
-        if qr["mean_ms"] < INDEX_MIN_MS and \
+        if not gone and qr["mean_ms"] < INDEX_MIN_MS and \
                 qr["total_ms"] / total < INDEX_MIN_SHARE:
             continue
         try:
             uses = sqltext.predicates(qr["query"], columns_of)
+            words = frozenset(x.text.lower() for x in sqltext.tokens(qr["query"])
+                              if x.is_name)
         except Exception:  # noqa: BLE001 - odd SQL is skipped, never fatal
             continue
         filtered = {id(u) for u in uses if u.eq or u.ranges}
@@ -267,8 +349,15 @@ def missing_indexes(db: str, facts: dict) -> list[Finding]:
                 continue
             c = candidate(u, tb, facts["column_stats"].get(tb["oid"], {}),
                           facts["indexes"].get(tb["oid"], []),
-                          bool(filtered - {id(u)}))
+                          bool(filtered - {id(u)}), words)
             if c is None:
+                continue
+            why = ("old" if gone else "statistics" if stale_statistics(tb)
+                   else "light" if _reads_little(ever, tb) else None)
+            if why:
+                held.setdefault((tb["oid"], tuple(c["columns"])), {
+                    "table": human(tb["schema"], tb["name"]),
+                    "columns": c["columns"], "why": why})
                 continue
             slot = found.setdefault((tb["oid"], tuple(c["columns"])),
                                     {**c, "table": tb, "queries": []})
@@ -283,6 +372,9 @@ def missing_indexes(db: str, facts: dict) -> list[Finding]:
             into = found[longer[0]]["queries"]
             into += [x for x in found[key]["queries"] if x not in into]
             del found[key]
+    facts["held"] = [h for (oid, cols), h in held.items() if not any(
+        k[0] == oid and k[1][:len(cols)] == cols for k in found)]
+    period = f" in the last {recent['days']} days" if recent else ""
     out = []
     for (oid, cols), c in found.items():
         tb = c["table"]
@@ -300,7 +392,7 @@ def missing_indexes(db: str, facts: dict) -> list[Finding]:
         share = spent / total
         out.append(Finding(
             "missing-index",
-            "now" if slowest["mean_ms"] >= 500 or (
+            "now" if (slowest["mean_ms"] >= 500 and share >= 0.01) or (
                 share >= 0.1 and spent >= 60_000) else "soon",
             f"Add an index on {label} ({', '.join(cols)})",
             f"To answer {'this query' if len(c['queries']) == 1 else 'these queries'}, "
@@ -311,9 +403,11 @@ def missing_indexes(db: str, facts: dict) -> list[Finding]:
             evidence=[
                 ("1 query would use it; it takes" if len(c["queries"]) == 1 else
                  f"{len(c['queries'])} queries would use it; together they take")
-                + f" {share:.0%} of the time spent on queries in {db}",
+                + f" {_share(share)} of the time spent on queries in {db}{period}",
                 f"The slowest takes {ms(slowest['mean_ms'])} on average and ran "
-                f"{count(slowest['calls'])} times",
+                f"{count(slowest['calls'])} times{period}",
+                *([f"Last run {_ago(max(x['last'] for x in c['queries']))}"]
+                  if recent else []),
                 f"It would take roughly {size(est)} of disk",
                 *([f"{label} is changed far more often than it is read, and "
                    "each index makes writes a little slower"]
@@ -345,7 +439,7 @@ def foreign_keys(db: str, facts: dict, covered: set) -> list[Finding]:
             continue
         ixs = facts["indexes"].get(tb["oid"], [])
         cols = fk["columns"]
-        if any(_is_plain_btree(ix) and set(ix["columns"][:len(cols)]) == set(cols)
+        if any(_serves(ix) and set(ix["columns"][:len(cols)]) == set(cols)
                for ix in ixs) or (tb["oid"], cols[0]) in covered:
             continue
         # Only a parent that loses or renumbers rows pays for this.
@@ -385,6 +479,8 @@ def foreign_keys(db: str, facts: dict, covered: set) -> list[Finding]:
 def index_waste(db: str, facts: dict) -> list[Finding]:
     out = []
     dup_oids = set()
+    stand_ins = set()       # what a dropped duplicate leaves its work to
+    seen = facts.get("index_seen") or {}
     for oid, ixs in facts["indexes"].items():
         tb = facts["tables"].get(oid)
         if tb is None:
@@ -420,11 +516,14 @@ def index_waste(db: str, facts: dict) -> list[Finding]:
                 if other["columns"][:n] == ix["columns"] \
                         and other["opclasses"][:n] == ix["opclasses"] \
                         and other["options"][:n] == ix["options"] \
+                        and (other.get("collations") or [])[:n] \
+                        == (ix.get("collations") or [])[:n] \
                         and (len(other["columns"]) > n or other["unique"]
                              or other["oid"] < ix["oid"]
                              or other["constraint"]):
                     same = other["columns"] == ix["columns"]
                     dup_oids.add(ix["oid"])
+                    stand_ins.add(other["oid"])
                     out.append(Finding(
                         "duplicate-index", "soon",
                         f"Drop {ix['name']}: {other['name']} already does its job",
@@ -453,6 +552,9 @@ def index_waste(db: str, facts: dict) -> list[Finding]:
         if tb is None or tb["is_partition"]:
             continue
         for ix in ixs:
+            if ix["oid"] in stand_ins or (
+                    time.time() - seen.get(ix["oid"], 0) < UNUSED_MIN_DAYS * 86400):
+                continue        # in use after the drop, or too new to tell
             if ix["scans"] or ix["oid"] in dup_oids or not ix["valid"] \
                     or ix["unique"] or ix["constraint"] or ix["replica_identity"] \
                     or ix["bytes"] < UNUSED_MIN_BYTES:
@@ -477,7 +579,8 @@ def index_waste(db: str, facts: dict) -> list[Finding]:
                 action={"label": "Drop the index", "confirm": ix["name"],
                         "restart": False},
                 note="Keep it if it serves a job that runs less often than "
-                     "that, such as a yearly report.",
+                     "that, such as a yearly report, or if it was created only "
+                     "recently.",
                 weight=ix["bytes"], key=str(ix["oid"]),
                 target={"drop": (tb["schema"], ix["name"])}))
     return out
@@ -534,6 +637,18 @@ def upkeep(db: str, facts: dict) -> list[Finding]:
                 "PostgreSQL plans each query from statistics about the table. This "
                 "table has none, so it is guessing.",
                 db=db, evidence=[f"{count(live)} rows, never analysed"],
+                sql=[f"ANALYZE {name};"],
+                action={"label": "Refresh now", "confirm": None, "restart": False},
+                weight=live, key=str(tb["oid"]), target={"vacuum": True}))
+        elif live >= INDEX_MIN_ROWS and stale_statistics(tb):
+            out.append(Finding(
+                "analyze", "soon", f"Refresh the statistics of {label}",
+                "PostgreSQL plans each query from statistics about the table. Much of "
+                "this table has changed since they were taken, so they are out of "
+                "date. Index advice for it waits until they are refreshed.",
+                db=db, evidence=[f"{count(tb['modified'])} changes since, next to "
+                                 f"{count(live)} rows",
+                                 "Last refreshed: " + (tb["last_analyze"] or "unknown")],
                 sql=[f"ANALYZE {name};"],
                 action={"label": "Refresh now", "confirm": None, "restart": False},
                 weight=live, key=str(tb["oid"]), target={"vacuum": True}))

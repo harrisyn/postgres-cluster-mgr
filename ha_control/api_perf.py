@@ -124,7 +124,8 @@ class PerfRoutes:
 
     def _finding(self, data: dict):
         cluster = cfg.load()
-        f = perf.find(cluster, str(data.get("db") or ""), str(data.get("id") or ""))
+        f = perf.find(cluster, str(data.get("db") or ""), str(data.get("id") or ""),
+                      self.server.perf)
         return cluster, f, perf.plan_apply(cluster, f)
 
     @staticmethod
@@ -169,7 +170,8 @@ class PerfRoutes:
                 actor, f.title, "ok", " ".join(f.sql)
                 + (f" Undo: {' '.join(f.undo)}" if f.undo else ""))
         cluster, db = cfg.load(), str(data.get("db") or "")
-        plan, confirm = perf.plan_batch(cluster, db, self._ids(data), applied)
+        plan, confirm = perf.plan_batch(cluster, db, self._ids(data), applied,
+                                        self.server.perf)
         if not self._confirmed(data, confirm):
             return
         n = len(plan.steps)

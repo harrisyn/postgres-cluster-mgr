@@ -64,6 +64,28 @@ class SQLResult:
         return self.rows[0][0]
 
 
+_REMARK = re.compile(r"^(?:psql:\S*:\d+: )?(?:WARNING|NOTICE):")
+_REMARK_MORE = re.compile(r"^(?:DETAIL|HINT|CONTEXT|LOCATION):")
+
+
+def error_text(text: str) -> str:
+    """What failed, without the remarks PostgreSQL prints around it.
+
+    A server can send a warning with every connection (a collation
+    version mismatch is one), long enough to push the error itself out
+    of whatever is shown. Text that is only remarks is left as it is.
+    """
+    text = (text or "").strip()
+    kept, skipping = [], False
+    for line in text.splitlines():
+        if _REMARK.match(line):
+            skipping = True
+        elif not (skipping and (_REMARK_MORE.match(line) or line[:1].isspace())):
+            skipping = False
+            kept.append(line)
+    return "\n".join(kept).strip() or text
+
+
 def _psql(dsn: str, sql: str, timeout: int = 30,
           passfile: str | None = None) -> SQLResult:
     """Run a query with psql in a machine-readable format.
@@ -95,7 +117,7 @@ def _psql(dsn: str, sql: str, timeout: int = 30,
         raise SQLError(f"query timed out after {timeout}s") from exc
 
     if proc.returncode != 0:
-        raise SQLError((proc.stderr or proc.stdout or "query failed").strip())
+        raise SQLError(error_text(proc.stderr or proc.stdout or "query failed"))
 
     out = proc.stdout.strip()
     if not out:
@@ -132,7 +154,7 @@ def execute(dsn: str, sql: str, timeout: int = 60) -> str:
     except subprocess.TimeoutExpired as exc:
         raise SQLError(f"statement timed out after {timeout}s") from exc
     if proc.returncode != 0:
-        raise SQLError((proc.stderr or proc.stdout or "statement failed").strip())
+        raise SQLError(error_text(proc.stderr or proc.stdout or "statement failed"))
     return proc.stdout.strip()
 
 
@@ -387,7 +409,7 @@ def ssh_exec(
     if check and not res.ok:
         raise SSHError(
             f"command failed on {host} (rc={res.returncode}): "
-            f"{(res.stderr or res.stdout).strip()[:500]}"
+            f"{error_text(res.stderr or res.stdout)[:500]}"
         )
     return res
 
