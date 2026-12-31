@@ -1538,6 +1538,7 @@ a.btn { text-decoration: none; }
 .notice__go:empty { display: none; }
 .notice__flow:not(:empty) { margin-top: 12px; }
 .notice__flow .plan, .notice__flow .confirm { background: #fff; }
+#adopt-body > .notice__flow:not(:empty), #notices > .notice__flow:not(:empty) { margin: 0 0 15px; }
 /* "Finish adopting": one row per thing that is there or missing. */
 .adopt--all { margin-bottom: 15px; }
 .adopt__row { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
@@ -1623,7 +1624,7 @@ a.btn { text-decoration: none; }
 .clusterbox__what .hint { margin: 0; }
 .clusterbox__edit { flex: 1 1 200px; }
 .clusterbox > .hint { flex-basis: 100%; margin: 0; }
-.fchips--servers code { margin-left: 8px; color: var(--text-muted, var(--grey-500)); font-size: 12px; }
+.fchips--servers code { margin-left: 8px; color: var(--grey-500); font-size: 12px; }
 .srv__go { grid-column: 1 / -1; }
 .pick:disabled { opacity: .6; cursor: not-allowed; }
 [data-repl-tab]:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: inherit; }

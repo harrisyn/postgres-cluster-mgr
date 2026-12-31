@@ -1654,7 +1654,10 @@ function watchJob(job, done) {
       arch.jobTimer = null;
       toast(arch.job.state === 'ok' ? `${job.target}: done` : (arch.job.error || 'it stopped'), arch.job.state === 'ok' ? 'ok' : 'bad');
       if (done) done(arch.job);
-      refreshAll();
+      changed(arch.job);
+      loadArchNodes();
+      // The guided setup follows every change to the servers.
+      if (typeof setupReloadAndScan === 'function') setupReloadAndScan();
     }
   }, 1500);
 }
@@ -1739,7 +1742,7 @@ function archClick(ev) {
     const confirm = (($('#arch-build-confirm') || {}).value || '').trim();
     busy(b, true);
     jpost(PLAN_PATH[a.kind], { ...a.payload, confirm })
-      .then((job) => { a.step = 'job'; renderDrawer(); watchJob(job, () => { loadCopies(); loadSync(); }); })
+      .then((job) => { a.step = 'job'; renderDrawer(); watchJob(job); })
       .catch((err) => { toast(err.message, 'bad'); renderDrawer(); });
     return true;
   }
@@ -1979,8 +1982,8 @@ document.addEventListener('DOMContentLoaded', () => {
 if (typeof loadStatus === 'function') {
   const readStatus = loadStatus;
   // eslint-disable-next-line no-global-assign
-  loadStatus = async function loadStatusAndTree(force) {
-    await readStatus(force);
-    await Promise.all([loadTopology(false), arch.nodes ? null : loadArchNodes()]);
+  loadStatus = async function loadStatusAndTree(force, quiet) {
+    await readStatus(force, quiet);
+    await Promise.all([loadTopology(false, quiet), arch.nodes ? null : loadArchNodes()]);
   };
 }

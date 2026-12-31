@@ -328,3 +328,40 @@ def test_a_whole_number_is_kept_without_a_fraction(typed, kept):
     assert settings._check(settings.BY_NAME["HA_CONTROL_ALERT_CONNECTIONS"]
                            if kept == "0.5" else
                            settings.BY_NAME["HA_CONTROL_STATUS_TTL"], typed) == kept
+
+
+# -- what is shown right after something was changed --------------------------
+
+def test_a_job_forgets_old_answers_before_it_says_done():
+    import threading
+    import time
+
+    from ha_control import api
+    seen, go, box = [], threading.Event(), []
+    reg = api.JobRegistry(lambda: seen.append(box[0].state))
+    for work in (lambda j: {}, lambda j: 1 / 0):
+        go.clear()
+        box[:] = [reg.submit("x", "y", lambda j, w=work: (go.wait(5), w(j))[1])]
+        go.set()
+        end = time.time() + 5
+        while box[0].state == "running" and time.time() < end:
+            time.sleep(0.01)
+    assert seen == ["running", "running"] and box[0].state == "failed"
+
+
+def test_an_audit_from_before_a_change_is_not_kept(monkeypatch):
+    from ha_control import config as cfg, security
+    c = cfg.Cluster(primary="a", nodes=[cfg.Node(name="a", host="10.0.0.1", port=5432)])
+    security.forget()
+    answers = iter(["old", "new"])
+
+    def look(node):
+        word = next(answers)
+        if word == "old":
+            security.forget()       # a fix ends while the audit is under way
+        return [{"id": word}]
+    monkeypatch.setattr(security, "client_tls_findings", lambda cluster: [])
+    monkeypatch.setattr(security, "audit_node", look)
+    assert security.audit(c) == [{"id": "old"}]
+    assert security.audit(c) == [{"id": "new"}] == security.audit(c)
+    security.forget()

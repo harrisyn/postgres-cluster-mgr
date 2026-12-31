@@ -628,7 +628,10 @@ class Job:
 
 
 class JobRegistry:
-    def __init__(self) -> None:
+    def __init__(self, on_end=None) -> None:
+        # Called when a job is over, before it says so: whoever sees "done"
+        # and looks again must not get an answer from before it.
+        self._on_end = on_end or (lambda: None)
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
 
@@ -644,11 +647,11 @@ class JobRegistry:
                     self._jobs.pop(old.id, None)
 
         def run() -> None:
+            state = "failed"
             try:
                 job.result = fn(job)
-                job.state = "ok"
+                state = "ok"
             except Exception as exc:  # noqa: BLE001
-                job.state = "failed"
                 job.error = redact(str(exc))
                 # The operator sees the message; the traceback is for
                 # whoever reads the server log (Logs page, docker logs).
@@ -656,7 +659,9 @@ class JobRegistry:
                 print(f"job {job.id[:8]} ({action} {target}) failed:\n"
                       + redact(traceback.format_exc(limit=6)), flush=True)
             finally:
+                self._on_end()
                 job.finished = ops.now_iso()
+                job.state = state
 
         threading.Thread(target=run, daemon=True,
                          name=f"job-{job.id[:8]}").start()
@@ -816,7 +821,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, addr, handler, auth=None) -> None:
         super().__init__(addr, handler)
         self.auth = auth or auth_mod.Authenticator()
-        self.jobs = JobRegistry()
+        self.jobs = JobRegistry(self.forget)
         self.activity = ActivityLog()
         self.monitor: monitor_mod.Monitor | None = None
         self.trends: trends_mod.Trends | None = None
@@ -836,6 +841,16 @@ class Server(ThreadingHTTPServer):
         self._snapshot_lock = threading.Lock()
         self._server_cache: tuple[float, list] | None = None
         self._server_lock = threading.Lock()
+        self._changes = 0
+
+    def forget(self) -> None:
+        """Something was changed. Nothing that was read before it, or is
+        being read right now, is shown as the state after it."""
+        with self._snapshot_lock, self._server_lock:
+            self._changes += 1
+            self._snapshot_cache = self._server_cache = None
+        security_mod.forget()
+        _SSH_CACHE.clear()
 
     def cached_snapshot(self, force: bool = False) -> dict:
         now = time.time()
@@ -844,9 +859,11 @@ class Server(ThreadingHTTPServer):
                     and now - self._snapshot_cache[0]
                     < settings_mod.number("HA_CONTROL_STATUS_TTL", SNAPSHOT_TTL)):
                 return self._snapshot_cache[1]
+        seen = self._changes
         snap = snapshot()
         with self._snapshot_lock:
-            self._snapshot_cache = (time.time(), snap)
+            if seen == self._changes:
+                self._snapshot_cache = (time.time(), snap)
         return snap
 
     def pool_traffic(self) -> dict:
@@ -895,6 +912,7 @@ class Server(ThreadingHTTPServer):
         # The deadline is taken *before* the cluster snapshot is read,
         # so the snapshot is inside it.
         deadline = time.monotonic() + _server_timeout()
+        seen = self._changes
         cluster = cfg.load()
         sql_by_node = {}
         try:
@@ -907,7 +925,8 @@ class Server(ThreadingHTTPServer):
             # A collection that ran out of time is not kept: the next
             # request tries again rather than repeating the timeout.
             with self._server_lock:
-                self._server_cache = (time.time(), servers)
+                if seen == self._changes:
+                    self._server_cache = (time.time(), servers)
         return servers
 
 
@@ -951,6 +970,11 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
         self._access(code)
 
     def _json(self, code: int, obj, headers: dict | None = None) -> None:
+        # A change that was made right here, without a job: whoever hears that
+        # it worked and looks again sees it. A preview changes nothing.
+        if self.command != "GET" and code < 300 and not self.path.split(
+                "?")[0].rstrip("/").endswith(("/plan", "/session")):
+            self.server.forget()
         body = json.dumps(obj, indent=2, default=str).encode()
         self._send(code, body, "application/json", headers)
 
@@ -1628,6 +1652,8 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             return
         force = "refresh=1" in query
         try:
+            if force:       # the warnings too, not only the servers
+                self.server.forget()
             cluster = cfg.load()
             snap = self.server.cached_snapshot(force)
             notes = assessments(cluster, snap)

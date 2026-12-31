@@ -14,7 +14,6 @@ import urllib.parse
 from . import config as cfg
 from . import fixes
 from . import perf
-from . import security
 from . import transport
 
 
@@ -82,7 +81,7 @@ class PerfRoutes:
                    | {"restart": restart})
 
     def _run_perf(self, sess, action: str, target: str, what: str, plan,
-                  detail: str = "", undo: list | None = None, after=None) -> None:
+                  detail: str = "", undo: list | None = None) -> None:
         actor = sess.username or "operator"
 
         def run(job):
@@ -98,8 +97,6 @@ class PerfRoutes:
             left = out.get("unfinished") or []
             self.server.activity.add(actor, what, "partial" if left else "ok",
                                      " ".join([*left, detail]).strip())
-            if after:
-                after()
             return out | {"undo": undo or []}
         self._json(202, self.server.jobs.submit(action, target, run).view())
 
@@ -198,11 +195,7 @@ class PerfRoutes:
         if not self._confirmed(data, confirm):
             return
 
-        def after() -> None:
-            security.forget()
-            self.server.cached_snapshot(force=True)
-        self._run_perf(sess, "fix", cluster.primary, f"fix -> {plan.role}", plan,
-                       after=after)
+        self._run_perf(sess, "fix", cluster.primary, f"fix -> {plan.role}", plan)
 
     def _api_perf_stop(self) -> None:
         sess = self._mutating()
