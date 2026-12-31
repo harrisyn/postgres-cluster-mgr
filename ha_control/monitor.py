@@ -11,8 +11,8 @@ seconds (30 by default; 0 turns it off):
   the CA expire.
 
 Each sample is kept in a bounded in-memory history (24 hours by
-default), which the console draws as a trend and `/metrics` exposes to
-Prometheus. Each sample is also run through the alert rules. An alert
+default); `/metrics` exposes the newest to Prometheus, and `trends`
+keeps the long history that the console draws. Each sample is also run through the alert rules. An alert
 fires only after its condition has held for `HA_CONTROL_ALERT_FOR`
 samples in a row (2 by default), so a single slow query does not page
 anyone, and resolves on the first clean sample. Firing and resolving
@@ -122,7 +122,9 @@ NODE_SQL = (
     "current_setting('default_transaction_read_only') AS ro, "
     "current_setting('server_version_num')::int AS ver, "
     "current_setting('max_connections')::int AS maxc, "
-    "(SELECT count(*) FROM pg_stat_activity) AS conns, "
+    # Not count(*): PostgreSQL's own helpers are listed too, and only a
+    # session in a database takes one of max_connections.
+    "(SELECT count(datid) FROM pg_stat_activity) AS conns, "
     "current_setting('synchronous_standby_names') AS sync"
 )
 

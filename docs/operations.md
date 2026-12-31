@@ -33,7 +33,7 @@ place (`/ui/#/servers`), and a badge in the sidebar counts what needs you.
 | Cloud servers | launch a server at DigitalOcean or Hetzner, what each one costs, delete one |
 | Replication | Switch primary, Add replica, In sync, Rejoin, Emergency failover, Automatic failover |
 | Read copies | copies of chosen databases: state, lag, row counts, resync, remove; and the whole-server replicas that already exist |
-| Monitoring | firing alerts, the lag history, recent alert changes, a test notification |
+| Monitoring | firing alerts, each server's load now, a large graph of 11 measurements over up to 30 days, what is being watched, recent alerts, a test notification |
 | Network | the optional Tailscale network |
 | Setup | readiness checks and the guided build (also `ha-control init`). In the sidebar until it is complete; after that, **Open the setup** on the Overview |
 | Credentials | database roles (fingerprints, rotation), app logins, the shared SSH key, uploaded server keys |
@@ -911,7 +911,7 @@ query can run functions the application's login defined, with our rights.
 
 The app samples the cluster in the background every
 `HA_CONTROL_MONITOR_INTERVAL` seconds (30 by default; `0` turns it
-off) and keeps 24 hours of history in memory. Each sample records:
+off). Each sample records:
 
 * every node: whether it answers, and whether it is a writable primary;
 * every replica's state and lag in bytes and seconds, read from the primary;
@@ -919,9 +919,24 @@ off) and keeps 24 hours of history in memory. Each sample records:
 * each node's disk usage (over SSH, every tenth sample);
 * certificate and CA expiry.
 
-The console's **Alerts** panel shows what is firing, each replica's lag
-against the limit over the last hour or 24 hours, and the recent alert
-changes.
+The **Monitoring** page shows what is firing (with a way to the page that
+fixes it), how busy each server is now, a graph over time, every condition
+that is being watched and how far each is from its limit, and the last alerts.
+
+**The graph** covers the last hour up to 30 days. Choose a measurement below
+it, and drag over it to look closer: transactions per second, connections,
+processor, memory and disk use, replication lag, the longest running query,
+sessions waiting for a lock, reads answered from memory, rows changed and the
+size of the databases. The numbers are collected once a minute by a thread of
+their own (`trends.py`), so a server that is slow to answer over SSH never
+delays the checks that automatic failover depends on. Over SSH it reads
+`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo` and `df`, in one connection a
+minute per server; a server that refuses is tried again every five minutes.
+One point a minute is kept for a day and one per ten minutes for 30 days, each
+with its average and its highest value, encrypted next to the store
+(`trends.db.enc`, about 3 MB per server, written every five minutes). Only
+numbers are read, never query text. A login without `pg_read_all_stats` can
+not see other sessions; the graphs that need it are then left out.
 
 | Alert | When | Severity |
 |---|---|---|
