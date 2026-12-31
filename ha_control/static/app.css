@@ -1464,6 +1464,12 @@ a.btn { text-decoration: none; }
 .notice__go:empty { display: none; }
 .notice__flow:not(:empty) { margin-top: 12px; }
 .notice__flow .plan, .notice__flow .confirm { background: #fff; }
+/* "Finish adopting": one row per thing that is there or missing. */
+.adopt--all { margin-bottom: 15px; }
+.adopt__row { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+.adopt__go { display: flex; align-items: center; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+.srv--check > .notice__flow { grid-column: 1 / -1; }
+.srv--check > .notice__flow:empty { display: none; }
 .notice__list { margin-top: 2px; }
 
 /* Upgrades */

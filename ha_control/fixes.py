@@ -8,7 +8,8 @@ worked out here, shown step by step, and run as a job.
 What each fix may do is kept narrow on purpose, so that it is safe on a
 cluster that was adopted as it is:
 
-- it never rewrites `pg_hba.conf`, a login or replication;
+- it never rewrites the rules in `pg_hba.conf`, a login or replication (our
+  own marked block is separate, see `accessrules.py`);
 - a new server certificate is only kept once a certificate-checked
   connection to that server works, and is taken back when it does not;
 - whatever restarts PostgreSQL has to be confirmed by typing the
@@ -50,10 +51,16 @@ _FIXES = (
     ("security-ssl-old-", "min-tls"),
     ("security-pwenc-", "scram"),
     ("runtime-", "runtime"),
+    # From the "finish adopting" list (adoption.py).
+    ("adopt-certificates", "certificates"),
+    ("adopt-access", "adopt-access"),
+    ("adopt-settings", "adopt-settings"),
+    ("adopt-all", "adopt-all"),
 )
 
 # (what the id starts with, where to go, what the link says)
 _LINKS = (
+    ("adopting", "#/copies", "See what is missing"),
     ("no-servers", "#/setup", "Start the setup"),
     ("ssh-fencing", "#/architecture", "Fix the server's access"),
     ("unreachable-", "#/logs?node={node}&source=postgres", "Look at its log"),
@@ -89,6 +96,15 @@ def annotate(cluster: Cluster, found: list[dict], reachable: set[str]) -> list[d
                       f"{was}. Reading its log, changing its "
                       "settings and stopping it during a switch look in the wrong "
                       "place until this is corrected. Nothing on the server changes."})
+    from . import accessrules
+    if cluster.setup.get("adopted") and not cluster.hardened and not (
+            accessrules.allowed(cluster) and cluster.sslmode == "verify-full"):
+        out.append({
+            "id": "adopting", "severity": "info", "node": None,
+            "title": "This cluster is not fully adopted yet",
+            "detail": "It is watched as it is. Read copies need a few settings first; "
+                      "see what is there and what is missing, and turn it on from "
+                      "there. Your replica and your own rules stay as they are."})
     for a in out:
         kind = kind_of(a["id"], cluster)
         if kind:
@@ -108,6 +124,11 @@ def plan(cluster: Cluster, fid: str) -> tuple[pv.Plan, str | None]:
     kind = kind_of(fid, cluster)
     if cluster.is_empty or kind is None:
         raise FixError("there is nothing to run for this one")
+    if kind.startswith("adopt-"):
+        from . import adoption
+        return {"adopt-access": adoption.plan_access,
+                "adopt-settings": adoption.plan_settings,
+                "adopt-all": adoption.plan_all}[kind](cluster, fid)
     return {"audit-access": _audit_access, "rewind": _rewind,
             "certificates": _certificates, "min-tls": _min_tls,
             "scram": _scram, "runtime": _runtime}[kind](cluster, fid)
