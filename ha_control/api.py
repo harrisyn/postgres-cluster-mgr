@@ -46,6 +46,7 @@ from . import logical as logical_mod
 from . import credentials as creds_mod
 from . import mesh as mesh_mod
 from . import failover as failover_mod
+from . import adoption as adoption_mod
 from . import fixes as fixes_mod
 from . import autofail as autofail_mod
 from . import discover as discover_mod
@@ -1197,6 +1198,9 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
             return
         if path == "/api/replication/sync":
             self._api_sync()
+            return
+        if path == "/api/adoption":
+            self._api_adoption()
             return
         if path == "/api/logical":
             self._api_logical()
@@ -3303,9 +3307,25 @@ class Handler(AccessRoutes, PerfRoutes, BackupRoutes, UpgradeRoutes, CloudRoutes
                          **logical_mod.followers(cluster),
                          "databases": dbs, "databases_read": read,
                          "blocked": logical_mod.blocked(cluster),
-                         "adopted": bool(cluster.setup.get("adopted")),
+                         "adopting": adoption_mod.applies(cluster),
+                         "asks_readers": not cluster.app_cidrs,
+                         "clients": ([] if cluster.app_cidrs
+                                     else logical_mod.clients(primary)),
                          "primary": primary.name,
                          "pg_version": cluster.pg_version})
+
+    def _api_adoption(self) -> None:
+        """What an adopted cluster still needs, one by one."""
+        try:
+            self._require_session()
+        except AuthError as exc:
+            self._auth_error(exc)
+            return
+        try:
+            self._json(200, adoption_mod.view(cfg.load()))
+        except (cfg.ConfigError, transport_mod.SQLError, transport_mod.SSHError,
+                fixes_mod.FixError) as exc:
+            self._error(409, redact(str(exc)), code="blocked")
 
     def _api_logical_plan(self) -> None:
         sess = self._require_session_and_csrf()

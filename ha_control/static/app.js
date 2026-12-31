@@ -466,11 +466,11 @@ function renderNotices(d) {
 
 function startFix(button) {
   const id = button.getAttribute('data-fix');
-  const box = button.closest('.notice').querySelector('.notice__flow');
+  const box = button.closest('.notice, .adopt').querySelector('.notice__flow');
   if (state.fixing) { toast('finish or close the open one first', 'warn'); return; }
   state.fixing = id;
   button.hidden = true;
-  const redraw = () => { state.fixing = null; loadStatus(true); };
+  const redraw = () => { state.fixing = null; loadStatus(true); if (id.startsWith('adopt-') || id.startsWith('runtime-')) loadCopies(); };
   planFlow(box, {
     plan: '/api/fix/plan', run: '/api/fix/run', body: () => ({ id }),
     label: button.getAttribute('data-fix-label'),
@@ -3184,6 +3184,7 @@ async function loadCopies() {
   }
   renderCopies();
   renderCopyAdd();
+  loadAdoption();
   const bad = state.copies.data.copies.filter((c) => !c.in_sync).length;
   setBadge('copies', bad);
 }
@@ -3212,6 +3213,36 @@ function copyFollowers(d) {
   return (d.replication_error ? `<p class="saybox saybox--bad" style="margin-bottom:15px">We could not read what follows the primary: ${esc(d.replication_error)}</p>` : '')
     + group('Whole-server replicas', 'A live copy of the entire server, for reading and for taking over. Look after these on <a href="#/replication">Replication</a>.', replicas)
     + group('Other logical readers', 'Something else reads changes from the primary. HA Control leaves these alone.', readers);
+}
+
+// A cluster that was taken on as it is: what is in place, what is missing,
+// and a button for each. Asked for on its own, because it signs in to
+// every server.
+async function loadAdoption() {
+  const panel = $('#panel-adopt');
+  panel.hidden = !state.copies.data.adopting;
+  if (panel.hidden || (state.fixing && panel.querySelector('.notice__flow:not(:empty)'))) return;
+  const body = $('#adopt-body');
+  if (!body.innerHTML) body.innerHTML = '<div class="skeleton" style="height:120px"></div>';
+  let d;
+  try { d = await api('/api/adoption'); } catch (err) {
+    body.innerHTML = `<p class="saybox saybox--bad">We could not check the servers: ${esc(err.message)}</p>`;
+    return;
+  }
+  if (panel.querySelector('.notice__flow:not(:empty)') && state.fixing) return;
+  const left = d.checks.filter((c) => c.state !== 'ok').length;
+  $('#adopt-note').textContent = d.done ? 'Everything is in place' : `${d.checks.length - left} of ${d.checks.length} in place`;
+  const chip = { ok: ['ok', 'in place'], todo: ['warn', 'missing'], blocked: ['bad', 'needs you'] };
+  const fix = (id, label, tone) => `<button type="button" class="btn btn--${tone} btn--sm" data-fix="${esc(id)}" data-fix-label="${esc(label)}">${esc(label)}</button>`;
+  body.innerHTML = `
+    ${d.all && !state.readOnly ? `<div class="adopt adopt--all"><div class="adopt__row"><p class="hint" style="margin:0">Your replica keeps streaming and your own access rules stay. ${d.checks.some((c) => c.restart && c.state !== 'ok') ? `Each server restarts once, ${esc(d.primary)} last: a few seconds without the database.` : 'Nothing restarts.'}</p>${fix(d.all, 'Do all of it', 'primary')}</div><div class="notice__flow"></div></div>` : ''}
+    <div class="srvlist">${d.checks.map((c) => `
+      <div class="adopt srv srv--check"><div class="srv__id"><b>${esc(c.title)}</b></div>
+        <div class="srv__what">${esc(c.detail)}${c.restart && c.state === 'todo' ? ' <b>Needs a restart.</b>' : ''}</div>
+        <div class="adopt__go"><span class="chip chip--${chip[c.state][0]}"><i class="chip__dot"></i>${chip[c.state][1]}</span>
+          ${c.fix && !state.readOnly ? fix(c.fix.id, c.fix.label, 'secondary') : ''}
+          ${c.link ? `<a class="btn btn--secondary btn--sm" href="${esc(c.link.href)}">${esc(c.link.label)}</a>` : ''}</div>
+        <div class="notice__flow"></div></div>`).join('')}</div>`;
 }
 
 function renderCopies() {
@@ -3302,10 +3333,8 @@ function renderCopyAdd() {
     return;
   }
   const f = state.copies.form;
-  const feeding = (d.replicas || []).filter((r) => r.state !== 'disconnected').map((r) => r.node || r.app || 'a replica');
   body.innerHTML = `
-    ${d.blocked ? `<p class="saybox" style="margin-bottom:15px">A read copy can't be made yet: ${esc(d.blocked)}.${d.adopted && feeding.length
-      ? ` Setup won't do that while ${esc(feeding.join(', '))} streams from ${esc(d.primary)}, because it would cut the replica off. For reading, ${esc(feeding.join(', '))} already holds every database.` : ''}</p>` : ''}
+    ${d.blocked ? `<p class="saybox" style="margin-bottom:15px">A read copy can't be made yet: ${esc(d.blocked)}.</p>` : ''}
     <div class="formgrid formgrid--two">
       <label class="field"><span class="field__label">Name</span>
         <input class="field__input" id="copy-name" type="text" placeholder="reports" spellcheck="false" value="${esc(f.name || '')}"></label>
@@ -3316,11 +3345,14 @@ function renderCopyAdd() {
       <label class="field"><span class="field__label">Cluster name <span class="hint">(optional)</span></span>
         <input class="field__input" id="copy-cluster" type="text" placeholder="automatic" spellcheck="false" value="${esc(f.pg_cluster || '')}"></label>
     </div>
+    ${d.asks_readers ? `<label class="field" style="margin-top:15px"><span class="field__label">Who may read it</span>
+      <input class="field__input" id="copy-readers" type="text" placeholder="10.0.0.8, 10.0.1.0/24" spellcheck="false" value="${esc(f.app_cidrs == null ? (d.clients || []).join(', ') : f.app_cidrs)}">
+      <span class="hint">Addresses or networks.${(d.clients || []).length ? ` Filled in with who is connected to ${esc(d.primary)} now.` : ''}</span></label>` : ''}
     <p class="micro" style="margin-top:15px">Databases to copy</p>
     <div class="checkrow" style="flex-wrap:wrap;margin:8px 0 4px">${(d.databases || []).map((db) => `
       <label class="check"><input type="checkbox" data-copy-db="${esc(db)}" ${f.databases.includes(db) ? 'checked' : ''}> ${esc(db)}</label>`).join('') || `<span class="hint">${d.databases_read ? `${esc(d.primary)} holds no databases besides postgres.` : `${esc(d.primary)} did not answer, so its databases can't be listed. Check its login on <a href="#/credentials">Credentials</a>.`}</span>`}</div>
-    <label class="check" style="margin-top:10px"><input type="checkbox" id="copy-restart" ${f.restart_ok ? 'checked' : ''}>
-      If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>
+    ${d.adopting ? '' : `<label class="check" style="margin-top:10px"><input type="checkbox" id="copy-restart" ${f.restart_ok ? 'checked' : ''}>
+      If logical decoding is off, restart every node once to turn it on (replicas first, the primary last)</label>`}
     <div class="actions"><button class="btn btn--primary" id="btn-copy-preview" ${d.blocked ? 'disabled' : ''}>Preview</button></div>
     <p class="hint">The copy is installed and hardened like a primary, then subscribes to the primary over verify-full TLS as a read-only replication role. Schema changes and sequence values are not replicated: after a schema change, resync it.</p>`;
 }
@@ -3335,6 +3367,7 @@ function copyForm() {
   f.databases = Array.from(document.querySelectorAll('[data-copy-db]')).filter((x) => x.checked).map((x) => x.getAttribute('data-copy-db'));
   const out = { name: f.name, host: f.host, port: f.port, databases: f.databases, restart_ok: f.restart_ok };
   if (f.pg_cluster) out.pg_cluster = f.pg_cluster;
+  if ($('#copy-readers')) f.app_cidrs = out.app_cidrs = $('#copy-readers').value.trim();
   return out;
 }
 

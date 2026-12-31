@@ -553,9 +553,28 @@ mistake a writable copy for a primary.
 The Read copies page also lists what already follows the primary, apart
 from the read copies: whole-server replicas (managed on Replication) and
 logical readers something else set up. The databases to choose from are
-read from the primary itself. On a cluster that was adopted as it is, the
-page says why a read copy can't be made: it needs pg_hba.conf changed,
-and an adopted cluster's access rules are left alone.
+read from the primary itself.
+
+### On a cluster you adopted as it is
+
+A read copy needs three things such a cluster may not have. The Read copies
+page checks for them under **Finish adopting this cluster**, and each one that
+is missing has a button. **Do all of it** runs them in one go, restart last.
+
+| Part | What it does | Restart |
+| --- | --- | --- |
+| Certificates | gives every server a certificate from the cluster CA; taken back if a checked connection does not work | no, reload |
+| Rules of our own | adds one marked block at the top of `pg_hba.conf`. It only ever holds rules for `ha_logical`; every rule you have stays, and the file as it was is kept beside it | no, reload |
+| Settings | `wal_level = logical`, `wal_log_hints = on` when a rewind needs it, and more slots or senders when they run out | yes, replicas first, the primary last |
+
+Your replica, its login and its connection are not touched. Adding a
+whole-server replica, rejoining a server and moving onto the private network
+still need a cluster that the setup secured, because they write
+`pg_hba.conf` whole.
+
+When you make a copy, name **who may read it**: an adopted cluster has no saved
+list of application networks. The copy has only the console's own logins to
+begin with, so create a login on it for your readers.
 
 How it is built (the Read copies page shows each step before it runs):
 

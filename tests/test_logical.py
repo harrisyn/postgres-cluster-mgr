@@ -112,7 +112,7 @@ def test_the_plan(env, monkeypatch):
     trial, lc, solo, p = lg.plan_create(_cluster(), {
         "name": "reports", "host": "10.0.0.9", "databases": ["appdb"]})
     names = [s.name for s in p.steps]
-    assert names[:5] == ["preflight", "repository", "packages", "cluster", "tls"]
+    assert names[:6] == ["preflight", "room", "repository", "packages", "cluster", "tls"]
     assert "logical role" in names and "publish appdb" in names
     assert names[-3:] == ["schema appdb", "subscribe appdb", "verify"]
     assert not any("billing" in n for n in names)
@@ -232,15 +232,6 @@ def test_a_database_only_the_primary_knows_of_can_be_copied(env, monkeypatch):
     _, lc, _, _ = lg.plan_create(c, {"name": "reports", "host": "10.0.0.9",
                                      "databases": ["shop"]})
     assert lc.databases == ["shop"]
-
-
-def test_an_adopted_cluster_says_why_it_cannot_have_one(env):
-    c = _cluster()
-    assert lg.blocked(c) is None
-    c.control_cidrs, c.setup = [], {"adopted": True}
-    assert "pg_hba.conf" in lg.blocked(c)
-    with pytest.raises(lg.LogicalError, match="pg_hba.conf"):
-        lg.plan_create(c, {"name": "r", "host": "10.0.0.9", "databases": ["appdb"]})
 
 
 def test_existing_replicas_are_listed_apart_from_our_copies(monkeypatch):

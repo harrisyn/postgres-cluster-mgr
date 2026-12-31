@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import copy as _copy
+import ipaddress
 import re
 import shlex
 import time
@@ -65,8 +66,23 @@ def sub_name(copy_name: str, db: str) -> str:
     return base[:63]
 
 
+def _as_postgres(node: Node, tool: str, db: str, args: str = "") -> str:
+    """Run psql or pg_dump on the node's own cluster as its superuser, on the
+    server or in the container PostgreSQL runs in. Reads stdin."""
+    db = shlex.quote(v.pg_ident(db, "database"))
+    if not node.is_service:
+        return (f"runuser -u postgres -- {tool} -p {int(node.port)} -d {db}"
+                + (f" {args}" if args else ""))
+    from .perf import _IN_PORT
+    inner = shlex.quote(_IN_PORT + f'exec {tool} -U "${{POSTGRES_USER:-postgres}}" "$@"')
+    return (f'docker exec -i -u postgres "$({node.container_query()})" '
+            f"sh -c {inner} sh -d {db}" + (f" {args}" if args else ""))
+
+
 def _psql_as_postgres(node: Node, db: str = "postgres") -> str:
     """A psql invocation on the node's own cluster, as postgres, reading stdin."""
+    if node.is_service:
+        return _as_postgres(node, "psql", db, "-X -q -v ON_ERROR_STOP=1 -f -")
     return (f'runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 '
             f'-p {int(node.port)} -d {shlex.quote(v.pg_ident(db, "database"))} -f -')
 
@@ -157,9 +173,9 @@ def _schema_bundle(primary: Node, target: Node, copy_name: str, db: str):
     """Dump the schema on the primary; restore it into a fresh database."""
     db = v.pg_ident(db, "database")
     dump = _run(primary, pv._script(
-        f"runuser -u postgres -- pg_dump -p {int(primary.port)} -d {db} "
-        "--schema-only --no-owner --no-privileges --no-publications "
-        "--no-subscriptions"), timeout=600)
+        _as_postgres(primary, "pg_dump", db,
+                     "--schema-only --no-owner --no-privileges --no-publications "
+                     "--no-subscriptions")), timeout=600)
     sub = sub_name(copy_name, db)
     q = shlex.quote
     psql = f'runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -p {int(target.port)}'
@@ -301,16 +317,92 @@ def blocked(cluster: Cluster) -> str | None:
     if not cluster.pg_version:
         return ("the cluster's PostgreSQL version is not known; run the setup "
                 "first")
+    from . import adoption
+    if adoption.applies(cluster):
+        left = adoption.missing(cluster)
+        return (f"finish adopting this cluster first ({', '.join(left)})"
+                if left else None)
     if not cluster.control_cidrs:
-        if cluster.setup.get("adopted"):
-            return ("this cluster was taken on as it is, so its access rules "
-                    "(pg_hba.conf) are not managed here. A read copy needs them "
-                    "changed, which is only possible once the setup has secured "
-                    "the database")
         return "the control plane's network is not saved; run the setup again"
     if not pki.CA().exists():
         return "there is no cluster CA; run the setup first"
     return None
+
+
+def _nets(raw) -> list[str]:
+    """Who may read a copy: addresses or networks, as typed."""
+    items = raw if isinstance(raw, list) else re.split(r"[,\s]+", str(raw or ""))
+    out = []
+    for x in (str(i).strip() for i in items):
+        if not x:
+            continue
+        try:
+            net = ipaddress.ip_network(x, strict=False)
+        except ValueError:
+            raise LogicalError(f"{x!r} is not an address or a network, like "
+                               "10.0.0.8 or 10.0.0.0/24") from None
+        if net.prefixlen == 0:
+            raise LogicalError(f"{x} matches every address; name who may read")
+        out.append(str(net))
+    return list(dict.fromkeys(out))
+
+
+def clients(primary: Node) -> list[str]:
+    """The addresses applications use on the primary now, as a suggestion
+    for who may read a copy."""
+    r = t.try_query(primary.dsn(), (
+        "SELECT DISTINCT host(client_addr) FROM pg_stat_activity WHERE "
+        "client_addr IS NOT NULL AND backend_type = 'client backend' "
+        "AND application_name <> 'ha-control' ORDER BY 1 LIMIT 10"), timeout=8)
+    return [row[0] for row in (r.rows if r else []) if row and row[0]]
+
+
+def _console_nets(target: Node) -> list[str]:
+    """Where the copy's server sees this console coming from.
+
+    An adopted cluster never saved that, and it can differ per server. When
+    the console is in a container on that very server, its address changes
+    with every deploy, so the whole Docker network is let in instead.
+    """
+    out = _run(target, pv._script(
+        'echo "client=${SSH_CONNECTION%% *}"',
+        "ip -o addr show 2>/dev/null | awk '{print \"net=\"$2\" \"$4}' || true"), timeout=30)
+    client, nets = None, []
+    for line in out.splitlines():
+        key, _, val = line.strip().partition("=")
+        try:
+            if key == "client" and val:
+                client = ipaddress.ip_address(val)
+                client = getattr(client, "ipv4_mapped", None) or client
+            elif key == "net" and re.match(r"(docker|br-)", val):
+                nets.append(ipaddress.ip_interface(val.split()[1]).network)
+        except (ValueError, IndexError):
+            continue
+    if client is None:
+        raise LogicalError(f"could not tell which address {target.host} sees this "
+                           "console coming from")
+    return [str(next((n for n in nets if client in n), ipaddress.ip_network(client)))]
+
+
+def _free_script(lc: LogicalCopy) -> str:
+    """Refuse a server where the copy would land on a PostgreSQL that is
+    already there, or on a port that is taken. Safe to run again."""
+    mark = f"/var/lib/ha-control/copy-{lc.version}-{lc.pg_cluster}"
+    return pv._script(
+        f"[ ! -e {mark} ] || {{ echo 'already ours'; exit 0; }}",
+        f"if [ -d /etc/postgresql/{lc.version}/{lc.pg_cluster} ] && "
+        f"[ ! -e /etc/postgresql/{lc.version}/{lc.pg_cluster}/conf.d/10-ha-control.conf ]; then",
+        f"  echo 'this server already runs a PostgreSQL {lc.version} called "
+        f"{lc.pg_cluster}, which is not ours to change. Give the copy another "
+        "cluster name' >&2; exit 6",
+        "fi",
+        f"if ss -Hltn 'sport = :{int(lc.port)}' 2>/dev/null | grep -q . && "
+        f"[ ! -d /etc/postgresql/{lc.version}/{lc.pg_cluster} ]; then",
+        f"  echo 'port {int(lc.port)} is already in use on this server; choose "
+        "another port' >&2; exit 6",
+        "fi",
+        f"install -d -m 0755 /var/lib/ha-control; touch {mark}",
+        "echo free")
 
 
 def followers(cluster: Cluster) -> dict:
@@ -336,6 +428,7 @@ def followers(cluster: Cluster) -> dict:
 
 def plan_create(cluster: Cluster, data: dict):
     """Check a new read copy and list every step. Changes nothing."""
+    from . import adoption
     lc = _copy_from(cluster, data)
     why = blocked(cluster)
     if why:
@@ -368,17 +461,23 @@ def plan_create(cluster: Cluster, data: dict):
         raise LogicalError(str(exc)) from None
 
     target = lc.as_node()
+    adopted = adoption.applies(cluster)
+    readers = _nets(data.get("app_cidrs")) or list(cluster.app_cidrs)
     # The copy is a standalone cluster: provision it like a primary,
     # in a topology of its own.
     solo = Cluster(primary=lc.name, nodes=[target], pg_version=lc.version,
                    sslmode=cluster.sslmode, ssl_root_cert=cluster.ssl_root_cert,
-                   control_cidrs=list(cluster.control_cidrs),
-                   app_cidrs=list(cluster.app_cidrs))
+                   control_cidrs=(list(cluster.control_cidrs)
+                                  or _console_nets(target)),
+                   app_cidrs=readers)
     try:
         p = pv.plan(solo, lc.name, lc.version, role="primary")
     except pv.ProvisionError as exc:
         raise LogicalError(str(exc)) from None
     p.role = "read copy"
+    p.steps.insert(1, pv.Step(
+        "room", f"make sure nothing else uses {lc.version}/{lc.pg_cluster} or port "
+                f"{lc.port} there", _free_script(lc)))
     i = next(i for i, s in enumerate(p.steps) if s.name == "packages") + 1
     p.steps.insert(i, pv.Step(
         "cluster", f"create cluster {lc.version}/{lc.pg_cluster} on port "
@@ -395,6 +494,17 @@ def plan_create(cluster: Cluster, data: dict):
     p.warnings.append("schema changes (DDL) and sequence values are not "
                       "replicated: after a schema change on the primary, resync "
                       "the copy. It is for reading")
+
+    if adopted and not readers:
+        p.warnings.append("nobody is named under 'Who may read it', so only this "
+                          "console can connect to the copy")
+    if adopted:
+        keep = t.try_query(primary.dsn(), "SHOW max_slot_wal_keep_size", timeout=8)
+        if keep is not None and str(keep.scalar()) == "-1":
+            p.warnings.append(
+                f"while the copy is down, {primary.name} keeps every change for it "
+                "without a limit (max_slot_wal_keep_size is not set), which fills its "
+                "disk in the end. Remove a copy you no longer use")
 
     level = _wal_level(primary)
     if level != "logical":
@@ -419,8 +529,11 @@ def plan_create(cluster: Cluster, data: dict):
         "REPLICATION, pg_read_all_data; password generated and sent only as a "
         "SCRAM verifier)",
         local=lambda: _role_bundle(trial, primary), target=primary))
+    for n in (sorted(trial.nodes, key=lambda x: x.name != primary.name)
+              if adopted else []):
+        p.steps.append(_block_step(trial, n))
     for n in trial.nodes:
-        if n.service:
+        if n.service or adopted:
             continue
         p.steps.append(pv.Step(
             f"access: {n.name}",
@@ -446,6 +559,25 @@ def plan_create(cluster: Cluster, data: dict):
         "verify", "wait until every table is copied and streaming",
         changes=False, local=lambda: _wait_ready(target, lc.name, lc.databases)))
     return trial, lc, solo, p
+
+
+def _block_step(cluster: Cluster, n: Node) -> pv.Step:
+    """Bring our block in the server's own pg_hba.conf up to date."""
+    from . import accessrules
+
+    def go() -> str:
+        try:
+            return accessrules.sync(cluster, n)
+        except t.SSHError as exc:
+            if n.name == cluster.primary:
+                raise
+            return (f"left as it is ({' '.join(str(exc).split())[:200]}). It only "
+                    f"matters if {n.name} becomes the primary")
+    return pv.Step(
+        f"access: {n.name}",
+        f"bring our own block in pg_hba.conf on {n.name} up to date: {LOGICAL_ROLE}, "
+        "the copied databases, the copies' addresses, over TLS. Every other rule "
+        "stays", local=go)
 
 
 def execute_create(trial: Cluster, lc: LogicalCopy, solo: Cluster, p: pv.Plan,
@@ -520,10 +652,10 @@ def _counts_script(node: Node, db: str) -> str:
     sql = ("SELECT format('%I.%I', schemaname, tablename) FROM pg_tables WHERE "
            "schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1")
     q = shlex.quote
-    psql = f'runuser -u postgres -- psql -X -At -p {int(node.port)} -d {db}'
+    psql = _as_postgres(node, "psql", db, "-X -At")
     return pv._script(
         f"for tbl in $({psql} -c {q(sql)}); do",
-        f'  echo "$tbl $({psql} -c "SELECT count(*) FROM $tbl")"',
+        f'  echo "$tbl $({psql} -c "SELECT count(*) FROM $tbl" </dev/null)"',
         "done",
     )
 
@@ -627,10 +759,17 @@ def plan_resync(cluster: Cluster, name: str) -> pv.Plan:
 
 def plan_remove(cluster: Cluster, name: str) -> pv.Plan:
     """Stop feeding a copy and forget it. Its data stays on its server."""
+    from . import accessrules
     lc = find(cluster, name)
     primary, target = cluster.primary_node, lc.as_node()
     p = pv.Plan(node=lc.name, host=lc.host, version=lc.version or 0,
                 role="read copy")
+    if not cluster.hardened and accessrules.allowed(cluster):
+        rest = _copy.deepcopy(cluster)
+        rest.logical = [x for x in rest.logical if x.name != lc.name]
+        after = [_block_step(rest, n) for n in rest.nodes]
+    else:
+        after = []
     p.warnings.append(f"the cluster on {lc.host} and its data are left in place; "
                       f"drop it there (pg_dropcluster) when you no longer need it")
     for db in lc.databases:
@@ -642,6 +781,7 @@ def plan_remove(cluster: Cluster, name: str) -> pv.Plan:
         p.steps.append(pv.Step(f"slot {db}", f"drop the slot {sub} on {primary.name} "
                                              "so it stops holding WAL",
                                local=lambda sub=sub: _drop_slot(primary, sub)))
+    p.steps += after
     return p
 
 
